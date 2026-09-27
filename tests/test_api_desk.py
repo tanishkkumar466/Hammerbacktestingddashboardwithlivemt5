@@ -542,7 +542,9 @@ def test_start_payload_is_picklable_for_spawned_worker():
 
 # ---------------------------------------------------------------- persistence
 
-def test_account_store_never_writes_password(tmp_path):
+def test_account_store_never_writes_plain_password(tmp_path):
+    from API import secret_store
+
     store = ApiAccountStore()
     acc = _account(password="TopSecret!")
     acc.terminal_path = r"C:\Program Files\MetaTrader 5\terminal64.exe"
@@ -552,7 +554,8 @@ def test_account_store_never_writes_password(tmp_path):
     raw = path.read_text(encoding="utf-8")
     assert "TopSecret" not in raw
     loaded = load_accounts(str(path)).accounts[0]
-    assert loaded.password == ""
+    # Windows: DPAPI-encrypted round trip; elsewhere nothing is stored.
+    assert loaded.password == ("TopSecret!" if secret_store.available() else "")
     assert loaded.terminal_path == acc.terminal_path
     assert (loaded.login, loaded.server) == (acc.login, acc.server)
 

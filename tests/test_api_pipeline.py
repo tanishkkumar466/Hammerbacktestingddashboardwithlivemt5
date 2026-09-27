@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import live_accounts as la
+from API import secret_store
 from API.accounts import (
     KIND_HEADLESS,
     ApiAccount,
@@ -52,13 +53,15 @@ def test_account_roundtrip_strips_password(tmp_path):
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     blob = json.dumps(raw)
     assert "secret-session-only" not in blob
-    assert "password" not in blob
+    assert "password" not in raw["accounts"][0]
 
     loaded = load_accounts(path)
     assert len(loaded.accounts) == 1
     assert loaded.accounts[0].login == "50123456"
     assert loaded.accounts[0].server == "ICMarketsEU-Demo"
-    assert loaded.accounts[0].password == ""  # never restored from disk
+    # Windows: restored from the DPAPI-encrypted field; elsewhere never stored.
+    expected_pw = "secret-session-only" if secret_store.available() else ""
+    assert loaded.accounts[0].password == expected_pw
     assert loaded.accounts[0].kind == KIND_HEADLESS
 
 
