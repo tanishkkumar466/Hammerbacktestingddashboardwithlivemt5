@@ -16,6 +16,54 @@
 
 namespace fs = std::filesystem;
 
+#ifdef _WIN32
+namespace {
+
+struct HideCtx {
+    DWORD pid;
+    int hidden;
+};
+
+BOOL CALLBACK HideIfOwned(HWND hwnd, LPARAM lp) {
+    auto* ctx = reinterpret_cast<HideCtx*>(lp);
+    DWORD owner = 0;
+    GetWindowThreadProcessId(hwnd, &owner);
+    if (owner == ctx->pid && IsWindowVisible(hwnd)) {
+        ShowWindow(hwnd, SW_HIDE);
+        ++ctx->hidden;
+    }
+    return TRUE;
+}
+
+int HideProcessWindows(DWORD pid) {
+    HideCtx ctx{pid, 0};
+    EnumWindows(HideIfOwned, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.hidden;
+}
+
+// MT5 ignores STARTUPINFO SW_HIDE and restores its saved window placement, and it can
+// show windows again later (reconnect, relogin). Keep hiding until the process exits.
+void KeepTerminalHidden(HANDLE process, DWORD pid) {
+    std::thread([process, pid]() {
+        const auto t0 = std::chrono::steady_clock::now();
+        DWORD wait_ms = 100;
+        while (WaitForSingleObject(process, wait_ms) == WAIT_TIMEOUT) {
+            HideProcessWindows(pid);
+            const auto elapsed = std::chrono::steady_clock::now() - t0;
+            wait_ms = elapsed < std::chrono::seconds(90) ? 100 : 1000;
+        }
+        CloseHandle(process);
+    }).detach();
+}
+
+}  // namespace
+#endif
+
+void TerminalLauncher::set_show_windows(bool show) {
+    std::lock_guard<std::mutex> lock(mu_);
+    show_windows_ = show;
+}
+
 TerminalLauncher::TerminalLauncher(std::string data_root)
     : data_root_(std::move(data_root)) {
     default_mt5_path_ = DiscoverMt5ExecutablePath();
@@ -110,6 +158,7 @@ LaunchResult TerminalLauncher::start_account(
                 DWORD code = 0;
                 if (GetExitCodeProcess(h, &code) && code == STILL_ACTIVE) {
                     CloseHandle(h);
+                    if (!show_windows_) HideProcessWindows(it->second);
                     r.ok = true;
                     r.pid = it->second;
                     r.message = "already running";
@@ -169,16 +218,23 @@ LaunchResult TerminalLauncher::start_account(
     }
     const uint32_t pid = static_cast<uint32_t>(pi.dwProcessId);
     CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
 
+    bool show = false;
     {
         std::lock_guard<std::mutex> lock(mu_);
         pids_[account_id] = pid;
+        show = show_windows_;
+    }
+    if (show) {
+        CloseHandle(pi.hProcess);
+    } else {
+        KeepTerminalHidden(pi.hProcess, pi.dwProcessId);
     }
     r.ok = true;
     r.pid = pid;
     r.portable_path = portable_exe;
-    r.message = "headless portable terminal started pid=" + std::to_string(pid);
+    r.message = std::string(show ? "portable terminal started (window shown)" : "headless portable terminal started (window hidden)") +
+                " pid=" + std::to_string(pid);
     return r;
 #else
     (void)login;

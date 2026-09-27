@@ -1,0 +1,642 @@
+"""
+Independent backtest audit — re-computes every trade from the raw candles with a
+separate, plain implementation of the written rules and compares it with the app.
+
+Nothing here imports strategy/*.py or reuses backtest.py maths. Only the config
+values (read from the real dashboard, loaded with a preset) are shared.
+
+Usage
+  python3.11 scripts/independent_backtest_audit.py
+  python3.11 scripts/independent_backtest_audit.py --start 2024-01-01 --end 2026-07-01 --tfs 5min 15min
+
+Exit code 1 when any trade differs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import csv
+import glob
+import json
+import os
+import sys
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Dict, List, Optional, Tuple
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+EPS = 1e-6
+# Debug switch: process overlap in signal-bar order instead of real entry (fill) order.
+SIGNAL_ORDER = os.environ.get("AUDIT_SIGNAL_ORDER") == "1"
+MODELS = ("worst_case", "best_case", "candle_bias")
+
+
+# ---------------------------------------------------------------------------- data
+
+@dataclass
+class Bar:
+    t: datetime
+    o: float
+    h: float
+    l: float
+    c: float
+
+
+def read_bars(data_root: str, symbol: str, tf: str, start: Optional[datetime], end: Optional[datetime]) -> List[Bar]:
+    """Plain csv reader: monthly files (or loose csvs), dedupe by time (first wins), sort."""
+    base = os.path.join(data_root, symbol, tf)
+    files = sorted(glob.glob(os.path.join(base, "[0-9][0-9][0-9][0-9]", "*.csv")))
+    if not files:
+        files = sorted(glob.glob(os.path.join(base, "*.csv")))
+    seen: Dict[datetime, Bar] = {}
+    for fp in files:
+        with open(fp, newline="") as f:
+            for row in csv.DictReader(f):
+                try:
+                    t = datetime.strptime(row["datetime"], "%Y-%m-%d %H:%M:%S")
+                    b = Bar(t, float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"]))
+                except (KeyError, ValueError, TypeError):
+                    continue
+                if t not in seen:
+                    seen[t] = b
+    bars = sorted(seen.values(), key=lambda b: b.t)
+    if start:
+        bars = [b for b in bars if b.t >= start]
+    if end:
+        bars = [b for b in bars if b.t <= end]
+    return bars
+
+
+# ---------------------------------------------------------------------------- helpers
+
+def v(x) -> str:
+    """Enum or string -> plain upper string."""
+    return str(getattr(x, "value", x) or "").upper()
+
+
+def pct(part: float, rng: float) -> float:
+    return part / rng * 100.0
+
+
+def shape(b: Bar, min_range: float) -> Tuple[float, float, float]:
+    rng = b.h - b.l
+    if rng <= min_range:
+        return 0.0, 0.0, 0.0
+    return (pct(abs(b.c - b.o), rng), pct(b.h - max(b.o, b.c), rng), pct(min(b.o, b.c) - b.l, rng))
+
+
+def bounds(target, tol_sym, lo_tol, hi_tol, symmetric) -> Tuple[float, float]:
+    lo_t, hi_t = (tol_sym, tol_sym) if symmetric else (lo_tol, hi_tol)
+    return max(0.0, target - lo_t), min(100.0, target + hi_t)
+
+
+def ratio_bands(r):
+    dom = bounds(r.dominant_wick_pct, r.dominant_wick_tol, r.dominant_tol_lower, r.dominant_tol_upper, r.dominant_tol_is_symmetric)
+    body = bounds(r.body_pct, r.body_tol, r.body_tol_lower, r.body_tol_upper, r.body_tol_is_symmetric)
+    small = bounds(r.small_wick_pct, r.small_wick_tol, r.small_tol_lower, r.small_tol_upper, r.small_tol_is_symmetric)
+    return dom, body, small
+
+
+def within(x, band) -> bool:
+    return band[0] <= x <= band[1]
+
+
+def rr_and_max(tf_settings, label: str) -> Tuple[float, float]:
+    s = tf_settings.get(label)
+    if s is None:
+        for k in ("3m", "5m", "1m"):
+            if k in tf_settings:
+                s = tf_settings[k]
+                break
+        else:
+            s = next(iter(tf_settings.values()))
+    return float(s.rr_multiple), float(s.max_sl_usd)
+
+
+def entry_base(rule: str, sig: Bar, nxt: Bar) -> float:
+    return {
+        "NEXT_CANDLE_OPEN": nxt.o, "NEXT_CANDLE_CLOSE": nxt.c,
+        "HAMMER_CLOSE": sig.c, "HAMMER_HIGH": sig.h, "HAMMER_LOW": sig.l,
+    }[rule]
+
+
+def stop(is_buy: bool, sig: Bar, entry: float, sl_mode: str, fixed: float, buf_mode: str, buf_pct: float, buf_flat: float) -> float:
+    if sl_mode == "FIXED_FROM_ENTRY":
+        d = max(0.0, fixed)
+        return entry - d if is_buy else entry + d
+    anchor = sig.l if is_buy else sig.h
+    buf = {
+        "PERCENT_OF_RANGE": (sig.h - sig.l) * buf_pct / 100.0,
+        "PERCENT_OF_PRICE": anchor * buf_pct / 100.0,
+        "FLAT_AMOUNT": buf_flat,
+        "NONE": 0.0,
+    }[buf_mode]
+    return anchor - buf if is_buy else anchor + buf
+
+
+@dataclass
+class Sig:
+    i: int                 # signal bar index
+    is_buy: bool
+    entry: float
+    sl: float
+    tp: float
+    risk: float            # risk used for sizing
+    ignored: bool
+    rule: str
+    limit: bool = False    # wait for a pullback limit fill
+
+
+def finish(i, is_buy, entry, sl, rr, max_sl, cfg, rule, *, base=None, limit=False) -> Sig:
+    base = entry if base is None else base
+    sig_risk = (base - sl) if is_buy else (sl - base)
+    ignored = (cfg.reject_zero_or_negative_risk and sig_risk <= 0) or (cfg.enable_risk_limit and sig_risk > max_sl)
+    tp = base + sig_risk * rr if is_buy else base - sig_risk * rr
+    fill_risk = (entry - sl) if is_buy else (sl - entry)
+    return Sig(i, is_buy, entry, sl, tp, fill_risk if fill_risk > 0 else sig_risk, ignored, rule, limit)
+
+
+# ---------------------------------------------------------------------------- patterns
+
+def hammer_signals(bars: List[Bar], cfg, label: str) -> List[Sig]:
+    r = cfg.hammer_ratios
+    dom, body_b, small = ratio_bands(r)
+    act = {("C", "G"): v(cfg.classic_green), ("C", "R"): v(cfg.classic_red),
+           ("I", "G"): v(cfg.inverted_green), ("I", "R"): v(cfg.inverted_red)}
+    classic_on = act[("C", "G")] != "NO" or act[("C", "R")] != "NO"
+    inverted_on = act[("I", "G")] != "NO" or act[("I", "R")] != "NO"
+    rr, max_sl = rr_and_max(cfg.timeframe_settings, label)
+    out = []
+    for i in range(len(bars) - 1):
+        b, nxt = bars[i], bars[i + 1]
+        if b.c == b.o:
+            continue  # doji: no colour -> never trades
+        colour = "G" if b.c > b.o else "R"
+        bp, up, lp = shape(b, cfg.min_range)
+        if not within(bp, body_b):
+            continue
+        variant = None
+        if classic_on and within(lp, dom) and within(up, small):
+            variant = "C"
+        elif inverted_on and within(up, dom) and within(lp, small):
+            variant = "I"
+        if variant is None:
+            continue
+        a = act[(variant, colour)]
+        if a == "NO":
+            continue
+        is_buy = a == "BUY"
+        inv = variant == "I"
+        rule = v(cfg.inverted_entry_rule if inv else cfg.entry_rule)
+        off = float((cfg.inverted_entry_offset if inv else cfg.entry_offset) or 0.0)
+        entry = entry_base(rule, b, nxt) + off
+        if inv:
+            sl = stop(is_buy, b, entry, v(cfg.inverted_sl_mode), float(cfg.inverted_sl_fixed_distance or 0),
+                      v(cfg.inverted_buffer_mode), float(cfg.inverted_sl_buffer_pct or 0), float(cfg.inverted_sl_buffer_flat or 0))
+        else:
+            sl = stop(is_buy, b, entry, v(cfg.sl_mode), float(cfg.sl_fixed_distance or 0),
+                      v(cfg.buffer_mode), float(cfg.sl_buffer_pct or 0), float(cfg.sl_buffer_flat or 0))
+        out.append(finish(i, is_buy, entry, sl, rr, max_sl, cfg, rule))
+    return out
+
+
+def hwc_signals(bars: List[Bar], cfg, label: str, pullback_pct: float) -> List[Sig]:
+    rr, max_sl = rr_and_max(cfg.timeframe_settings, label)
+    n = int(cfg.lookback_candles)
+    out = []
+
+    def side_ok(i: int, is_buy: bool) -> bool:
+        if not (cfg.enable_buy if is_buy else cfg.enable_sell):
+            return False
+        b = bars[i]
+        r = cfg.buy_hammer_ratios if is_buy else cfg.sell_hammer_ratios
+        need_wick = cfg.buy_require_wick if is_buy else cfg.sell_require_wick
+        bp, up, lp = shape(b, cfg.min_range)
+        if need_wick:
+            dom, body_b, small = ratio_bands(r)
+            if is_buy and not (b.c > b.o and within(bp, body_b) and within(lp, dom) and within(up, small)):
+                return False
+            if not is_buy and not (b.c < b.o and within(bp, body_b) and within(up, dom) and within(lp, small)):
+                return False
+        else:
+            if i < 1:
+                return False
+            prev = bars[i - 1]
+            if is_buy and not prev.c < prev.o:
+                return False
+            if not is_buy and not prev.c > prev.o:
+                return False
+            if bp > max(0.0, min(100.0, float(r.body_pct))):
+                return False
+        if is_buy and cfg.buy_min_lower_wick_enabled and lp < cfg.buy_min_lower_wick_pct:
+            return False
+        if not is_buy and cfg.sell_min_upper_wick_enabled and up < cfg.sell_min_upper_wick_pct:
+            return False
+        for j in range(i - n, i):
+            if is_buy and bars[j].c < b.l:
+                return False
+            if not is_buy and bars[j].c > b.h:
+                return False
+        return True
+
+    for i in range(n, len(bars) - 1):
+        for is_buy in (True, False):
+            if not side_ok(i, is_buy):
+                continue
+            b, nxt = bars[i], bars[i + 1]
+            if is_buy:
+                rule, off = v(cfg.entry_rule), float(cfg.entry_offset or 0)
+                base = entry_base(rule, b, nxt) + off
+                sl = stop(True, b, base, v(cfg.sl_mode), float(cfg.sl_fixed_distance or 0),
+                          v(cfg.buffer_mode), float(cfg.sl_buffer_pct or 0), float(cfg.sl_buffer_flat or 0))
+            else:
+                rule, off = v(cfg.inverted_entry_rule), float(cfg.inverted_entry_offset or 0)
+                base = entry_base(rule, b, nxt) + off
+                sl = stop(False, b, base, v(cfg.inverted_sl_mode), float(cfg.inverted_sl_fixed_distance or 0),
+                          v(cfg.inverted_buffer_mode), float(cfg.inverted_sl_buffer_pct or 0), float(cfg.inverted_sl_buffer_flat or 0))
+            entry, limit = base, False
+            if pullback_pct > 0:
+                shift = abs(base - sl) * min(100.0, pullback_pct) / 100.0
+                entry = base - shift if is_buy else base + shift
+                limit = True
+            out.append(finish(i, is_buy, entry, sl, rr, max_sl, cfg, rule, base=base, limit=limit))
+            break
+    return out
+
+
+def doji_signals(bars: List[Bar], cfg, label: str) -> List[Sig]:
+    r = cfg.doji_ratios
+    rr, max_sl = rr_and_max(cfg.timeframe_settings, label)
+    style, mode = v(cfg.doji_style), v(cfg.doji_direction_mode)
+    body_max = min(100.0, r.max_body_pct + r.max_body_tol)
+    out = []
+    for i in range(len(bars) - 1):
+        b, nxt = bars[i], bars[i + 1]
+        bp, up, lp = shape(b, cfg.min_range)
+        if bp > body_max:
+            continue
+        dom_lo = max(0.0, r.dominant_wick_pct - r.dominant_wick_tol)
+        small_hi = min(100.0, r.small_wick_pct + r.small_wick_tol)
+        ok = {
+            "ANY": True,
+            "CLASSIC": up >= max(0.0, r.min_upper_wick_pct - r.min_wick_tol) and lp >= max(0.0, r.min_lower_wick_pct - r.min_wick_tol),
+            "LONG_LEGGED": up >= dom_lo and lp >= dom_lo,
+            "DRAGONFLY": lp >= dom_lo and up <= small_hi,
+            "GRAVESTONE": up >= dom_lo and lp <= small_hi,
+        }[style]
+        if not ok:
+            continue
+        fb = v(cfg.fallback_direction) == "BUY"
+        if mode == "FIXED_BUY":
+            d = True
+        elif mode == "FIXED_SELL":
+            d = False
+        elif mode == "CANDLE_COLOR":
+            if b.c > b.o:
+                if not cfg.allow_green_trades:
+                    continue
+                d = v(cfg.green_direction) == "BUY"
+            elif b.c < b.o:
+                if not cfg.allow_red_trades:
+                    continue
+                d = v(cfg.red_direction) == "BUY"
+            else:
+                d = fb
+        elif mode == "NEXT_CANDLE_COLOR":
+            d = True if nxt.c > nxt.o else (False if nxt.c < nxt.o else fb)
+        else:
+            diff = lp - up
+            th = r.wick_bias_threshold_pct
+            d = True if diff > th else (False if diff < -th else fb)
+        rule = v(cfg.entry_rule)
+        entry = entry_base(rule, b, nxt) + float(cfg.entry_offset or 0)
+        sl = stop(d, b, entry, v(cfg.sl_mode), float(cfg.sl_fixed_distance or 0),
+                  v(cfg.buffer_mode), float(cfg.sl_buffer_pct or 0), float(cfg.sl_buffer_flat or 0))
+        out.append(finish(i, d, entry, sl, rr, max_sl, cfg, rule))
+    return out
+
+
+# ---------------------------------------------------------------------------- simulation
+
+def resolve_exit(bars: List[Bar], start: int, s: Sig, max_fwd: int, first_bar_prefill: bool):
+    """First bar touching SL/TP. Opening past a level exits at the open (SL) or at TP (never more)."""
+    end = min(start + max_fwd, len(bars))
+    for k in range(start, end):
+        b = bars[k]
+        prefill = first_bar_prefill and k == start
+        if not prefill:
+            if (b.o <= s.sl) if s.is_buy else (b.o >= s.sl):
+                return {m: ("LOSS", b.o, b.t, k - start + 1) for m in MODELS}
+            if (b.o >= s.tp) if s.is_buy else (b.o <= s.tp):
+                return {m: ("WIN", s.tp, b.t, k - start + 1) for m in MODELS}
+        hit_sl = (b.l <= s.sl) if s.is_buy else (b.h >= s.sl)
+        hit_tp = ((b.h >= s.tp) if s.is_buy else (b.l <= s.tp)) and not prefill
+        if not (hit_sl or hit_tp):
+            continue
+        loss = ("LOSS", s.sl, b.t, k - start + 1)
+        win = ("WIN", s.tp, b.t, k - start + 1)
+        if hit_sl and hit_tp:
+            bias_win = (b.c > b.o) if s.is_buy else not (b.c > b.o)
+            return {"worst_case": loss, "best_case": win, "candle_bias": win if bias_win else loss}
+        return {m: (loss if hit_sl else win) for m in MODELS}
+    return {m: ("STILL_OPEN", None, None, None) for m in MODELS}
+
+
+def find_fill(bars: List[Bar], s: Sig, start: int, max_fwd: int):
+    """Pullback limit: (index, fill_price, filled_mid_bar) or None if never filled / gapped past SL."""
+    for k in range(start, min(start + max(1, max_fwd), len(bars))):
+        b = bars[k]
+        if s.is_buy:
+            if b.o <= s.sl and b.o < s.entry:
+                return None
+            if b.o <= s.entry:
+                return k, b.o, False
+            if b.l <= s.entry:
+                return k, s.entry, True
+        else:
+            if b.o >= s.sl and b.o > s.entry:
+                return None
+            if b.o >= s.entry:
+                return k, b.o, False
+            if b.h >= s.entry:
+                return k, s.entry, True
+    return None
+
+
+def simulate(bars: List[Bar], sigs: List[Sig], bcfg) -> List[dict]:
+    """Per-timeframe trades (before sizing): entry, SL/TP and outcome per exit model, overlap applied."""
+    rows = []
+    for s in sigs:
+        if s.ignored:
+            continue
+        e = s.i + 1
+        entry, risk, prefill = s.entry, s.risk, False
+        if s.limit:
+            f = find_fill(bars, s, e, bcfg.max_forward_candles)
+            if f is None:
+                continue
+            e, entry, prefill = f
+            risk = (entry - s.sl) if s.is_buy else (s.sl - entry)
+            start = e
+        elif bcfg.legacy_skip_entry_candle or s.rule == "NEXT_CANDLE_CLOSE":
+            start = e + 1
+        else:
+            start = e
+        outs = resolve_exit(bars, start, Sig(s.i, s.is_buy, entry, s.sl, s.tp, risk, False, s.rule), bcfg.max_forward_candles, prefill)
+        rows.append(dict(t=bars[e].t, sig_t=bars[s.i + 1].t, is_buy=s.is_buy, entry=entry, sl=s.sl, tp=s.tp, risk=risk, outs=outs))
+    rows.sort(key=lambda r: r["sig_t"] if SIGNAL_ORDER else r["t"])
+    last_t = bars[-1].t if bars else None
+    for m in MODELS:
+        busy_until = None
+        for r in rows:
+            if not bcfg.allow_overlapping_trades and busy_until is not None and r["t"] < busy_until:
+                r.setdefault("skip", set()).add(m)
+                continue
+            oc, _px, xt, _n = r["outs"][m]
+            if not bcfg.allow_overlapping_trades:
+                if xt is not None:
+                    busy_until = xt
+                elif oc == "STILL_OPEN":
+                    busy_until = last_t
+    return rows
+
+
+def size_and_pnl(all_rows: List[Tuple[str, dict]], bcfg) -> None:
+    """One account across timeframes, FIXED_UNITS / FIXED_RISK_USD / PERCENT_OF_EQUITY."""
+    mode = v(bcfg.position_sizing_mode)
+    for m in MODELS:
+        events = []
+        for idx, (tf, r) in enumerate(all_rows):
+            events.append((r["t"], 0, tf, idx))
+            oc, _px, xt, _n = r["outs"][m]
+            if m not in r.get("skip", ()) and oc in ("WIN", "LOSS"):
+                events.append((xt, 1, tf, idx))
+        events.sort()
+        eq = bcfg.starting_capital
+        for _t, kind, _tf, idx in events:
+            r = all_rows[idx][1]
+            if kind == 0:
+                if m in r.get("skip", ()) or r["risk"] <= 0:
+                    r.setdefault("size", {})[m] = 0.0
+                    continue
+                if mode == "FIXED_UNITS":
+                    size = bcfg.position_size
+                elif mode == "FIXED_RISK_USD":
+                    size = bcfg.fixed_risk_usd / r["risk"]
+                else:
+                    if eq <= bcfg.equity_floor_usd or eq <= 0:
+                        size = 0.0
+                    else:
+                        cap = bcfg.starting_capital * (bcfg.max_equity_multiple if bcfg.max_equity_multiple > 0 else 50.0)
+                        size = min(eq, cap) * bcfg.risk_pct_of_equity / 100.0 / r["risk"]
+                r.setdefault("size", {})[m] = size
+            else:
+                oc, px, _xt, _n = r["outs"][m]
+                slip = bcfg.slippage_usd
+                ein = r["entry"] + slip if r["is_buy"] else r["entry"] - slip
+                eout = px - slip if r["is_buy"] else px + slip
+                pnl = ((eout - ein) if r["is_buy"] else (ein - eout)) * r["size"][m] - bcfg.commission_per_trade
+                r.setdefault("pnl", {})[m] = pnl
+                eq += pnl
+
+
+# ---------------------------------------------------------------------------- app side
+
+def app_rows(bcfg):
+    import backtest as bt
+    ledger, _ignored = bt.run_full_backtest(copy.deepcopy(bcfg))
+    out = []
+    for t in ledger:
+        s = t.signal
+        row = dict(tf=t.timeframe_folder, t=t.entry_time, is_buy=s.direction.value == "BUY",
+                   entry=float(s.entry_price), sl=float(s.stop_loss), tp=float(s.target), outs={}, pnl={}, skip=set())
+        for em, (oc, px, xt, n) in t.outcomes.items():
+            row["outs"][em.value] = (oc.value, px, xt, n)
+            if oc.value == "SKIPPED_OVERLAP":
+                row["skip"].add(em.value)
+            row["pnl"][em.value] = t.pnl.get(em, 0.0)
+        out.append(row)
+    return out
+
+
+def ref_rows(bcfg):
+    import backtest as bt  # only for the folder → label map and data root resolution
+    pt = bcfg.pattern_type
+    all_rows: List[Tuple[str, dict]] = []
+    for tf in bcfg.timeframes_to_test:
+        label = bcfg.timeframe_folder_to_logic_label.get(tf) or {
+            "1min": "1m", "3min": "3m", "5min": "5m", "10min": "10m",
+            "15min": "15m", "30min": "30m", "1hour": "1h",
+        }.get(tf, tf)
+        root, sym = bt.resolve_symbol_data_root(bcfg.data_root, bcfg.symbol, preferred="spot")
+        bars = read_bars(root, sym, tf, bcfg.start_date, bcfg.end_date)
+        if len(bars) < 3:
+            continue
+        cfg = bcfg.strategy_config
+        if pt == "doji":
+            sigs = doji_signals(bars, cfg, label)
+        elif pt == "hammer_with_candles_35":
+            raw = getattr(cfg, "entry_pullback_pct", None)
+            pull = 35.0 if raw in (None, "") else max(0.0, min(100.0, float(raw)))
+            sigs = hwc_signals(bars, cfg, label, pull)
+        elif pt in ("hammer_with_candles", "hammer_context"):
+            sigs = hwc_signals(bars, cfg, label, 0.0)
+        else:
+            sigs = hammer_signals(bars, cfg, label)
+        for r in simulate(bars, sigs, bcfg):
+            r["tf"] = tf
+            all_rows.append((tf, r))
+    size_and_pnl(all_rows, bcfg)
+    return [r for _tf, r in all_rows]
+
+
+def compare(app: List[dict], ref: List[dict]) -> List[str]:
+    key = lambda r: (r["tf"], r["t"], r["is_buy"])
+    a = {key(r): r for r in app}
+    b = {key(r): r for r in ref}
+    problems = []
+    for k in sorted(set(a) | set(b), key=lambda k: (k[1], k[0])):
+        if k not in a:
+            problems.append(f"missing in app: {k}")
+            continue
+        if k not in b:
+            problems.append(f"extra in app (reference has no trade): {k}")
+            continue
+        x, y = a[k], b[k]
+        for f in ("entry", "sl", "tp"):
+            if abs(x[f] - y[f]) > EPS:
+                problems.append(f"{k} {f}: app {x[f]} vs ref {y[f]}")
+        for m in MODELS:
+            if (m in x["skip"]) != (m in y.get("skip", set())):
+                problems.append(f"{k} {m} overlap skip: app {m in x['skip']} vs ref {m in y.get('skip', set())}")
+                continue
+            if m in x["skip"]:
+                continue
+            ao, ro = x["outs"][m], y["outs"][m]
+            if ao[0] != ro[0] or ao[2] != ro[2] or ao[3] != ro[3] or (
+                ao[1] is not None and ro[1] is not None and abs(ao[1] - ro[1]) > EPS
+            ):
+                problems.append(f"{k} {m} outcome: app {ao} vs ref {ro}")
+            ap, rp = x["pnl"].get(m, 0.0), y.get("pnl", {}).get(m, 0.0)
+            if abs(ap - rp) > 1e-4 * max(1.0, abs(rp)):
+                problems.append(f"{k} {m} pnl: app {ap:.4f} vs ref {rp:.4f}")
+    return problems
+
+
+# ---------------------------------------------------------------------------- configs
+
+def dashboard_configs(preset_files: List[str]):
+    """Real dashboard (offscreen) → exactly the configs a user's Run button builds."""
+    from PySide6.QtWidgets import QApplication
+    import dashboard
+
+    dashboard.BacktestDashboard._restore_session_state = lambda self: None
+    dashboard.BacktestDashboard._save_session_state = lambda self, force=False: None
+    app = QApplication.instance() or QApplication([])
+    w = dashboard.BacktestDashboard()
+    app.processEvents()
+    out = []
+    for pf in preset_files:
+        with open(pf, encoding="utf-8") as f:
+            data = json.load(f)
+        w._apply_preset_snapshot(data)
+        app.processEvents()
+        strat = w._build_strategy_config()
+        bcfg = w._build_backtest_config(strat)
+        out.append((os.path.basename(pf), bcfg))
+    return out
+
+
+def variants(name: str, bcfg):
+    """A few rule variants per pattern so every branch is exercised."""
+    yield name, bcfg
+    pt = bcfg.pattern_type
+    s = bcfg.strategy_config
+
+    def mk(tag, **changes):
+        c = copy.deepcopy(bcfg)
+        for k, val in changes.items():
+            if k.startswith("bt_"):
+                setattr(c, k[3:], val)
+            else:
+                setattr(c.strategy_config, k, val)
+        return f"{name} [{tag}]", c
+
+    import logic as lg
+    yield mk("flat $1 buffer, fixed units",
+             buffer_mode=lg.BufferMode.FLAT_AMOUNT, sl_buffer_flat=1.0,
+             inverted_buffer_mode=lg.BufferMode.FLAT_AMOUNT, inverted_sl_buffer_flat=1.0,
+             bt_position_sizing_mode=__import__("backtest").PositionSizingMode.FIXED_UNITS, bt_position_size=0.5)
+    yield mk("fixed SL $4 from entry, % equity, costs",
+             sl_mode=lg.StopLossMode.FIXED_FROM_ENTRY, sl_fixed_distance=4.0,
+             inverted_sl_mode=lg.StopLossMode.FIXED_FROM_ENTRY, inverted_sl_fixed_distance=4.0,
+             bt_position_sizing_mode=__import__("backtest").PositionSizingMode.PERCENT_OF_EQUITY,
+             bt_risk_pct_of_equity=1.0, bt_slippage_usd=0.1, bt_commission_per_trade=3.0)
+    yield mk("next candle close entry, overlap allowed",
+             entry_rule=lg.EntryRule.NEXT_CANDLE_CLOSE, inverted_entry_rule=lg.EntryRule.NEXT_CANDLE_CLOSE,
+             bt_allow_overlapping_trades=True)
+    yield mk("risk limit off",
+             enable_risk_limit=False)
+    if pt.startswith("hammer_with_candles") or pt == "hammer_context":
+        yield mk("lookback 0, wick off", lookback_candles=0, buy_require_wick=False, sell_require_wick=False)
+        yield mk("min wick 40%", buy_min_lower_wick_enabled=True, buy_min_lower_wick_pct=40.0,
+                 sell_min_upper_wick_enabled=True, sell_min_upper_wick_pct=40.0)
+    if pt == "hammer_with_candles_35":
+        yield mk("pullback 60%", entry_pullback_pct=60.0)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--start", default="2025-01-01")
+    ap.add_argument("--end", default="2026-07-02")
+    ap.add_argument("--tfs", nargs="+", default=["5min", "15min", "1hour"])
+    ap.add_argument("--presets", nargs="*", default=None)
+    args = ap.parse_args()
+    presets = args.presets or sorted(glob.glob(os.path.join(ROOT, "presets", "*.json")))
+
+    import contextlib
+    import io
+
+    configs = dashboard_configs(presets)
+    extra = []
+    for name, c in configs:
+        if c.pattern_type == "hammer":
+            d = copy.deepcopy(c)
+            import doji_logic
+            d.pattern_type = "doji"
+            d.strategy_config = doji_logic.DojiStrategyConfig()
+            extra.append(("Doji (defaults)", d))
+            for mode in ("CANDLE_COLOR", "FIXED_SELL", "NEXT_CANDLE_COLOR"):
+                e = copy.deepcopy(d)
+                e.strategy_config.doji_direction_mode = doji_logic.DojiDirectionMode(mode)
+                e.strategy_config.doji_style = doji_logic.DojiStyle.DRAGONFLY if mode == "FIXED_SELL" else doji_logic.DojiStyle.ANY
+                extra.append((f"Doji {mode}", e))
+    total_bad = 0
+    for name, base in configs + extra:
+        for vname, bcfg in variants(name, base):
+            bcfg.start_date = datetime.strptime(args.start, "%Y-%m-%d")
+            bcfg.end_date = datetime.strptime(args.end, "%Y-%m-%d")
+            bcfg.timeframes_to_test = list(args.tfs)
+            bcfg.indicator_stack = type(bcfg.indicator_stack)()
+            bcfg.sessions_enabled = ["Asian", "London", "US"]
+            bcfg.ist_time_filter_enabled = False
+            with contextlib.redirect_stdout(io.StringIO()):
+                app = app_rows(bcfg)
+            ref = ref_rows(bcfg)
+            probs = compare(app, ref)
+            taken = sum(1 for r in app if "worst_case" not in r["skip"])
+            status = "OK " if not probs else "BAD"
+            print(f"{status} {vname:70} trades={len(app):5} (taken worst={taken}) diffs={len(probs)}")
+            for p in probs[:8]:
+                print("     ", p)
+            total_bad += len(probs)
+    print("\nALL MATCH" if total_bad == 0 else f"\n{total_bad} differences")
+    return 1 if total_bad else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

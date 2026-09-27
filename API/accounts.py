@@ -8,6 +8,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from . import secret_store
+
 
 KIND_HEADLESS = "headless_mt5"  # local terminal, hidden from UI
 KIND_CLOUD = "cloud_api"  # future vendor REST when docs arrive
@@ -30,7 +32,7 @@ class ApiAccount:
     api_account_id: str = ""
     enabled: bool = True
     notes: str = ""
-    # In-memory only — never written to disk
+    # Written to disk only encrypted for this Windows user (see secret_store)
     password: str = ""
     api_key: str = ""
 
@@ -86,7 +88,7 @@ class ApiAccountStore:
 
 
 def account_to_dict(acc: ApiAccount) -> Dict[str, Any]:
-    return {
+    row = {
         "id": acc.id,
         "name": acc.name,
         "kind": acc.kind,
@@ -97,8 +99,13 @@ def account_to_dict(acc: ApiAccount) -> Dict[str, Any]:
         "api_account_id": acc.api_account_id,
         "enabled": bool(acc.enabled),
         "notes": acc.notes,
-        # password / api_key intentionally omitted
     }
+    # Never plain text: DPAPI-encrypted, or left out when encryption is unavailable.
+    for key, secret in (("password_protected", acc.password), ("api_key_protected", acc.api_key)):
+        sealed = secret_store.protect(secret or "")
+        if sealed:
+            row[key] = sealed
+    return row
 
 
 def account_from_dict(row: Dict[str, Any]) -> ApiAccount:
@@ -116,6 +123,8 @@ def account_from_dict(row: Dict[str, Any]) -> ApiAccount:
         api_account_id=str(row.get("api_account_id") or "").strip(),
         enabled=bool(row.get("enabled", True)),
         notes=str(row.get("notes") or "").strip(),
+        password=secret_store.unprotect(str(row.get("password_protected") or "")),
+        api_key=secret_store.unprotect(str(row.get("api_key_protected") or "")),
     )
 
 

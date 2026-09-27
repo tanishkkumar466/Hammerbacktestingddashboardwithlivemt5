@@ -1179,6 +1179,11 @@ def simulate_timeframe_outcomes(
         )
         raw_results.append((sig, raw_outcomes))
 
+    if any(getattr(sig, "await_limit_fill", False) for sig, _ in raw_results):
+        # Pullback limits fill later than their signal bar: check overlap in real fill
+        # order, or a late fill blocks trades that filled (and closed) before it.
+        raw_results.sort(key=lambda item: item[0].entry_candle.timestamp)
+
     # ---- overlap filtering: mark SKIPPED_OVERLAP where a prior trade is
     #      still open at this signal's entry time (per exit model) ----
     filtered_outcomes: Dict[ExitModel, List[Tuple["logic.TradeSignal", TradeOutcome, Optional[float], Optional[datetime], Optional[int]]]] = {
@@ -1338,6 +1343,35 @@ def run_full_backtest(config: BacktestConfig) -> Tuple[List[SimulatedTrade], Lis
 # SECTION 7: LEDGER -> POLARS DATAFRAME (bridge into vectorized metrics)
 # ============================================================================
 
+EXIT_REASON_TP = "TP"
+EXIT_REASON_SL = "SL"
+EXIT_REASON_GAP_SL = "Gap past SL"
+
+
+def exit_reason_for(
+    direction: "logic.TradeDirection",
+    outcome: TradeOutcome,
+    exit_price: Optional[float],
+    stop_loss: float,
+) -> str:
+    """
+    Why the trade closed. "Gap past SL": the bar opened beyond the stop
+    (weekend / news gap), so the exit is that open — the loss is larger
+    than stop distance × size, exactly like an MT5 stop filled at the gap.
+    """
+    if outcome == TradeOutcome.WIN:
+        return EXIT_REASON_TP
+    if outcome == TradeOutcome.LOSS:
+        if exit_price is not None:
+            px, sl = float(exit_price), float(stop_loss)
+            is_buy = direction == logic.TradeDirection.BUY
+            if (px < sl - 1e-9) if is_buy else (px > sl + 1e-9):
+                return EXIT_REASON_GAP_SL
+        return EXIT_REASON_SL
+    if outcome == TradeOutcome.SKIPPED_OVERLAP:
+        return "Skipped (overlap)"
+    return "Still open"
+
 def ledger_to_polars(
     trades: List[SimulatedTrade],
     *,
@@ -1362,7 +1396,7 @@ def ledger_to_polars(
             "stop_loss": pl.Float64, "target": pl.Float64,
             "risk_price_distance": pl.Float64, "rr_multiple_target": pl.Float64,
             "position_size": pl.Float64, "risk_usd": pl.Float64,
-            "exit_model": pl.Utf8, "outcome": pl.Utf8,
+            "exit_model": pl.Utf8, "outcome": pl.Utf8, "exit_reason": pl.Utf8,
             "exit_price": pl.Float64, "exit_time": pl.Datetime, "exit_time_ist": pl.Datetime,
             "bars_held": pl.Int64, "pnl_usd": pl.Float64, "equity_after": pl.Float64,
             "year": pl.Int32, "month_key": pl.Utf8, "session": pl.Utf8,
@@ -1405,6 +1439,7 @@ def ledger_to_polars(
             row["risk_usd"] = risk_usd
             row["exit_model"] = exit_model.value
             row["outcome"] = outcome.value
+            row["exit_reason"] = exit_reason_for(sig.direction, outcome, exit_price, sig.stop_loss)
             row["exit_price"] = exit_price
             row["exit_time"] = exit_time
             row["exit_time_ist"] = sessions.broker_to_ist(exit_time, broker_utc_offset_hours)
@@ -1428,8 +1463,11 @@ def ledger_to_polars(
 def _add_helper_columns(df: pl.DataFrame) -> pl.DataFrame:
     """Adds boolean/derived columns used repeatedly by the metrics
     expressions below, computed once as vectorized Polars expressions."""
+    if "exit_reason" not in df.columns:
+        df = df.with_columns(pl.lit(None, dtype=pl.Utf8).alias("exit_reason"))
     return df.with_columns([
         (pl.col("outcome") == "WIN").alias("is_win"),
+        (pl.col("exit_reason") == EXIT_REASON_GAP_SL).fill_null(False).alias("is_gap_sl"),
         (pl.col("outcome") == "LOSS").alias("is_loss"),
         (pl.col("outcome") == "STILL_OPEN").alias("is_still_open"),
         (pl.col("outcome") == "SKIPPED_OVERLAP").alias("is_skipped"),
@@ -1539,6 +1577,7 @@ def compute_metrics_grouped(
         pl.col("loss_pnl").sum().alias("gross_loss"),
         pl.col("win_pnl").max().alias("largest_win_usd"),
         pl.col("loss_pnl").min().alias("largest_loss_usd"),
+        pl.col("is_gap_sl").sum().alias("gap_past_sl_losses"),
         pl.col("win_bars").mean().alias("avg_bars_held_win"),
         pl.col("loss_bars").mean().alias("avg_bars_held_loss"),
         pl.col("r_multiple").filter(pl.col("outcome").is_in(["WIN", "LOSS"])).mean().alias("avg_rr_achieved"),
@@ -1643,7 +1682,7 @@ def compute_metrics_grouped(
         "group", "exit_model", "total_signals", "total_trades", "skipped_overlap",
         "still_open", "wins", "losses", "win_rate_pct", "gross_profit", "gross_loss",
         "net_pnl", "avg_win_usd", "avg_loss_usd", "avg_trade_usd", "largest_win_usd",
-        "largest_loss_usd", "profit_factor", "expectancy_usd", "payoff_ratio",
+        "largest_loss_usd", "gap_past_sl_losses", "profit_factor", "expectancy_usd", "payoff_ratio",
         "avg_rr_achieved", "avg_bars_held_win", "avg_bars_held_loss",
         "max_drawdown_usd", "max_drawdown_pct", "max_consecutive_wins",
         "max_consecutive_losses", "sharpe_ratio", "sortino_ratio",

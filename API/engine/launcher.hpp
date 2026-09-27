@@ -35,6 +35,9 @@ public:
     void set_default_mt5_path(std::string path);
     std::string default_mt5_path() const;
 
+    // false (default): every window of a launched terminal is kept hidden while it runs.
+    void set_show_windows(bool show);
+
     LaunchResult start_account(
         const std::string& account_id,
         const std::string& mt5_path_override,
@@ -61,6 +64,7 @@ private:
 
     std::string data_root_;
     std::string default_mt5_path_;
+    bool show_windows_ = false;
     mutable std::mutex mu_;
     std::unordered_map<std::string, uint32_t> pids_;
 };

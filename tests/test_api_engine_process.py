@@ -199,6 +199,24 @@ def test_ensure_running_launches_hidden_and_waits_for_health(tmp_path):
     assert not ep.started_by_us
 
 
+@pytest.mark.parametrize("env, want_show", [(None, False), ("1", True), ("0", False)])
+def test_engine_hides_mt5_windows_unless_asked_to_show(tmp_path, monkeypatch, env, want_show):
+    if env is None:
+        monkeypatch.delenv("HAMMER_SHOW_MT5", raising=False)
+    else:
+        monkeypatch.setenv("HAMMER_SHOW_MT5", env)
+    calls = []
+
+    def popen(args, **kw):
+        calls.append(args)
+        return _FakeProc()
+
+    ep = EngineProcess(_FakeClient([OFFLINE, ONLINE], port=17223), app_dir=_engine_app(tmp_path),
+                       popen=popen, platform="win32", install_dir=str(tmp_path / "installed"))
+    assert ep.ensure_running(timeout_sec=5, poll_sec=0.01).ok
+    assert ("--show-terminals" in calls[0]) is want_show
+
+
 def test_ensure_running_reports_early_exit_with_log_tail(tmp_path):
     install = tmp_path / "installed"
     install.mkdir()

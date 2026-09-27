@@ -1814,6 +1814,13 @@ RESULT_FG_WIN = QColor("#137333")
 RESULT_FG_LOSS = QColor("#C5221F")
 TRADE_LEDGER_DISPLAY_MAX_ROWS = 2500
 
+RESULTS_MAX_SL_NOTE = (
+    '<br><b>Max SL</b> caps the stop <b>distance</b>; a normal SL loss = distance × position size. '
+    '<b>Gap Past Sl Losses</b> = the market opened beyond the SL (weekend / news gap), so the '
+    'exit is that open price — like an MT5 stop — and the loss can be bigger than Max SL × size. '
+    'Trades tab → sort <b>biggest loss first</b> and read <b>Exit Reason</b>.'
+)
+
 
 def _normalize_result_label(val) -> str:
     if val is None:
@@ -4467,7 +4474,8 @@ class ApiAccountDialog(QDialog):
         tip = QLabel(
             "Any broker account — login, password, and the exact server name "
             "your broker gives you. Connect from the table; no charts open here. "
-            "Password is kept in memory for this session only."
+            "The password is saved encrypted for your Windows user on this PC, "
+            "so you do not have to type it again after restarting the app."
         )
         tip.setWordWrap(True)
         tip.setObjectName("sectionHint")
@@ -4480,7 +4488,7 @@ class ApiAccountDialog(QDialog):
         self.login_edit.setPlaceholderText("Account number")
         self.password_edit = QLineEdit(account.password if account else "")
         self.password_edit.setEchoMode(QLineEdit.Password)
-        self.password_edit.setPlaceholderText("Session only — not saved to disk")
+        self.password_edit.setPlaceholderText("Saved encrypted on this PC")
         self.server_edit = QLineEdit(account.server if account else "")
         self.server_edit.setPlaceholderText("Exact broker server name")
         self.server_edit.setToolTip(
@@ -5117,6 +5125,7 @@ class PresetManagerDialog(QDialog):
             idx = self._dash.preset_combo.findData(name)
             if idx >= 0:
                 self._dash.preset_combo.setCurrentIndex(idx)
+                self._dash._active_preset_file = name
         self._dash._focus_backtest_params_dock()
         self._dash._set_app_status(f"Loaded preset {name} into Parameters.")
 
@@ -6166,6 +6175,7 @@ class BacktestDashboard(QMainWindow):
                 combo.blockSignals(True)
                 combo.setCurrentIndex(idx)
                 combo.blockSignals(False)
+                self._active_preset_file = preset_file
 
         params = data.get("parameters")
         if isinstance(params, dict) and params:
@@ -6943,6 +6953,12 @@ class BacktestDashboard(QMainWindow):
         export_action.triggered.connect(self._export_run_history_to_excel)
         run_menu.addAction(export_action)
 
+        save_preset_action = QAction("Save Preset", self)
+        save_preset_action.setShortcut(QKeySequence("Ctrl+S"))
+        save_preset_action.setShortcutContext(Qt.WindowShortcut)
+        save_preset_action.triggered.connect(self._quick_save_preset)
+        run_menu.addAction(save_preset_action)
+
         verify_dir_action = QAction("Verify hammer direction rules (self-test)", self)
         verify_dir_action.triggered.connect(self._verify_hammer_direction_rules)
         run_menu.addAction(verify_dir_action)
@@ -7027,6 +7043,7 @@ class BacktestDashboard(QMainWindow):
             "F6   Open Output Folder\n"
             "F7   Open Charts Folder\n"
             "Ctrl+E   Export Run History to Excel\n"
+            "Ctrl+S   Save settings into the selected preset\n"
             "F3   Toggle Backtest Parameters panel\n"
             "F4   Toggle Pattern & Preview panel\n"
             "F8   Toggle Results panel\n"
@@ -8098,15 +8115,23 @@ class BacktestDashboard(QMainWindow):
         load_preset_btn = QPushButton("Load preset")
         load_preset_btn.setObjectName("secondaryButton")
         load_preset_btn.clicked.connect(self._load_selected_preset)
-        save_preset_btn = QPushButton("Save current settings…")
+        save_preset_btn = QPushButton("Save")
         save_preset_btn.setObjectName("secondaryButton")
-        save_preset_btn.setToolTip("Snapshot whatever is on screen now (all tabs).")
-        save_preset_btn.clicked.connect(self._save_preset_dialog)
+        save_preset_btn.setToolTip(
+            "Save the settings on screen (all tabs) into the selected preset — no name to type. "
+            "Shortcut: Ctrl+S. With no preset selected it asks for a name once."
+        )
+        save_preset_btn.clicked.connect(self._quick_save_preset)
+        save_as_preset_btn = QPushButton("Save as new…")
+        save_as_preset_btn.setObjectName("secondaryButton")
+        save_as_preset_btn.setToolTip("Save the settings on screen as a new preset with its own name.")
+        save_as_preset_btn.clicked.connect(self._save_preset_dialog)
         delete_preset_btn = QPushButton("Delete")
         delete_preset_btn.setObjectName("secondaryButton")
         delete_preset_btn.clicked.connect(self._delete_selected_preset)
         preset_row.addWidget(load_preset_btn)
         preset_row.addWidget(save_preset_btn)
+        preset_row.addWidget(save_as_preset_btn)
         preset_row.addWidget(delete_preset_btn)
         preset_layout.addLayout(preset_row)
         layout.addWidget(preset_box)
@@ -10116,7 +10141,8 @@ class BacktestDashboard(QMainWindow):
             QMessageBox.warning(
                 self,
                 "API Accounts",
-                "Enter password (session) for:\n• " + "\n• ".join(missing_pw[:8]),
+                "Enter the password (Edit account) for:\n• " + "\n• ".join(missing_pw[:8])
+                + "\n\nIt is saved encrypted on this PC, so you only enter it once.",
             )
             return
 
@@ -10241,7 +10267,7 @@ class BacktestDashboard(QMainWindow):
             QMessageBox.warning(
                 self,
                 "API Accounts",
-                "Enter the account password (kept in memory for this session only).",
+                "Enter the account password (Edit account). It is saved encrypted on this PC.",
             )
             return
         runtime_path = self._resolve_api_runtime_path(acc)
@@ -14155,6 +14181,7 @@ class BacktestDashboard(QMainWindow):
             f'({sessions.BROKER_TIME_LABEL} or IST — Timeframes tab). Filter sessions / IST window there. '
             'Session <b>Net PnL / wins / losses</b> sum to Overall; session Max DD and Return % are '
             '<b>as if that session alone</b> (not additive across sessions).'
+            + RESULTS_MAX_SL_NOTE
         )
         self.results_color_legend.setTextFormat(Qt.RichText)
         self.results_color_legend.setObjectName("sectionHint")
@@ -15867,6 +15894,7 @@ class BacktestDashboard(QMainWindow):
             'Trades tab shows <b>Entry Time Ist</b> / <b>Exit Time Ist</b>. '
             'Session <b>Net PnL / wins / losses</b> sum to Overall; session Max DD and Return % are '
             '<b>as if that session alone</b> (not additive across sessions).'
+            + RESULTS_MAX_SL_NOTE
         )
 
     def _clear_vbox(self, layout: QVBoxLayout) -> None:
@@ -16782,8 +16810,45 @@ class BacktestDashboard(QMainWindow):
             )
             if ans != QMessageBox.Yes:
                 return
+        self._write_preset_file(filename, name.strip())
+
+    def _quick_save_preset(self):
+        """Save into the selected preset without asking for a name (Save / Ctrl+S)."""
+        if not hasattr(self, "preset_combo"):
+            return
+        filename = str(self.preset_combo.currentData() or "")
+        if not filename:
+            self._save_preset_dialog()
+            return
+        path = self._preset_path(filename)
+        display_name = filename[:-5].replace("_", " ")
+        if os.path.isfile(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    meta = json.load(f)
+                if isinstance(meta, dict) and meta.get("display_name"):
+                    display_name = str(meta["display_name"])
+            except (OSError, json.JSONDecodeError, TypeError):
+                pass
+        active = getattr(self, "_active_preset_file", "")
+        if filename != active:
+            # Picked in the list but never loaded: the form may hold another preset's settings.
+            note = f"You are working on '{active}'. " if active else ""
+            ans = QMessageBox.question(
+                self, "Save into this preset?",
+                f"{note}Overwrite '{display_name}' with the settings on screen?\n\n"
+                "Tip: click Load preset first to edit a preset, or use Save as new… to keep both.",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
+        self._write_preset_file(filename, display_name)
+
+    def _write_preset_file(self, filename: str, display_name: str) -> bool:
+        os.makedirs(PRESETS_DIR, exist_ok=True)
+        path = self._preset_path(filename)
         payload = self._collect_preset_snapshot()
-        payload["display_name"] = name.strip()
+        payload["display_name"] = display_name
         try:
             from API.preset_meta import stamp_preset_meta
 
@@ -16795,7 +16860,8 @@ class BacktestDashboard(QMainWindow):
                 json.dump(payload, f, indent=2)
         except OSError as e:
             QMessageBox.critical(self, "Save Failed", str(e))
-            return
+            return False
+        self._active_preset_file = filename
         self._refresh_preset_combo(keep_selection=True)
         idx = self.preset_combo.findData(filename)
         if idx >= 0:
@@ -16803,8 +16869,9 @@ class BacktestDashboard(QMainWindow):
         tfs = payload.get("enabled_timeframes") or []
         tf_note = f" · TFs: {', '.join(tfs)}" if tfs else ""
         self._set_app_status(
-            f"Saved {filename} at {payload.get('saved_at', '')}{tf_note}"
+            f"Saved {display_name} ({filename}) at {payload.get('saved_at', '')}{tf_note}"
         )
+        return True
 
     def _load_selected_preset(self):
         filename = self.preset_combo.currentData()
@@ -16828,6 +16895,7 @@ class BacktestDashboard(QMainWindow):
             QMessageBox.critical(self, "Load Failed", str(e))
             return
         self._apply_preset_snapshot(data)
+        self._active_preset_file = filename
         self._set_app_status(f"Loaded saved settings from {filename}.")
         self._refresh_live_strategy_summary()
 
@@ -16852,6 +16920,8 @@ class BacktestDashboard(QMainWindow):
         except OSError as e:
             QMessageBox.critical(self, "Delete Failed", str(e))
             return
+        if getattr(self, "_active_preset_file", "") == filename:
+            self._active_preset_file = ""
         self._refresh_preset_combo(keep_selection=False)
         self._set_app_status(f"Deleted {filename}. Current form values unchanged.")
 

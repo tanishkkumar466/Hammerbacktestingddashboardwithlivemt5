@@ -8,10 +8,42 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import threading
+import time
 
 import logic
+from terminal_window import TerminalWindowHider
+
+# MetaTrader5 package could not talk to the terminal: -10001 send failed, -10002 receive
+# failed, -10003 IPC init failed, -10004 no IPC, -10005 IPC timeout.
+MT5_IPC_ERROR_CODES = frozenset({-10001, -10002, -10003, -10004, -10005})
+MT5_AUTH_FAILED = -6
+CONNECT_TIMEOUT_MS = 120_000
+CONNECT_RETRY_DELAYS_SEC = (3.0, 8.0, 15.0)
+
+
+def mt5_error_code(err: Any) -> Optional[int]:
+    try:
+        return int(err[0])
+    except (TypeError, ValueError, IndexError, KeyError):
+        return None
+
+
+def is_mt5_ipc_error(err: Any) -> bool:
+    return mt5_error_code(err) in MT5_IPC_ERROR_CODES
+
+
+def explain_mt5_error(err: Any) -> str:
+    code = mt5_error_code(err)
+    if code in MT5_IPC_ERROR_CODES:
+        return (
+            "the MT5 terminal did not answer (usually it is still starting or updating, "
+            "or Hammer and MT5 do not both run as Administrator / both as normal user)"
+        )
+    if code == MT5_AUTH_FAILED:
+        return "login refused — check the account login, password and server name"
+    return ""
 
 # Dashboard timeframe label -> (MT5 constant name, logic/backtest folder label)
 TIMEFRAME_MT5_MAP: Dict[str, Tuple[str, str]] = {
@@ -121,17 +153,29 @@ class MT5Broker:
         self._connected = False
         # Shared by every live slot on this broker — MT5 Python is process-global.
         self.api_lock = threading.RLock()
+        self._window_hider = TerminalWindowHider()
+        # Last credentials that connected — used to reconnect when the terminal stops answering.
+        self._creds: Optional[BrokerCredentials] = None
+        self._sleep: Callable[[float], None] = time.sleep
 
     @property
     def is_connected(self) -> bool:
         return self._connected and self._mt5 is not None
 
     @property
+    def can_reconnect(self) -> bool:
+        return self._creds is not None
+
+    @property
     def raw_mt5(self):
         """Underlying MetaTrader5 module when connected (process-global)."""
         return self._mt5 if self.is_connected else None
 
-    def connect(self, creds: BrokerCredentials) -> Tuple[bool, str]:
+    def connect(
+        self,
+        creds: BrokerCredentials,
+        log: Optional[Callable[[str], None]] = None,
+    ) -> Tuple[bool, str]:
         try:
             import MetaTrader5 as mt5
         except ImportError:
@@ -140,38 +184,106 @@ class MT5Broker:
                 "    pip install MetaTrader5"
             )
 
-        self.disconnect()
+        self._close()
+        if creds is not self._creds:
+            # A new login that fails must never let auto-reconnect fall back to the old account.
+            self._creds = None
 
         path = (creds.terminal_path or "").strip()
+        init_kwargs: Dict[str, Any] = {"timeout": CONNECT_TIMEOUT_MS}
+        if path:
+            init_kwargs["path"] = path
+        login_in_initialize = False
         if path and creds.portable:
-            ok = mt5.initialize(path=path, portable=True)
-        elif path:
-            ok = mt5.initialize(path=path)
-        else:
-            ok = mt5.initialize()
-        if not ok:
-            err = mt5.last_error()
-            return False, f"MT5 initialize() failed: {err}"
+            init_kwargs["portable"] = True
+            if creds.login:
+                # API accounts: the fresh terminal logs straight into this account on start.
+                init_kwargs.update(
+                    login=int(creds.login),
+                    password=creds.password or "",
+                    server=(creds.server or "").strip(),
+                )
+                login_in_initialize = True
+            # Before initialize(): it may start the terminal itself and wait for it to boot.
+            self._window_hider.start(path)
 
-        if creds.login:
-            authorized = mt5.login(
-                login=int(creds.login),
-                password=creds.password or "",
-                server=(creds.server or "").strip() or None,
+        attempts = len(CONNECT_RETRY_DELAYS_SEC) + 1
+        ok, err, stage = False, None, "initialize()"
+        for attempt in range(1, attempts + 1):
+            ok, err, stage = self._initialize_and_login(
+                mt5, init_kwargs, creds, login=bool(creds.login) and not login_in_initialize,
             )
-            if not authorized:
-                err = mt5.last_error()
+            if ok:
+                break
+            try:
                 mt5.shutdown()
-                return False, f"MT5 login failed: {err}"
+            except Exception:
+                pass
+            if not is_mt5_ipc_error(err) or attempt == attempts:
+                break
+            delay = CONNECT_RETRY_DELAYS_SEC[attempt - 1]
+            if log is not None:
+                log(
+                    f"MT5 {stage}: {err} — {explain_mt5_error(err)}. "
+                    f"Retrying in {delay:g}s (try {attempt + 1}/{attempts})…"
+                )
+            self._sleep(delay)
+        if not ok:
+            self._window_hider.stop()
+            tries = f" after {attempt} tries" if attempt > 1 else ""
+            hint = explain_mt5_error(err)
+            return False, f"MT5 {stage} failed{tries}: {err}" + (f" — {hint}." if hint else "")
 
         self._mt5 = mt5
         self._connected = True
+        self._creds = creds
         info = mt5.account_info()
         if info is not None:
             return True, f"Connected — account {info.login} @ {info.server}"
         return True, "Connected to MT5 terminal."
 
+    @staticmethod
+    def _initialize_and_login(mt5, init_kwargs, creds: BrokerCredentials, *, login: bool):
+        if not mt5.initialize(**init_kwargs):
+            return False, mt5.last_error(), "initialize()"
+        if login:
+            authorized = mt5.login(
+                login=int(creds.login),
+                password=creds.password or "",
+                server=(creds.server or "").strip() or None,
+                timeout=CONNECT_TIMEOUT_MS,
+            )
+            if not authorized:
+                return False, mt5.last_error(), "login"
+        return True, None, ""
+
+    def link_lost(self) -> bool:
+        """True when the terminal stopped answering (IPC error, terminal closed or crashed)."""
+        if self._mt5 is None:
+            return self._creds is not None
+        try:
+            if is_mt5_ipc_error(self._mt5.last_error()):
+                return True
+            return self._mt5.terminal_info() is None
+        except Exception:
+            return True
+
+    def reconnect(self, log: Optional[Callable[[str], None]] = None) -> Tuple[bool, str]:
+        """Reconnect with the last working credentials (shared by every slot on this broker)."""
+        with self.api_lock:
+            creds = self._creds
+            if creds is None:
+                return False, "never connected — nothing to reconnect"
+            if self.is_connected and not self.link_lost():
+                return True, "already reconnected"
+            return self.connect(creds, log=log)
+
     def disconnect(self) -> None:
+        self._close()
+        self._creds = None
+
+    def _close(self) -> None:
+        self._window_hider.stop()
         if self._mt5 is not None:
             try:
                 self._mt5.shutdown()
@@ -584,53 +696,49 @@ class MT5Broker:
             for p in list(positions):
                 if int(getattr(p, "magic", 0) or 0) not in wanted:
                     continue
-                symbol = str(p.symbol)
-                ticket = int(p.ticket)
-                volume = float(p.volume)
-                pos_type = int(p.type)
-                tick = self._mt5.symbol_info_tick(symbol)
-                if tick is None:
-                    failed += 1
-                    notes.append(f"#{ticket} no tick")
-                    continue
-                if pos_type == getattr(self._mt5, "POSITION_TYPE_BUY", 0):
-                    order_type = self._mt5.ORDER_TYPE_SELL
-                    price = float(tick.bid)
-                else:
-                    order_type = self._mt5.ORDER_TYPE_BUY
-                    price = float(tick.ask)
-                last_err = "close failed"
-                filling_modes = self._filling_modes_for_symbol(self._mt5.symbol_info(symbol))
-                ok = False
-                for type_filling in filling_modes or [getattr(self._mt5, "ORDER_FILLING_IOC", 1)]:
-                    request = {
-                        "action": self._mt5.TRADE_ACTION_DEAL,
-                        "symbol": symbol,
-                        "volume": volume,
-                        "type": order_type,
-                        "position": ticket,
-                        "price": price,
-                        "deviation": int(deviation),
-                        "magic": int(p.magic),
-                        "comment": "HammerFlatten"[:31],
-                        "type_time": self._mt5.ORDER_TIME_GTC,
-                        "type_filling": type_filling,
-                    }
-                    result = self._mt5.order_send(request)
-                    if result is not None and result.retcode == self._mt5.TRADE_RETCODE_DONE:
-                        ok = True
-                        break
-                    last_err = (
-                        f"#{ticket} {result.retcode if result else self._mt5.last_error()}"
-                    )
+                ok, err = self._market_close_position(p, deviation, "HammerFlatten")
                 if ok:
                     closed += 1
-                    notes.append(f"closed #{ticket} {symbol}")
+                    notes.append(f"closed #{int(p.ticket)} {p.symbol}")
                 else:
                     failed += 1
-                    notes.append(last_err)
+                    notes.append(f"#{int(p.ticket)} {err}")
             detail = "; ".join(notes) if notes else "No matching open positions."
             return closed, failed, detail
+
+    def _market_close_position(self, p, deviation: int, comment: str) -> Tuple[bool, str]:
+        """Close one open position at market. Returns (ok, error)."""
+        symbol = str(p.symbol)
+        tick = self._mt5.symbol_info_tick(symbol)
+        if tick is None:
+            return False, "no tick"
+        if int(p.type) == getattr(self._mt5, "POSITION_TYPE_BUY", 0):
+            order_type = self._mt5.ORDER_TYPE_SELL
+            price = float(tick.bid)
+        else:
+            order_type = self._mt5.ORDER_TYPE_BUY
+            price = float(tick.ask)
+        last_err = "close failed"
+        filling_modes = self._filling_modes_for_symbol(self._mt5.symbol_info(symbol))
+        for type_filling in filling_modes or [getattr(self._mt5, "ORDER_FILLING_IOC", 1)]:
+            request = {
+                "action": self._mt5.TRADE_ACTION_DEAL,
+                "symbol": symbol,
+                "volume": float(p.volume),
+                "type": order_type,
+                "position": int(p.ticket),
+                "price": price,
+                "deviation": int(deviation),
+                "magic": int(p.magic),
+                "comment": comment[:31],
+                "type_time": self._mt5.ORDER_TIME_GTC,
+                "type_filling": type_filling,
+            }
+            result = self._mt5.order_send(request)
+            if result is not None and result.retcode == self._mt5.TRADE_RETCODE_DONE:
+                return True, ""
+            last_err = str(result.retcode if result else self._mt5.last_error())
+        return False, last_err
 
     def _filling_modes_for_symbol(self, sym_info) -> List[int]:
         """Broker-supported order filling modes, most preferred first."""
@@ -767,42 +875,126 @@ class MT5Broker:
                 tp_n = self._normalize_price(sym_info, ref - min_dist)
         return sl_n, tp_n
 
-    def _attach_sl_tp_to_position(
-        self,
-        symbol: str,
-        magic: int,
-        sl: float,
-        tp: float,
-    ) -> Tuple[bool, str]:
-        if not self.is_connected:
-            return False, "Not connected."
+    @staticmethod
+    def _stop_check_price(direction: logic.TradeDirection, tick) -> float:
+        """MT5 triggers a BUY's SL/TP on the bid and a SELL's on the ask."""
+        if direction == logic.TradeDirection.BUY:
+            return float(tick.bid)
+        return float(tick.ask)
+
+    @staticmethod
+    def _stops_already_crossed(
+        direction: logic.TradeDirection, tick, sl: float, tp: float,
+    ) -> Optional[str]:
+        """Reason text when the live quote is already at/through SL or TP (e.g. wide spread)."""
+        bid, ask = float(tick.bid), float(tick.ask)
+        spread = f"spread {ask - bid:.5g}"
+        if direction == logic.TradeDirection.BUY:
+            if sl and float(sl) >= bid:
+                return (
+                    f"Stop loss {float(sl)} is at/above bid {bid} ({spread}) — "
+                    "price is already through the stop, trade skipped."
+                )
+            if tp and float(tp) <= bid:
+                return (
+                    f"Take profit {float(tp)} is at/below bid {bid} ({spread}) — "
+                    "target already reached, trade skipped."
+                )
+        else:
+            if sl and float(sl) <= ask:
+                return (
+                    f"Stop loss {float(sl)} is at/below ask {ask} ({spread}) — "
+                    "price is already through the stop, trade skipped."
+                )
+            if tp and float(tp) >= ask:
+                return (
+                    f"Take profit {float(tp)} is at/above ask {ask} ({spread}) — "
+                    "target already reached, trade skipped."
+                )
+        return None
+
+    def _find_own_position(self, symbol: str, magic: int, order_id: Optional[int]):
+        """The position opened by order_id, else the newest position with this magic."""
         positions = self._mt5.positions_get(symbol=symbol)
-        if not positions:
-            return False, "No open position to attach SL/TP."
-        ticket = None
-        for p in positions:
-            if int(p.magic) == int(magic):
-                ticket = int(p.ticket)
-                break
-        if ticket is None:
-            return False, "No position with this magic number."
-        sym_info = self._mt5.symbol_info(symbol)
-        if sym_info is None:
-            return False, "Symbol info unavailable."
+        own = [p for p in (positions or ()) if int(getattr(p, "magic", 0) or 0) == int(magic)]
+        if not own:
+            return None
+        if order_id:
+            for p in own:
+                if int(getattr(p, "ticket", 0) or 0) == int(order_id) or int(
+                    getattr(p, "identifier", 0) or 0
+                ) == int(order_id):
+                    return p
+        return max(
+            own,
+            key=lambda p: (
+                int(getattr(p, "time_msc", 0) or 0),
+                int(getattr(p, "time", 0) or 0),
+                int(getattr(p, "ticket", 0) or 0),
+            ),
+        )
+
+    def _set_position_sl_tp(self, p, sl: float, tp: float) -> Tuple[bool, str]:
         request = {
             "action": self._mt5.TRADE_ACTION_SLTP,
-            "position": ticket,
-            "symbol": symbol,
+            "position": int(p.ticket),
+            "symbol": str(p.symbol),
             "sl": float(sl),
             "tp": float(tp),
-            "magic": int(magic),
+            "magic": int(p.magic),
         }
         result = self._mt5.order_send(request)
         if result is None:
             return False, f"SLTP modify failed: {self._mt5.last_error()}"
         if result.retcode == self._mt5.TRADE_RETCODE_DONE:
-            return True, f"SL/TP set on position #{ticket}"
+            return True, f"SL/TP set on position #{int(p.ticket)}"
         return False, f"SLTP rejected: {result.retcode} — {result.comment}"
+
+    def _protect_or_close_position(
+        self,
+        symbol: str,
+        magic: int,
+        order_id: Optional[int],
+        direction: logic.TradeDirection,
+        sl: float,
+        tp: float,
+        deviation: int,
+    ) -> Tuple[bool, str]:
+        """
+        A market order filled without SL/TP: attach them now, or close the position.
+        Returns (True, note) only when the position is protected by a stop loss.
+        """
+        oid = f"#{order_id}" if order_id else "(no ticket)"
+        p = self._find_own_position(symbol, magic, order_id)
+        if p is None:
+            return False, (
+                f"DANGER: order {oid} filled without SL/TP and the position was not found "
+                "to protect it — check MT5 now."
+            )
+        tick = self._mt5.symbol_info_tick(symbol)
+        sym_info = self._mt5.symbol_info(symbol)
+        if tick is None or sym_info is None:
+            why = "no tick / symbol info to place the stop"
+        else:
+            why = self._stops_already_crossed(direction, tick, sl, tp) or ""
+            if not why:
+                sl2, tp2 = self._coerce_stops_to_broker(
+                    sym_info, direction, self._stop_check_price(direction, tick), sl, tp,
+                )
+                ok, msg = self._set_position_sl_tp(p, sl2, tp2)
+                if ok:
+                    return True, f"{msg} after fill (SL={sl2} TP={tp2})"
+                why = msg
+        closed, err = self._market_close_position(p, deviation, "HammerNoSL")
+        if closed:
+            return False, (
+                f"Order {oid} filled but SL/TP could not be attached ({why}) — "
+                "position closed immediately so it never runs without a stop loss."
+            )
+        return False, (
+            f"DANGER: order {oid} is OPEN WITHOUT STOP LOSS — SL/TP attach failed ({why}) "
+            f"and auto-close failed ({err}). Close it in MT5 now."
+        )
 
     def _compute_limit_price(
         self,
@@ -917,10 +1109,14 @@ class MT5Broker:
         if volume < float(sym_info.volume_min):
             return False, f"Volume {volume} below symbol minimum {sym_info.volume_min}.", None
 
-        sl, tp, stop_err = self._prepare_sl_tp(sym_info, direction, price, sl, tp)
+        crossed = self._stops_already_crossed(direction, tick, sl, tp)
+        if crossed:
+            return False, crossed, None
+        stop_ref = self._stop_check_price(direction, tick)
+        sl, tp, stop_err = self._prepare_sl_tp(sym_info, direction, stop_ref, sl, tp)
         if stop_err:
-            sl, tp = self._coerce_stops_to_broker(sym_info, direction, price, sl, tp)
-            sl, tp, stop_err = self._prepare_sl_tp(sym_info, direction, price, sl, tp)
+            sl, tp = self._coerce_stops_to_broker(sym_info, direction, stop_ref, sl, tp)
+            sl, tp, stop_err = self._prepare_sl_tp(sym_info, direction, stop_ref, sl, tp)
             if stop_err:
                 return False, stop_err, None
 
@@ -956,7 +1152,7 @@ class MT5Broker:
 
             last_err = f"Order rejected: {result.retcode} — {result.comment}"
             if result.retcode == retcode_invalid_stops:
-                sl2, tp2 = self._coerce_stops_to_broker(sym_info, direction, price, sl, tp)
+                sl2, tp2 = self._coerce_stops_to_broker(sym_info, direction, stop_ref, sl, tp)
                 request["sl"] = float(sl2)
                 request["tp"] = float(tp2)
                 request["type_filling"] = type_filling
@@ -964,15 +1160,19 @@ class MT5Broker:
                 if result2 and result2.retcode == self._mt5.TRADE_RETCODE_DONE:
                     oid = int(getattr(result2, "order", 0) or getattr(result2, "deal", 0) or 0)
                     return True, f"Order placed #{oid} @ {price} (widened SL/TP)", oid or None
+                # Some brokers only accept stops after the fill: enter without SL/TP, then
+                # attach them — the position is closed at once if they cannot be attached.
                 request["sl"] = 0.0
                 request["tp"] = 0.0
                 result3 = self._mt5.order_send(request)
                 if result3 and result3.retcode == self._mt5.TRADE_RETCODE_DONE:
                     oid = int(getattr(result3, "order", 0) or getattr(result3, "deal", 0) or 0)
-                    ok_sl, msg_sl = self._attach_sl_tp_to_position(symbol, magic, sl2, tp2)
+                    ok_sl, msg_sl = self._protect_or_close_position(
+                        symbol, magic, oid or None, direction, sl2, tp2, deviation,
+                    )
                     if ok_sl:
                         return True, f"Order #{oid} @ {price}; {msg_sl}", oid or None
-                    return True, f"Order #{oid} @ {price} (SL/TP attach failed: {msg_sl})", oid or None
+                    return False, msg_sl, oid or None
             if result.retcode != retcode_unsupported:
                 return False, last_err, None
 

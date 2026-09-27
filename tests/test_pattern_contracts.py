@@ -399,6 +399,36 @@ def test_signal_levels_obey_the_maths(label):
 
 
 @pytest.mark.parametrize("label", PATTERNS)
+def test_max_sl_limit_rejects_exactly_the_signals_above_it(label):
+    c = CONTRACTS[label]
+    free = {(s["signal_ts"], s["direction"]): s
+            for s in backtest_signals(c.pattern_type, c.make_config(0.0, 0.0)) if not s["ignored"]}
+
+    def risk(s):
+        return abs((s["signal_entry"] if s["await_fill"] else s["entry"]) - s["sl"])
+
+    risks = sorted(risk(s) for s in free.values())
+    limit = risks[len(risks) // 2]
+    cfg = copy.deepcopy(c.make_config(0.0, 0.0))
+    cfg.enable_risk_limit = True
+    cfg.timeframe_settings = {TF_LABEL: logic.TimeframeSetting(rr_multiple=RR, max_sl_usd=limit)}
+    limited = {(s["signal_ts"], s["direction"]): s for s in backtest_signals(c.pattern_type, cfg)}
+    rejected = kept = 0
+    for key, s in free.items():
+        got = limited.get(key)
+        assert got is not None, f"{label}: signal at {key[0]} vanished instead of being ignored"
+        if risk(s) > limit + 1e-9:
+            assert got["ignored"] and "exceeds max" in got["reason"], (
+                f"{label}: risk {risk(s):.2f} > max SL {limit:.2f} but {_describe(got)}"
+            )
+            rejected += 1
+        elif risk(s) < limit - 1e-9:
+            assert not got["ignored"], f"{label}: risk {risk(s):.2f} < max SL {limit:.2f} but {_describe(got)}"
+            kept += 1
+    assert rejected >= 3 and kept >= 3, f"{label}: limit not exercised (rejected {rejected}, kept {kept})"
+
+
+@pytest.mark.parametrize("label", PATTERNS)
 def test_entry_offset_moves_entry_by_exactly_the_row_value(label):
     c = CONTRACTS[label]
     o_buy, o_sell = 1.25, -0.75

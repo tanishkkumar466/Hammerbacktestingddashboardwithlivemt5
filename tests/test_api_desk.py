@@ -444,8 +444,9 @@ class _FakeMT5Broker:
         self.raw_mt5 = None
         self.creds = None
 
-    def connect(self, creds):
+    def connect(self, creds, log=None):
         self.creds = creds
+        self.connect_log = log
         self.is_connected = self.connect_ok
         return (self.connect_ok, "Connected" if self.connect_ok else "Authorization failed")
 

@@ -154,6 +154,8 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if ((a == "--mt5" || a == "-m") && i + 1 < argc) {
             launcher.set_default_mt5_path(argv[++i]);
+        } else if (a == "--show-terminals") {
+            launcher.set_show_windows(true);
         }
     }
 

@@ -20,6 +20,8 @@ from typing import Callable, List, Optional
 from .paths import api_terminals_root
 from .service import EngineStatus, HeadlessEngineClient
 
+from terminal_window import SHOW_MT5_ENV
+
 ENGINE_EXE = "hammer_mt5_engine.exe"
 ENGINE_MARKER = "hammer_mt5_engine"
 
@@ -182,8 +184,11 @@ class EngineProcess:
         except OSError:
             log_f = subprocess.DEVNULL
         try:
+            args = [exe, "--port", str(self.client.port)]
+            if os.environ.get(SHOW_MT5_ENV) == "1":
+                args.append("--show-terminals")
             self.proc = self._popen(
-                [exe, "--port", str(self.client.port)],
+                args,
                 cwd=os.path.dirname(exe),
                 stdin=subprocess.DEVNULL,
                 stdout=log_f,

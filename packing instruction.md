@@ -1,9 +1,32 @@
 # Packaging HammerCandleBacktestDashboard as a Windows .exe
 
-## Current release: v1.0.35
+## Current release: v1.0.36
 
-Bump `version.py` → commit → tag `v1.0.35` → push tag. GitHub Actions
+Bump `version.py` → commit → tag `v1.0.36` → push tag. GitHub Actions
 (`release-windows-exe.yml`) builds the Windows package on that tag.
+
+### v1.0.36 — what changed (client QA)
+
+**Must verify on Windows (demo accounts):**
+- **No trade without a stop loss:** a Live / API trade opens with SL and TP visible in MT5.
+  SELL stops are checked against the ask (spread included); a quote already through the
+  stop skips the trade; a fill whose SL/TP cannot be attached is closed at once
+  ("HammerNoSL"), otherwise the log shows `DANGER … close it in MT5 now`.
+- **MT5 reconnect:** close / restart MT5 while Live runs — log shows `reconnecting…` then
+  `Reconnected`; orders are never re-sent. A failed login to another account never
+  falls back to the previous account. IPC -10001 / -10005 at connect are retried.
+- **API accounts:** MT5 terminals run hidden and log in by themselves; the password is saved
+  encrypted (Windows DPAPI) — restart the app and Start without typing it again.
+- **Preset Save / Ctrl+S:** saves into the selected preset without asking for a name;
+  *Save as new…* keeps the old flow.
+- **Backtest — HWC 35%:** overlap is checked in real fill order (a late pullback fill no
+  longer blocks trades that filled and closed before it) → more HWC 35% trades than 1.0.35.
+- **Backtest — Max SL / big losses:** Max SL caps the stop *distance*; a normal SL loss is
+  distance × size. New ledger column **Exit Reason** (TP / SL / Gap past SL) and results row
+  **Gap Past Sl Losses** explain losses bigger than Max SL × size (market opened past the SL).
+
+Tests: `pytest tests` (543) + `python3.11 scripts/mutation_check.py --jobs 6`
+(84/84 injected bugs caught) + `scripts/independent_backtest_audit.py` (ALL MATCH).
 
 ### v1.0.35 — what changed (client QA)
 

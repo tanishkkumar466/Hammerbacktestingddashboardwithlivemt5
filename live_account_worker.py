@@ -82,7 +82,7 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
             portable=bool(msg.get("portable", False)),
         )
         log(f"Connecting MT5 for '{account_name}'…")
-        ok, text = broker.connect(creds)
+        ok, text = broker.connect(creds, log=log)
         log(text)
         if ok:
             emit("connected", message=text, account_info=_account_info())

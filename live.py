@@ -36,6 +36,7 @@ LogFn = Callable[[str], None]
 
 MAX_CONSECUTIVE_POLL_ERRORS = 25
 SIGNAL_COMPUTE_TIMEOUT_SEC = 90.0
+MT5_RECOVER_MIN_INTERVAL_SEC = 20.0
 
 
 def _is_frozen_build() -> bool:
@@ -1075,7 +1076,7 @@ class LiveTradingEngine:
             self._record_skip("STARTUP_FAIL", why)
             return
 
-        if not self.broker.is_connected:
+        if not self.broker.is_connected and not self._recover_mt5_link("not connected at start"):
             why = "MT5 not connected — connect in Live panel before Start."
             self.log(f"[ERROR] {why}")
             self._record_skip("STARTUP_FAIL", why)
@@ -1083,6 +1084,9 @@ class LiveTradingEngine:
 
         with self._broker_lock:
             ok_term, term_msg = self.broker.terminal_allows_trading()
+        if not ok_term and self._mt5_link_lost() and self._recover_mt5_link(term_msg):
+            with self._broker_lock:
+                ok_term, term_msg = self.broker.terminal_allows_trading()
         if not ok_term:
             self.log(f"[ERROR] {term_msg}")
             self._record_skip("STARTUP_FAIL", term_msg)
@@ -1477,6 +1481,26 @@ class LiveTradingEngine:
 
         return effective_mode, limit_price, sl, tp, exec_entry
 
+    def _mt5_link_lost(self) -> bool:
+        probe = getattr(self.broker, "link_lost", None)
+        try:
+            return bool(probe and probe())
+        except Exception:
+            return False
+
+    def _recover_mt5_link(self, reason: str) -> bool:
+        """Reconnect after the terminal stopped answering (IPC -10001/-10005, crash, restart)."""
+        if not getattr(self.broker, "can_reconnect", False):
+            return False
+        now = time.monotonic()
+        if now - getattr(self, "_last_mt5_recover", float("-inf")) < MT5_RECOVER_MIN_INTERVAL_SEC:
+            return False
+        self._last_mt5_recover = now
+        self.log(f"[LIVE] MT5 terminal stopped answering ({reason}) — reconnecting…")
+        ok, msg = self.broker.reconnect(log=self.log)
+        self.log(f"[LIVE] {'Reconnected' if ok else 'Reconnect failed'}: {msg}")
+        return ok
+
     def _fetch_rates_for_live(
         self,
         sym: str,
@@ -1489,6 +1513,9 @@ class LiveTradingEngine:
         """
         with self._broker_lock:
             closed, forming, err, meta = self.broker.fetch_rates(sym, timeframe_label, count)
+        if err and self._mt5_link_lost() and self._recover_mt5_link(err):
+            with self._broker_lock:
+                closed, forming, err, meta = self.broker.fetch_rates(sym, timeframe_label, count)
         if err or not closed:
             return closed, forming, err, meta
 
@@ -1512,7 +1539,7 @@ class LiveTradingEngine:
     def _poll_once(self, config_timeframe_label: str):
         """config_timeframe_label: dashboard TF key (1m, 1h, …) matching strategy timeframe_settings."""
         cfg = self.live_config
-        if not self.broker.is_connected:
+        if not self.broker.is_connected and not self._recover_mt5_link("MT5 disconnected"):
             self.log("[WARN] MT5 disconnected — poll skipped. Reconnect and Start live again.")
             return
         # Exit alerts must run every poll (not only on new bars)
