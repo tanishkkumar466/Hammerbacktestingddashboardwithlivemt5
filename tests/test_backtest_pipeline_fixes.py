@@ -135,11 +135,6 @@ def test_exit_scan_starts_on_first_live_bar():
         assert _exit_scan_start_index(sig, 5) == 5, rule
     close_sig = SimpleNamespace(await_limit_fill=False, entry_rule=R.NEXT_CANDLE_CLOSE.value)
     assert _exit_scan_start_index(close_sig, 5) == 6
-    # Legacy switch reproduces pre-1.0.34 numbers (entry bar ignored)
-    open_sig = SimpleNamespace(await_limit_fill=False, entry_rule=R.NEXT_CANDLE_OPEN.value)
-    assert _exit_scan_start_index(open_sig, 5, legacy_skip_entry_candle=True) == 6
-    limit_sig = SimpleNamespace(await_limit_fill=True)
-    assert _exit_scan_start_index(limit_sig, 5, legacy_skip_entry_candle=True) == 5
 
 
 def _resolve(direction, sl, tp, bars, **kw):
@@ -171,16 +166,37 @@ def test_gap_open_beyond_target_is_capped_at_target():
         assert out[m][0] == TradeOutcome.WIN and out[m][1] == 120.0
 
 
-def test_intrabar_limit_fill_ignores_target_before_fill():
-    # BUY limit 100 filled mid-bar (open 110 > limit); high 125 ≥ TP happened pre-fill
-    bars = [(110, 125, 99, 105), (105, 106, 104, 105)]
-    out = _resolve(TradeDirection.BUY, 90.0, 120.0, bars, prefill_first_bar=True)
-    assert out[ExitModel.BEST_CASE][0] == TradeOutcome.STILL_OPEN
+def test_intrabar_limit_fill_target_on_fill_bar_depends_on_exit_model():
+    # BUY limit 100 filled mid-bar (open 110 > limit); high 125 ≥ TP may be before or after the fill
+    red = [(110, 125, 99, 105), (105, 106, 104, 105)]
+    out = _resolve(TradeDirection.BUY, 90.0, 120.0, red, prefill_first_bar=True)
+    assert out[ExitModel.WORST_CASE][0] == TradeOutcome.STILL_OPEN
+    assert out[ExitModel.BEST_CASE] == (TradeOutcome.WIN, 120.0, datetime(2026, 1, 1), 1)
+    assert out[ExitModel.CANDLE_BIAS][0] == TradeOutcome.STILL_OPEN
+    green = [(110, 125, 99, 115)]
+    out = _resolve(TradeDirection.BUY, 90.0, 120.0, green, prefill_first_bar=True)
+    assert out[ExitModel.CANDLE_BIAS] == (TradeOutcome.WIN, 120.0, datetime(2026, 1, 1), 1)
     # SL beyond the limit on the fill bar is certain after the fill
     bars_sl = [(110, 111, 89, 95)]
     out = _resolve(TradeDirection.BUY, 90.0, 120.0, bars_sl, prefill_first_bar=True)
     for m in ExitModel:
         assert out[m][0] == TradeOutcome.LOSS and out[m][1] == 90.0
+    # SL and TP both on the fill bar: the exit models disagree
+    both = [(110, 125, 89, 95)]
+    out = _resolve(TradeDirection.BUY, 90.0, 120.0, both, prefill_first_bar=True)
+    assert out[ExitModel.WORST_CASE][0] == TradeOutcome.LOSS
+    assert out[ExitModel.BEST_CASE][0] == TradeOutcome.WIN
+    assert out[ExitModel.CANDLE_BIAS][0] == TradeOutcome.LOSS
+
+
+def test_limit_fill_models_still_open_after_fill_bar_continue_scanning():
+    # SELL limit filled mid-bar; TP 90 touched on the fill bar (green → not for candle bias),
+    # SL 110 hit on bar 2
+    bars = [(95, 101, 89, 96), (96, 99, 94, 97), (97, 111, 96, 108)]
+    out = _resolve(TradeDirection.SELL, 110.0, 90.0, bars, prefill_first_bar=True)
+    assert out[ExitModel.BEST_CASE] == (TradeOutcome.WIN, 90.0, datetime(2026, 1, 1), 1)
+    for m in (ExitModel.WORST_CASE, ExitModel.CANDLE_BIAS):
+        assert out[m] == (TradeOutcome.LOSS, 110.0, datetime(2026, 1, 1, 2), 3)
 
 
 def test_end_date_includes_the_whole_last_day(tmp_path):
@@ -250,14 +266,14 @@ def test_fast_and_vectorized_paths_agree():
         bars = list(zip(opens, highs, lows, closes))
         d = TradeDirection.BUY if rng.random() < 0.5 else TradeDirection.SELL
         sl, tp = (95.0, 110.0) if d == TradeDirection.BUY else (105.0, 90.0)
-        pre = bool(rng.random() < 0.3)
-        vec = _resolve(d, sl, tp, bars, prefill_first_bar=pre)
+        stop = bool(rng.random() < 0.3)
+        vec = _resolve(d, sl, tp, bars, stop_fill_first_bar=stop)
         # Force the loop path by chunking into a short window when resolved early
         from backtest import _resolve_short_scan
         arr = np.array(bars)
         ts = [datetime(2026, 1, 1) + timedelta(hours=i) for i in range(n)]
         loop = _resolve_short_scan(
             d, sl, tp, arr[:, 1], arr[:, 2], arr[:, 0], arr[:, 3], ts, n,
-            prefill_first_bar=pre,
+            stop_fill_first_bar=stop,
         )
         assert vec == loop

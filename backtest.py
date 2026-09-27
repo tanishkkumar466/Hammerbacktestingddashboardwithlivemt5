@@ -203,12 +203,6 @@ class BacktestConfig:
     # ---- overlap handling ----
     allow_overlapping_trades: bool = False
 
-    # ---- exit scan ----
-    # False (correct): SL/TP are checked from the first bar the position is live
-    # (entry bar for open/signal-candle entries, next bar for NEXT_CANDLE_CLOSE).
-    # True restores the pre-1.0.34 scan start that ignored the entry bar for market entries.
-    legacy_skip_entry_candle: bool = False
-
     # ---- session / time-of-day filter ----
     # Subset of sessions.SESSION_ORDER; default all three = no session filter.
     sessions_enabled: List[str] = field(default_factory=lambda: [
@@ -710,8 +704,8 @@ def resolve_all_exit_models_for_trade(
     - A bar that OPENS beyond SL (or target) exits at that open — the level
       itself never traded, so it cannot be the fill price.
     - prefill_first_bar: bar 0 is a limit fill that happened mid-bar (open was
-      on the far side of the limit). Its open and any target touch may predate
-      the fill, so only the SL (which lies beyond the limit) counts on bar 0.
+      on the far side of the limit). Its open predates the fill; a target touch
+      on bar 0 may come before or after it (see _resolve_after_mid_bar_limit_fill).
     - stop_fill_first_bar: bar 0 is a stop (breakout) fill mid-bar. Its open
       predates the fill; the target lies beyond the entry so any touch comes
       after it, and an SL touch is counted (conservative — it may predate it).
@@ -735,13 +729,18 @@ def resolve_all_exit_models_for_trade(
         still_open = (TradeOutcome.STILL_OPEN, None, None, None)
         return {m: still_open for m in ALL_EXIT_MODELS}
 
+    if prefill_first_bar:
+        return _resolve_after_mid_bar_limit_fill(
+            direction, sl, target, future_high, future_low, future_open,
+            future_close, future_timestamps, n,
+        )
+
     # ---- FAST PATH: short scan windows -- plain loop beats NumPy here ----
     SHORT_SCAN_THRESHOLD = 64  # benchmarked crossover point, adjust if needed
 
     if n <= SHORT_SCAN_THRESHOLD:
         return _resolve_short_scan(direction, sl, target, future_high, future_low,
                                     future_open, future_close, future_timestamps, n,
-                                    prefill_first_bar=prefill_first_bar,
                                     stop_fill_first_bar=stop_fill_first_bar)
 
     # ---- VECTORIZED PATH: long scan windows -- NumPy wins here ----
@@ -755,8 +754,6 @@ def resolve_all_exit_models_for_trade(
     else:
         sl_mask = high >= sl
         target_mask = low <= target
-    if prefill_first_bar:
-        target_mask[0] = False
 
     event_mask = sl_mask | target_mask
     if not bool(event_mask.any()):
@@ -769,8 +766,67 @@ def resolve_all_exit_models_for_trade(
         float(op[i]), float(future_close[i]),
         bool(sl_mask[i]), bool(target_mask[i]),
         future_timestamps[i], i,
-        open_is_live=not ((prefill_first_bar or stop_fill_first_bar) and i == 0),
+        open_is_live=not (stop_fill_first_bar and i == 0),
     )
+
+
+def _resolve_after_mid_bar_limit_fill(
+    direction: "logic.TradeDirection",
+    sl: float,
+    target: float,
+    future_high: np.ndarray,
+    future_low: np.ndarray,
+    future_open: np.ndarray,
+    future_close: np.ndarray,
+    future_timestamps: List[datetime],
+    n: int,
+) -> Dict[ExitModel, Tuple[TradeOutcome, Optional[float], Optional[datetime], Optional[int]]]:
+    """
+    Bar 0 is a limit fill that happened mid-bar: price travelled from the open
+    to the limit, so a target touch on that bar may come before the fill (it
+    does not count) or after it (a win on the fill bar).
+
+    - worst_case: the target touch predates the fill; only the SL counts.
+    - best_case: fill first, then target; the target wins any tie with the SL.
+    - candle_bias: a candle closing in the trade's direction favours the target
+      (as best_case); otherwise as worst_case.
+
+    Models still open after bar 0 continue with the normal scan from bar 1.
+    """
+    is_buy = direction == logic.TradeDirection.BUY
+    h, l = float(future_high[0]), float(future_low[0])
+    o, c = float(future_open[0]), float(future_close[0])
+    hit_sl = (l <= sl) if is_buy else (h >= sl)
+    hit_target = (h >= target) if is_buy else (l <= target)
+
+    ts = future_timestamps[0]
+    loss = (TradeOutcome.LOSS, sl, ts, 1)
+    win = (TradeOutcome.WIN, target, ts, 1)
+    target_first = win if hit_target else (loss if hit_sl else None)
+    fill_first = loss if hit_sl else None
+    candle_is_green = bool(c > o)
+    bias_target = candle_is_green if is_buy else not candle_is_green
+    first_bar: Dict[ExitModel, Optional[Tuple]] = {
+        ExitModel.WORST_CASE: fill_first,
+        ExitModel.BEST_CASE: target_first,
+        ExitModel.CANDLE_BIAS: target_first if bias_target else fill_first,
+    }
+    if all(v is not None for v in first_bar.values()):
+        return first_bar
+
+    rest = resolve_all_exit_models_for_trade(
+        direction, sl, target,
+        future_high[1:], future_low[1:], future_open[1:], future_close[1:],
+        future_timestamps[1:], n - 1,
+    )
+    out = {}
+    for m in ALL_EXIT_MODELS:
+        if first_bar[m] is not None:
+            out[m] = first_bar[m]
+        else:
+            outcome, price, exit_ts, bars = rest[m]
+            out[m] = (outcome, price, exit_ts, None if bars is None else bars + 1)
+    return out
 
 
 def _decide_exit_bar(
@@ -825,7 +881,6 @@ def _resolve_short_scan(
     future_timestamps: List[datetime],
     n: int,
     *,
-    prefill_first_bar: bool = False,
     stop_fill_first_bar: bool = False,
 ) -> Dict[ExitModel, Tuple[TradeOutcome, Optional[float], Optional[datetime], Optional[int]]]:
     """
@@ -840,14 +895,12 @@ def _resolve_short_scan(
         h, l = float(future_high[i]), float(future_low[i])
         hit_sl = (l <= sl) if is_buy else (h >= sl)
         hit_target = (h >= target) if is_buy else (l <= target)
-        if prefill_first_bar and i == 0:
-            hit_target = False
         if hit_sl or hit_target:
             return _decide_exit_bar(
                 direction, sl, target,
                 float(future_open[i]), float(future_close[i]),
                 hit_sl, hit_target, future_timestamps[i], i,
-                open_is_live=not ((prefill_first_bar or stop_fill_first_bar) and i == 0),
+                open_is_live=not (stop_fill_first_bar and i == 0),
             )
 
     result = (TradeOutcome.STILL_OPEN, None, None, None)
@@ -987,12 +1040,36 @@ def market_preferred_for_config(config: "BacktestConfig") -> str:
     return pref
 
 
-def _exit_scan_start_index(
-    sig,
-    fill_idx: int,
-    *,
-    legacy_skip_entry_candle: bool = False,
-) -> int:
+def _fill_order_key(item) -> Tuple[datetime, bool, float]:
+    """
+    Sort key for (sig, raw_outcomes, enters_at_bar_close): fill bar first, entries
+    at that bar's close after everything inside it. Within one bar price starts at
+    the open, so a fill nearer the open happened first (two BUY limits below the
+    open: the higher one must trade before the lower one).
+    """
+    sig, _outcomes, enters_at_bar_close = item
+    candle = sig.entry_candle
+    return (
+        candle.timestamp,
+        bool(enters_at_bar_close),
+        abs(float(sig.entry_price) - float(candle.open)),
+    )
+
+
+def _exit_trades_before_fill(prev_exit_px: Optional[float], sig) -> bool:
+    """
+    The previous trade exits on the bar this order fills on. A mid-bar fill is
+    reached by travelling from the bar's open to the fill price, so an exit priced
+    between the open and the fill traded first — the slot was already free.
+    """
+    if prev_exit_px is None or not getattr(sig, "filled_mid_bar", False):
+        return False
+    bar_open = float(sig.entry_candle.open)
+    fill = float(sig.entry_price)
+    return min(bar_open, fill) <= float(prev_exit_px) <= max(bar_open, fill)
+
+
+def _exit_scan_start_index(sig, fill_idx: int) -> int:
     """
     First bar on which the position is live, i.e. where SL/TP scanning begins.
 
@@ -1003,8 +1080,6 @@ def _exit_scan_start_index(
     """
     if getattr(sig, "await_limit_fill", False):
         return fill_idx
-    if legacy_skip_entry_candle:
-        return fill_idx + 1
     if getattr(sig, "entry_rule", None) == logic.EntryRule.NEXT_CANDLE_CLOSE.value:
         return fill_idx + 1
     return fill_idx
@@ -1190,7 +1265,7 @@ def simulate_timeframe_outcomes(
     #      at what price) under all 3 exit models. This does NOT depend on
     #      position sizing or equity at all, so it's safe to do up front
     #      for every trade regardless of overlap settings. ----
-    raw_results: List[Tuple["logic.TradeSignal", Dict]] = []
+    raw_results: List[Tuple["logic.TradeSignal", Dict, bool]] = []
     for sig in taken_signals:
         entry_idx = timestamp_to_index.get(sig.entry_candle.timestamp)
         if entry_idx is None:
@@ -1290,10 +1365,7 @@ def simulate_timeframe_outcomes(
         if resting_fill is not None:
             start = fill_idx
         else:
-            start = _exit_scan_start_index(
-                sig, fill_idx,
-                legacy_skip_entry_candle=bool(getattr(config, "legacy_skip_entry_candle", False)),
-            )
+            start = _exit_scan_start_index(sig, fill_idx)
         end = min(start + config.max_forward_candles, len(all_high))
         if start >= len(all_high):
             # Entry on the last bar with nowhere to scan — empty window
@@ -1312,12 +1384,22 @@ def simulate_timeframe_outcomes(
             ),
             stop_fill_first_bar=fill_intrabar and resting_fill == ENTRY_FILL_STOP,
         )
-        raw_results.append((sig, raw_outcomes))
+        if getattr(sig, "await_limit_fill", False):
+            sig.entry_order_type = "PULLBACK_LIMIT"
+        elif resting_fill is not None:
+            sig.entry_order_type = resting_fill.upper()
+        else:
+            sig.entry_order_type = "MARKET"
+        sig.filled_mid_bar = bool(fill_intrabar)
+        # Entry at the entry bar's close (NEXT_CANDLE_CLOSE) comes after anything
+        # that happened inside that bar; every other entry is at its open / mid-bar.
+        enters_at_bar_close = start > fill_idx
+        raw_results.append((sig, raw_outcomes, enters_at_bar_close))
 
     # Pullback limits and resting entries fill later than their signal bar: check
     # overlap in real fill order, or a late fill blocks trades that filled (and
     # closed) before it. Stable sort — a no-op when every trade filled on its entry bar.
-    raw_results.sort(key=lambda item: item[0].entry_candle.timestamp)
+    raw_results.sort(key=_fill_order_key)
 
     # ---- overlap filtering: mark SKIPPED_OVERLAP where a prior trade is
     #      still open at this signal's entry time (per exit model) ----
@@ -1325,11 +1407,23 @@ def simulate_timeframe_outcomes(
         m: [] for m in ALL_EXIT_MODELS
     }
     data_end = all_timestamps[-1] if all_timestamps else None
-    for sig, raw_outcomes in raw_results:
+    open_exit_px: Dict[ExitModel, Optional[float]] = {m: None for m in ALL_EXIT_MODELS}
+    for sig, raw_outcomes, enters_at_bar_close in raw_results:
+        entry_ts = sig.entry_candle.timestamp
         for exit_model in ALL_EXIT_MODELS:
             if not config.allow_overlapping_trades:
-                still_open_blocking = (open_until[exit_model] is not None and
-                                        sig.entry_candle.timestamp < open_until[exit_model])
+                busy_until = open_until[exit_model]
+                # The previous trade exits somewhere inside its exit bar, so it is
+                # still open at that bar's open: a new entry on that bar overlaps it,
+                # unless the entry is at the bar's close or provably after that exit.
+                still_open_blocking = busy_until is not None and (
+                    entry_ts < busy_until
+                    or (
+                        entry_ts == busy_until
+                        and not enters_at_bar_close
+                        and not _exit_trades_before_fill(open_exit_px[exit_model], sig)
+                    )
+                )
                 if still_open_blocking:
                     filtered_outcomes[exit_model].append((sig, TradeOutcome.SKIPPED_OVERLAP, None, None, None))
                     continue
@@ -1338,6 +1432,7 @@ def simulate_timeframe_outcomes(
             filtered_outcomes[exit_model].append((sig, outcome, exit_price, exit_time, bars_held))
 
             if not config.allow_overlapping_trades:
+                open_exit_px[exit_model] = exit_price
                 if exit_time is not None:
                     open_until[exit_model] = exit_time
                 elif outcome == TradeOutcome.STILL_OPEN and data_end is not None:
@@ -1526,6 +1621,10 @@ def ledger_to_polars(
             "entry_pullback_pct": pl.Float64,
             "stop_loss": pl.Float64, "target": pl.Float64,
             "risk_price_distance": pl.Float64, "rr_multiple_target": pl.Float64,
+            "signal_time": pl.Datetime,
+            "signal_open": pl.Float64, "signal_high": pl.Float64,
+            "signal_low": pl.Float64, "signal_close": pl.Float64,
+            "entry_rule": pl.Utf8, "entry_order_type": pl.Utf8, "filled_mid_bar": pl.Boolean,
             "position_size": pl.Float64, "risk_usd": pl.Float64,
             "exit_model": pl.Utf8, "outcome": pl.Utf8, "exit_reason": pl.Utf8,
             "exit_price": pl.Float64, "exit_time": pl.Datetime, "exit_time_ist": pl.Datetime,
@@ -1557,6 +1656,14 @@ def ledger_to_polars(
             "target": sig.target,
             "risk_price_distance": sig.risk,
             "rr_multiple_target": sig.rr_multiple,
+            "signal_time": sig.hammer_candle.timestamp,
+            "signal_open": sig.hammer_candle.open,
+            "signal_high": sig.hammer_candle.high,
+            "signal_low": sig.hammer_candle.low,
+            "signal_close": sig.hammer_candle.close,
+            "entry_rule": getattr(sig, "entry_rule", None) or "",
+            "entry_order_type": getattr(sig, "entry_order_type", None) or "MARKET",
+            "filled_mid_bar": bool(getattr(sig, "filled_mid_bar", False)),
             "year": t.entry_time.year,
             "month_key": f"{t.entry_time.year:04d}-{t.entry_time.month:02d}",
             "session_clock": session_clock,

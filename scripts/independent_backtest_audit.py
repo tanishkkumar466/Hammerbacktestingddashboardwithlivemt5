@@ -44,6 +44,7 @@ class Bar:
     h: float
     l: float
     c: float
+    vol: float = 0.0
 
 
 def read_bars(data_root: str, symbol: str, tf: str, start: Optional[datetime], end: Optional[datetime]) -> List[Bar]:
@@ -58,7 +59,8 @@ def read_bars(data_root: str, symbol: str, tf: str, start: Optional[datetime], e
             for row in csv.DictReader(f):
                 try:
                     t = datetime.strptime(row["datetime"], "%Y-%m-%d %H:%M:%S")
-                    b = Bar(t, float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"]))
+                    b = Bar(t, float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"]),
+                            float(row.get("volume") or 0.0))
                 except (KeyError, ValueError, TypeError):
                     continue
                 if t not in seen:
@@ -320,26 +322,101 @@ def doji_signals(bars: List[Bar], cfg, label: str) -> List[Sig]:
     return out
 
 
+# ---------------------------------------------------------------------------- indicators
+
+def day_vwap(bars: List[Bar]) -> List[float]:
+    out, day, pv, vv = [], None, 0.0, 0.0
+    for b in bars:
+        if b.t.date() != day:
+            day, pv, vv = b.t.date(), 0.0, 0.0
+        w = b.vol if b.vol > 0 else 1.0
+        pv += (b.h + b.l + b.c) / 3.0 * w
+        vv += w
+        out.append(pv / vv)
+    return out
+
+
+def wilder_rsi(bars: List[Bar], period: int) -> List[Optional[float]]:
+    out: List[Optional[float]] = [None] * len(bars)
+    if len(bars) <= period:
+        return out
+
+    def value(g, l):
+        if g <= 0 and l <= 0:
+            return 50.0
+        return 100.0 if l <= 0 else (0.0 if g <= 0 else 100.0 - 100.0 / (1.0 + g / l))
+
+    moves = [bars[k].c - bars[k - 1].c for k in range(1, len(bars))]
+    g = sum(max(m, 0.0) for m in moves[:period]) / period
+    l = sum(max(-m, 0.0) for m in moves[:period]) / period
+    out[period] = value(g, l)
+    for k in range(period + 1, len(bars)):
+        m = moves[k - 1]
+        g = (g * (period - 1) + max(m, 0.0)) / period
+        l = (l * (period - 1) + max(-m, 0.0)) / period
+        out[k] = value(g, l)
+    return out
+
+
+def indicator_filter(bars: List[Bar], sigs: List[Sig], stack) -> None:
+    """VWAP (daily) and RSI gates on the signal candle's close; marks failing signals ignored."""
+    use_vwap = stack.vwap.enabled and stack.vwap.apply_trade_filter
+    use_rsi = stack.rsi.enabled and stack.rsi.apply_trade_filter
+    if not (use_vwap or use_rsi):
+        return
+    vw = day_vwap(bars) if use_vwap else None
+    rs = wilder_rsi(bars, max(2, min(500, int(stack.rsi.period)))) if use_rsi else None
+    buy_above = max(0.0, min(100.0, float(stack.rsi.buy_above)))
+    sell_below = max(0.0, min(100.0, float(stack.rsi.sell_below)))
+    need_all = v(stack.combine_mode) == "ALL"
+    for s in sigs:
+        if s.ignored:
+            continue
+        c = bars[s.i].c
+        results = []
+        if use_vwap:
+            results.append(c > vw[s.i] if s.is_buy else c < vw[s.i])
+        if use_rsi:
+            r = rs[s.i]
+            results.append(r is not None and (r > buy_above if s.is_buy else r < sell_below))
+        if not (all(results) if need_all else any(results)):
+            s.ignored = True
+
+
 # ---------------------------------------------------------------------------- simulation
 
 def resolve_exit(bars: List[Bar], start: int, s: Sig, max_fwd: int, first_bar_prefill: bool,
                  first_bar_stop: bool = False):
     """First bar touching SL/TP. Opening past a level exits at the open (SL) or at TP (never more).
 
-    first_bar_prefill: limit filled mid-bar — open and TP on that bar may predate the fill.
+    first_bar_prefill: limit filled mid-bar — open predates the fill; a TP touch on that bar
+      counts for best case, for candle bias if the candle closes the trade's way, never for worst.
     first_bar_stop: stop filled mid-bar — open predates the fill, TP/SL on that bar count.
     """
     end = min(start + max_fwd, len(bars))
+    if first_bar_prefill and start < end:
+        b = bars[start]
+        hit_sl = (b.l <= s.sl) if s.is_buy else (b.h >= s.sl)
+        hit_tp = (b.h >= s.tp) if s.is_buy else (b.l <= s.tp)
+        loss, win = ("LOSS", s.sl, b.t, 1), ("WIN", s.tp, b.t, 1)
+        optimistic = win if hit_tp else (loss if hit_sl else None)
+        pessimistic = loss if hit_sl else None
+        bias_tp = (b.c > b.o) if s.is_buy else not (b.c > b.o)
+        first = {"worst_case": pessimistic, "best_case": optimistic,
+                 "candle_bias": optimistic if bias_tp else pessimistic}
+        rest = resolve_exit(bars, start + 1, s, max_fwd - 1, False)
+        return {m: first[m] if first[m] is not None
+                else (rest[m][:3] + (None if rest[m][3] is None else rest[m][3] + 1,))
+                for m in MODELS}
     for k in range(start, end):
         b = bars[k]
-        prefill = first_bar_prefill and k == start
-        if not (prefill or (first_bar_stop and k == start)):
+        if not (first_bar_stop and k == start):
             if (b.o <= s.sl) if s.is_buy else (b.o >= s.sl):
                 return {m: ("LOSS", b.o, b.t, k - start + 1) for m in MODELS}
             if (b.o >= s.tp) if s.is_buy else (b.o <= s.tp):
                 return {m: ("WIN", s.tp, b.t, k - start + 1) for m in MODELS}
         hit_sl = (b.l <= s.sl) if s.is_buy else (b.h >= s.sl)
-        hit_tp = ((b.h >= s.tp) if s.is_buy else (b.l <= s.tp)) and not prefill
+        hit_tp = (b.h >= s.tp) if s.is_buy else (b.l <= s.tp)
         if not (hit_sl or hit_tp):
             continue
         loss = ("LOSS", s.sl, b.t, k - start + 1)
@@ -429,23 +506,34 @@ def simulate(bars: List[Bar], sigs: List[Sig], bcfg) -> List[dict]:
             prefill, stopfill = mid and kind == "limit", mid and kind == "stop"
             risk = (entry - s.sl) if s.is_buy else (s.sl - entry)
             start = e
-        elif bcfg.legacy_skip_entry_candle or s.rule == "NEXT_CANDLE_CLOSE":
+        elif s.rule == "NEXT_CANDLE_CLOSE":
             start = e + 1
         else:
             start = e
         outs = resolve_exit(bars, start, Sig(s.i, s.is_buy, entry, s.sl, s.tp, risk, False, s.rule),
                             bcfg.max_forward_candles, prefill, stopfill)
-        rows.append(dict(t=bars[e].t, sig_t=bars[s.i + 1].t, is_buy=s.is_buy, entry=entry, sl=s.sl, tp=s.tp, risk=risk, outs=outs))
-    rows.sort(key=lambda r: r["sig_t"] if SIGNAL_ORDER else r["t"])
+        rows.append(dict(t=bars[e].t, sig_t=bars[s.i + 1].t, is_buy=s.is_buy, entry=entry, sl=s.sl, tp=s.tp, risk=risk, outs=outs,
+                         at_close=start > e, from_open=abs(entry - bars[e].o), o=bars[e].o,
+                         mid=bool(prefill or stopfill)))
+    rows.sort(key=lambda r: r["sig_t"] if SIGNAL_ORDER else (r["t"], r["at_close"], r["from_open"]))
     last_t = bars[-1].t if bars else None
     for m in MODELS:
-        busy_until = None
+        busy_until, busy_px = None, None
         for r in rows:
-            if not bcfg.allow_overlapping_trades and busy_until is not None and r["t"] < busy_until:
+            # A trade that exits during bar X is still open at X's open; only an
+            # entry at X's close (next candle close) comes after that exit — or a
+            # mid-bar fill whose path from X's open passes the exit price first.
+            exited_first = (r["mid"] and busy_px is not None
+                            and min(r["o"], r["entry"]) <= busy_px <= max(r["o"], r["entry"]))
+            if not bcfg.allow_overlapping_trades and busy_until is not None and (
+                r["t"] < busy_until
+                or (r["t"] == busy_until and not r["at_close"] and not exited_first)
+            ):
                 r.setdefault("skip", set()).add(m)
                 continue
-            oc, _px, xt, _n = r["outs"][m]
+            oc, px, xt, _n = r["outs"][m]
             if not bcfg.allow_overlapping_trades:
+                busy_px = px
                 if xt is not None:
                     busy_until = xt
                 elif oc == "STILL_OPEN":
@@ -535,6 +623,7 @@ def ref_rows(bcfg):
             sigs = hwc_signals(bars, cfg, label, 0.0)
         else:
             sigs = hammer_signals(bars, cfg, label)
+        indicator_filter(bars, sigs, bcfg.indicator_stack)
         for r in simulate(bars, sigs, bcfg):
             r["tf"] = tf
             all_rows.append((tf, r))
@@ -637,19 +726,86 @@ def variants(name: str, bcfg):
         yield mk("pullback 60%", entry_pullback_pct=60.0)
 
 
+def fuzz_configs(configs, count: int, seed: int, tfs: List[str]):
+    """Random HWC / HWC35 configs: every strategy and backtest parameter drawn independently."""
+    import random
+    import backtest as bt
+    import logic as lg
+
+    rng = random.Random(seed)
+    bases = [(n, c) for n, c in configs if c.pattern_type in ("hammer_with_candles", "hammer_with_candles_35")]
+    rules = list(lg.EntryRule)
+    buffers = list(lg.BufferMode)
+    sizing = list(bt.PositionSizingMode)
+    for k in range(count):
+        name, base = bases[k % len(bases)]
+        c = copy.deepcopy(base)
+        s = c.strategy_config
+        pick = rng.choice
+        s.lookback_candles = rng.randint(0, 6)
+        s.enable_buy, s.enable_sell = pick([(True, True), (True, False), (False, True)])
+        s.buy_require_wick = pick([True, False])
+        s.sell_require_wick = pick([True, False])
+        s.buy_min_lower_wick_enabled = pick([True, False])
+        s.sell_min_upper_wick_enabled = pick([True, False])
+        s.buy_min_lower_wick_pct = pick([10.0, 35.0, 55.0])
+        s.sell_min_upper_wick_pct = pick([10.0, 35.0, 55.0])
+        for r in (s.buy_hammer_ratios, s.sell_hammer_ratios):
+            r.body_pct = pick([5.0, 12.3, 25.0, 40.0])
+            r.body_tol = pick([0.0, 5.0, 15.0])
+        for pre in ("", "inverted_"):
+            setattr(s, pre + "entry_rule", pick(rules))
+            setattr(s, pre + "entry_offset", pick([0.0, 0.0, 0.5, -0.5, 2.0, -2.0]))
+            setattr(s, pre + "sl_mode", pick([lg.StopLossMode.CANDLE_EXTREME] * 3 + [lg.StopLossMode.FIXED_FROM_ENTRY]))
+            setattr(s, pre + "sl_fixed_distance", pick([2.0, 5.0, 10.0]))
+            setattr(s, pre + "buffer_mode", pick(buffers))
+            setattr(s, pre + "sl_buffer_pct", pick([0.0, 5.0, 20.0]))
+            setattr(s, pre + "sl_buffer_flat", pick([0.0, 2.0, 10.0]))
+        s.entry_pullback_pct = pick([0.0, 10.0, 35.0, 45.0, 60.0, 100.0])
+        s.enable_risk_limit = pick([True, True, False])
+        s.reject_zero_or_negative_risk = pick([True, True, False])
+        for lbl, ts in list(s.timeframe_settings.items()):
+            s.timeframe_settings[lbl] = type(ts)(**{**ts.__dict__,
+                                                     "rr_multiple": pick([1.0, 1.5, 2.7, 4.0]),
+                                                     "max_sl_usd": pick([5.0, 12.0, 50.0])})
+        c.allow_overlapping_trades = pick([False, False, False, True])
+        c.position_sizing_mode = pick(sizing)
+        c.position_size = pick([0.5, 1.0, 100.0])
+        c.fixed_risk_usd = pick([50.0, 100.0])
+        c.risk_pct_of_equity = pick([0.5, 1.0, 2.0])
+        c.slippage_usd = pick([0.0, 0.0, 0.1])
+        c.commission_per_trade = pick([0.0, 0.0, 3.0])
+        c.max_forward_candles = pick([5000, 5000, 60])
+        c.timeframes_to_test = rng.sample(tfs, rng.randint(1, len(tfs)))
+        st = type(c.indicator_stack)()
+        st.combine_mode = pick(list(type(st.combine_mode)))
+        st.vwap.enabled = pick([True, False])
+        st.rsi.enabled = pick([True, False])
+        st.rsi.period = pick([7, 14])
+        st.rsi.buy_above = pick([45.0, 50.0])
+        st.rsi.sell_below = pick([55.0, 60.0])
+        c.indicator_stack = st
+        tag = (f"fuzz#{k} rule={v(s.entry_rule)[:10]}/{v(s.inverted_entry_rule)[:10]} "
+               f"buf={v(s.buffer_mode)[:8]} pull={s.entry_pullback_pct:g} lb={s.lookback_candles} "
+               f"ovl={int(c.allow_overlapping_trades)} {v(c.position_sizing_mode)[:10]} "
+               f"ind={'V' * st.vwap.enabled}{'R' * st.rsi.enabled}{v(st.combine_mode)[:3]}")
+        yield f"{name} [{tag}]", c
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--start", default="2025-01-01")
     ap.add_argument("--end", default="2026-07-02")
     ap.add_argument("--tfs", nargs="+", default=["5min", "15min", "1hour"])
     ap.add_argument("--presets", nargs="*", default=None)
+    ap.add_argument("--fuzz", type=int, default=0, help="run N random HWC/HWC35 configs instead of the preset variants")
+    ap.add_argument("--seed", type=int, default=1)
     args = ap.parse_args()
     presets = args.presets or sorted(glob.glob(os.path.join(ROOT, "presets", "*.json")))
 
-    import contextlib
-    import io
-
     configs = dashboard_configs(presets)
+    if args.fuzz:
+        return run_all([(n, c, True) for n, c in fuzz_configs(configs, args.fuzz, args.seed, list(args.tfs))], args)
     extra = []
     for name, c in configs:
         if c.pattern_type == "hammer":
@@ -663,27 +819,35 @@ def main() -> int:
                 e.strategy_config.doji_direction_mode = doji_logic.DojiDirectionMode(mode)
                 e.strategy_config.doji_style = doji_logic.DojiStyle.DRAGONFLY if mode == "FIXED_SELL" else doji_logic.DojiStyle.ANY
                 extra.append((f"Doji {mode}", e))
+    jobs = [(vname, bcfg, False) for name, base in configs + extra for vname, bcfg in variants(name, base)]
+    return run_all(jobs, args)
+
+
+def run_all(jobs, args) -> int:
+    import contextlib
+    import io
+
     total_bad = 0
-    for name, base in configs + extra:
-        for vname, bcfg in variants(name, base):
-            bcfg.start_date = datetime.strptime(args.start, "%Y-%m-%d")
-            bcfg.end_date = datetime.strptime(args.end, "%Y-%m-%d").replace(
-                hour=23, minute=59, second=59, microsecond=999999,
-            )
+    for vname, bcfg, fuzzed in jobs:
+        bcfg.start_date = datetime.strptime(args.start, "%Y-%m-%d")
+        bcfg.end_date = datetime.strptime(args.end, "%Y-%m-%d").replace(
+            hour=23, minute=59, second=59, microsecond=999999,
+        )
+        if not fuzzed:
             bcfg.timeframes_to_test = list(args.tfs)
             bcfg.indicator_stack = type(bcfg.indicator_stack)()
-            bcfg.sessions_enabled = ["Asian", "London", "US"]
-            bcfg.ist_time_filter_enabled = False
-            with contextlib.redirect_stdout(io.StringIO()):
-                app = app_rows(bcfg)
-            ref = ref_rows(bcfg)
-            probs = compare(app, ref)
-            taken = sum(1 for r in app if "worst_case" not in r["skip"])
-            status = "OK " if not probs else "BAD"
-            print(f"{status} {vname:70} trades={len(app):5} (taken worst={taken}) diffs={len(probs)}")
-            for p in probs[:8]:
-                print("     ", p)
-            total_bad += len(probs)
+        bcfg.sessions_enabled = ["Asian", "London", "US"]
+        bcfg.ist_time_filter_enabled = False
+        with contextlib.redirect_stdout(io.StringIO()):
+            app = app_rows(bcfg)
+        ref = ref_rows(bcfg)
+        probs = compare(app, ref)
+        taken = sum(1 for r in app if "worst_case" not in r["skip"])
+        status = "OK " if not probs else "BAD"
+        print(f"{status} {vname:70} trades={len(app):5} (taken worst={taken}) diffs={len(probs)}", flush=True)
+        for p in probs[:8]:
+            print("     ", p)
+        total_bad += len(probs)
     print("\nALL MATCH" if total_bad == 0 else f"\n{total_bad} differences")
     return 1 if total_bad else 0
 

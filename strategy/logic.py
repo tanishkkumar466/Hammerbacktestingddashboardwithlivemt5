@@ -809,6 +809,10 @@ class TradeSignal:
     entry_pullback_pct: Optional[float] = None
     # EntryRule value used to price entry_price (decides when SL/TP scanning starts)
     entry_rule: Optional[str] = None
+    # Set by the backtest: MARKET / LIMIT / STOP / PULLBACK_LIMIT, and whether the
+    # order filled partway through its fill bar (its open was on the far side)
+    entry_order_type: Optional[str] = None
+    filled_mid_bar: bool = False
 
 
 # ============================================================================

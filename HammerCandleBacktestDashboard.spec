@@ -94,7 +94,7 @@ _ALL_PACKAGES = (
 
 hiddenimports = [
     # --- app modules ---
-    "dashboard", "backtest", "plotting", "logic", "doji_logic", "broker",     "live",
+    "dashboard", "backtest", "trade_explain", "plotting", "logic", "doji_logic", "broker",     "live",
     "live_accounts", "live_account_ipc", "live_account_worker",
     "live_journal", "live_history", "live_history_view", "session_state", "terminal_window", "fetch", "sessions", "hammer_context_logic",
     "strategy", "strategy.logic", "strategy.doji_logic",

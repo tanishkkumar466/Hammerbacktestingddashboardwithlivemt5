@@ -15606,6 +15606,7 @@ class BacktestDashboard(QMainWindow):
         self._trade_ledger_display_df = view
         prefer = [
             "market", "entry_time_ist", "entry_time", "timeframe", "direction", "session", "outcome", "exit_model",
+            "exit_reason", "signal_time", "entry_order_type", "filled_mid_bar",
             "entry_price", "signal_entry_price", "entry_pullback_pct", "await_limit_fill",
             "stop_loss", "target", "exit_price", "exit_time_ist", "exit_time",
             "bars_held", "pnl_usd", "pattern_variant", "risk_usd", "session_clock",
@@ -15687,6 +15688,7 @@ class BacktestDashboard(QMainWindow):
                 indicator_stack=stack,
                 trades=trades_list,
                 trade_index=start_idx,
+                ledger_df=getattr(self, "_trade_ledger_full_df", None),
             )
             dialog.exec()
             # Keep table selection in sync with last viewed trade
@@ -16975,13 +16977,19 @@ class TradeInspectDialog(QDialog):
         indicator_stack=None,
         trades: Optional[List[dict]] = None,
         trade_index: int = 0,
+        ledger_df=None,
     ):
         super().__init__(parent)
         self.setWindowTitle("Inspect trade — candlesticks")
-        self.resize(1280, 860)
+        self.resize(1440, 900)
         self.setMinimumSize(960, 640)
         self.setFocusPolicy(Qt.StrongFocus)
         self._cfg = backtest_config
+        self._candles_df = None
+        self._details_text = ""
+        self._ledger_rows: List[dict] = []
+        if ledger_df is not None and getattr(ledger_df, "height", 0):
+            self._ledger_rows = list(ledger_df.iter_rows(named=True))
         self._trades: List[dict] = list(trades) if trades else [trade]
         if not self._trades:
             self._trades = [trade]
@@ -17019,6 +17027,10 @@ class TradeInspectDialog(QDialog):
         nav_hint = QLabel("↑↓ / ←→ browse trades like a photo preview")
         nav_hint.setObjectName("sectionHint")
         nav.addWidget(nav_hint)
+        copy_btn = QPushButton("Copy trade details")
+        copy_btn.setToolTip("Copy the full breakdown (why, math checks, candle by candle) as text")
+        copy_btn.clicked.connect(self._copy_details)
+        nav.addWidget(copy_btn)
         layout.addLayout(nav)
         self._refresh_nav_controls()
 
@@ -17187,16 +17199,23 @@ class TradeInspectDialog(QDialog):
         chart_row.setSpacing(10)
         chart_row.addWidget(canvas, 1)
 
-        self._ind_panel = QTextBrowser()
-        self._ind_panel.setOpenExternalLinks(False)
-        self._ind_panel.setMinimumWidth(300)
-        self._ind_panel.setMaximumWidth(400)
-        self._ind_panel.setStyleSheet(
+        panel_css = (
             "QTextBrowser { background-color: #FFFFFF; border: 1px solid #DDE1E6; "
             "border-radius: 8px; padding: 8px; color: #202124; font-size: 12.5px; }"
         )
+        self._details_panel = QTextBrowser()
+        self._details_panel.setOpenExternalLinks(False)
+        self._details_panel.setStyleSheet(panel_css)
+        self._ind_panel = QTextBrowser()
+        self._ind_panel.setOpenExternalLinks(False)
+        self._ind_panel.setStyleSheet(panel_css)
         self._ind_panel.setHtml(self._empty_indicator_panel_html())
-        chart_row.addWidget(self._ind_panel)
+        side_tabs = QTabWidget()
+        side_tabs.setMinimumWidth(420)
+        side_tabs.setMaximumWidth(620)
+        side_tabs.addTab(self._details_panel, "Trade details")
+        side_tabs.addTab(self._ind_panel, "Indicators")
+        chart_row.addWidget(side_tabs)
         layout.addLayout(chart_row, 1)
 
         self._nav = NavigationToolbar2QT(canvas, self)
@@ -17204,6 +17223,7 @@ class TradeInspectDialog(QDialog):
         self._draw_chart(fig, trade, backtest_config)
         canvas.draw()
         self._install_draw_events()
+        self._refresh_details(trade)
 
         close = QPushButton("Close")
         close.clicked.connect(self.accept)
@@ -17265,12 +17285,55 @@ class TradeInspectDialog(QDialog):
             self._ax = ax
             self._canvas.draw()
             self._set_indicator_panel_html(self._empty_indicator_panel_html())
+        self._refresh_details(trade)
         # Sync parent trades table selection
         parent = self.parent()
         table = getattr(parent, "trade_ledger_table", None) if parent is not None else None
         if table is not None and 0 <= index < table.rowCount():
             table.selectRow(index)
             table.setCurrentCell(index, 0)
+
+    def _max_sl_for(self, timeframe) -> Optional[float]:
+        settings = getattr(getattr(self._cfg, "strategy_config", None), "timeframe_settings", None) or {}
+        if not timeframe or not settings:
+            return None
+        key = str(timeframe)
+        try:
+            from candle_resample import logic_label_for_folder
+            key = logic_label_for_folder(key)
+        except Exception:
+            pass
+        tf_setting = settings.get(key) or settings.get(str(timeframe))
+        value = getattr(tf_setting, "max_sl_usd", None)
+        return float(value) if value is not None else None
+
+    def _refresh_details(self, trade: dict) -> None:
+        panel = getattr(self, "_details_panel", None)
+        if panel is None:
+            return
+        try:
+            import trade_explain
+
+            explanation = trade_explain.explain_trade(
+                trade, self._candles_df,
+                ledger_rows=self._ledger_rows,
+                max_sl=self._max_sl_for(trade.get("timeframe")),
+                commission_per_trade=float(getattr(self._cfg, "commission_per_trade", 0.0) or 0.0),
+                slippage_usd=float(getattr(self._cfg, "slippage_usd", 0.0) or 0.0),
+            )
+            self._details_text = explanation.to_text()
+            panel.setHtml(explanation.to_html())
+        except Exception as e:
+            self._details_text = ""
+            panel.setHtml(f"<b>Could not build trade details:</b> {e}")
+            traceback.print_exc()
+
+    def _copy_details(self) -> None:
+        text = getattr(self, "_details_text", "")
+        if not text:
+            return
+        QApplication.clipboard().setText(text)
+        QToolTip.showText(self.mapToGlobal(self.rect().center()), "Trade details copied")
 
     def keyPressEvent(self, event) -> None:
         key = event.key()
@@ -17712,6 +17775,7 @@ class TradeInspectDialog(QDialog):
 
         ax = fig.add_subplot(111)
         self._ax = ax
+        self._candles_df = None
         tf_folder = self._resolve_timeframe_folder(trade.get("timeframe"))
         entry_time = trade.get("entry_time")
         if entry_time is None:
@@ -17727,6 +17791,7 @@ class TradeInspectDialog(QDialog):
             getattr(cfg, "start_date", None), getattr(cfg, "end_date", None),
             preferred=backtest.market_preferred_for_config(cfg),
         )
+        self._candles_df = df
         if df.height == 0:
             ax.text(0.5, 0.5, f"No candles for {cfg.symbol}/{tf_folder}", ha="center", va="center")
             ax.axis("off")

@@ -103,9 +103,9 @@ def test_stop_fill_first_bar_counts_target_but_not_open():
     out = _resolve(BUY, 98.0, 106.0, [(100, 106.5, 99.5, 106)], stop_fill_first_bar=True)
     for m in ExitModel:
         assert out[m] == (TradeOutcome.WIN, 106.0, datetime(2026, 1, 1), 1)
-    # A limit-style prefill would ignore that target touch
+    # A limit-style prefill: the target touch may predate the fill (worst case ignores it)
     out = _resolve(BUY, 98.0, 106.0, [(100, 106.5, 99.5, 106)], prefill_first_bar=True)
-    assert out[ExitModel.BEST_CASE][0] == TradeOutcome.STILL_OPEN
+    assert out[ExitModel.WORST_CASE][0] == TradeOutcome.STILL_OPEN
     # Open beyond SL on bar 0 predates a stop fill → not an exit at the open
     out = _resolve(SELL, 104.0, 90.0, [(105, 105.5, 97, 97.5)], stop_fill_first_bar=True)
     assert out[ExitModel.WORST_CASE] == (TradeOutcome.LOSS, 104.0, datetime(2026, 1, 1), 1)
