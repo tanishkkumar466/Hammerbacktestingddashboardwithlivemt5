@@ -358,8 +358,8 @@ MUTANTS: List[Mutant] = [
            "                return EXIT_REASON_SL\n"),
     Mutant("B24", "Backtest", "HWC 35% overlap checked in signal order (late fill blocks earlier trades)",
            "backtest.py",
-           "        raw_results.sort(key=lambda item: item[0].entry_candle.timestamp)\n",
-           "        pass\n"),
+           "    raw_results.sort(key=lambda item: item[0].entry_candle.timestamp)\n",
+           "    pass\n"),
     # ---------------------------------------------------------------- Order safety (MT5)
     Mutant("O1", "Orders", "SELL stops checked against the bid, not the ask (spread ignored)",
            "broker.py",

@@ -1,9 +1,24 @@
 # Packaging HammerCandleBacktestDashboard as a Windows .exe
 
-## Current release: v1.0.36
+## Current release: v1.0.37
 
-Bump `version.py` → commit → tag `v1.0.36` → push tag. GitHub Actions
+Bump `version.py` → commit → tag `v1.0.37` → push tag. GitHub Actions
 (`release-windows-exe.yml`) builds the Windows package on that tag.
+
+### v1.0.37 — what changed (client QA)
+
+**Must verify in Backtest:**
+- **Shipped presets (Next candle open):** same trades, wins and win rate as 1.0.36; only
+  **Sortino** changes (now the standard formula — the old value read ~6× too high).
+- **End Date:** the whole last day is included (before, trades on the End Date were dropped).
+- **Entry rule Hammer high / low / close, or Entry Offset ≠ 0:** the trade only counts once
+  price actually trades at the entry. Setups whose entry is never reached are listed as
+  ignored ("Entry price never traded") → fewer, real trades than 1.0.36.
+- **Ledger equity:** skipped / still-open rows show the balance at that time, not the final one.
+
+Tests: `pytest tests` (563) + `python3.11 scripts/mutation_check.py --jobs 6`
+(84 injected bugs) + `scripts/independent_backtest_audit.py` and
+`scripts/fuzz_backtest_audit.py` (ALL MATCH).
 
 ### v1.0.36 — what changed (client QA)
 
