@@ -1690,8 +1690,15 @@ FIELD_HELP: Dict[str, str] = {
     "indicators_rsi_apply_filter": (
         "On: block BUY when RSI is at or below the buy level, and block SELL when RSI is at or above the sell level."
     ),
-    "entry_rule": "Classic hammer entry: next candle open/close, or this candle’s close / high / low.",
-    "entry_offset": "Classic hammer: extra $ added to the classic entry price.",
+    "entry_rule": (
+        "Classic hammer entry: next candle open/close, or this candle’s close / high / low. "
+        "Backtest: a close / high / low price only fills once price trades there "
+        "(limit below / breakout stop above for BUY); unfilled setups are listed as ignored."
+    ),
+    "entry_offset": (
+        "Classic hammer: extra $ added to the classic entry price. "
+        "Backtest: a non-zero offset only fills once price trades at that level."
+    ),
     "sl_mode": (
         "Stop anchor: CANDLE_EXTREME = signal candle low (BUY) or high (SELL) plus buffer. "
         "FIXED_FROM_ENTRY = entry price minus/plus Fixed SL Distance ($). "
@@ -1710,9 +1717,13 @@ FIELD_HELP: Dict[str, str] = {
     "inverted_sl_fixed_distance": "Fixed SL distance ($) for inverted/SELL when using Fixed from entry.",
     "inverted_entry_rule": (
         "Inverted hammer entry — separate from Classic. "
-        "Do not reuse Classic HAMMER_HIGH here unless you really want the long-wick tip."
+        "Do not reuse Classic HAMMER_HIGH here unless you really want the long-wick tip. "
+        "Backtest: a close / high / low price only fills once price trades there."
     ),
-    "inverted_entry_offset": "Inverted hammer: extra $ added to the inverted entry price.",
+    "inverted_entry_offset": (
+        "Inverted hammer: extra $ added to the inverted entry price. "
+        "Backtest: a non-zero offset only fills once price trades at that level."
+    ),
     "inverted_buffer_mode": "Inverted hammer stop-loss buffer type.",
     "inverted_sl_buffer_pct": "Inverted hammer: extra SL room as % (when inverted Buffer Mode is percent-based).",
     "inverted_sl_buffer_flat": "Inverted hammer: extra SL room as a flat $ (when inverted Buffer Mode is flat).",
@@ -14905,8 +14916,9 @@ class BacktestDashboard(QMainWindow):
             raw = self._widget_value(widget)
 
             if name in ("start_date", "end_date"):
-                raw_str = (raw or "").strip()
-                kwargs[name] = datetime.strptime(raw_str, "%Y-%m-%d") if raw_str else None
+                kwargs[name] = backtest.parse_date_range_bound(
+                    raw, is_end=(name == "end_date"),
+                )
                 continue
 
             if ftype == FIELD_TYPE_CHECK:

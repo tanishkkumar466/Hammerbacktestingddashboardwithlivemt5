@@ -183,6 +183,62 @@ def test_intrabar_limit_fill_ignores_target_before_fill():
         assert out[m][0] == TradeOutcome.LOSS and out[m][1] == 90.0
 
 
+def test_end_date_includes_the_whole_last_day(tmp_path):
+    from backtest import load_candles_df, parse_date_range_bound
+
+    assert parse_date_range_bound("", is_end=True) is None
+    assert parse_date_range_bound("  ", is_end=False) is None
+    assert parse_date_range_bound("2024-12-01", is_end=False) == datetime(2024, 12, 1)
+    end = parse_date_range_bound("2024-12-31", is_end=True)
+    assert end.date() == datetime(2024, 12, 31).date()
+    assert end >= datetime(2024, 12, 31, 23, 59, 59)
+
+    month = tmp_path / "XAUUSD" / "1hour" / "2024"
+    month.mkdir(parents=True)
+    rows = ["datetime,open,high,low,close,volume"]
+    for day, hour in ((30, 23), (31, 0), (31, 12), (31, 23)):
+        rows.append(f"2024-12-{day:02d} {hour:02d}:00:00,1,2,0.5,1.5,10")
+    rows.append("2025-01-01 00:00:00,1,2,0.5,1.5,10")
+    (month / "XAUUSD_1hour_2024-12.csv").write_text("\n".join(rows) + "\n")
+
+    df = load_candles_df(
+        str(tmp_path), "XAUUSD", "1hour",
+        parse_date_range_bound("2024-12-31", is_end=False),
+        parse_date_range_bound("2024-12-31", is_end=True),
+    )
+    assert df["datetime"].to_list() == [
+        datetime(2024, 12, 31, 0), datetime(2024, 12, 31, 12), datetime(2024, 12, 31, 23),
+    ]
+
+
+def test_simulate_does_not_mutate_callers_strategy_config():
+    from unittest.mock import patch
+
+    import polars as pl
+
+    import backtest as bt
+
+    df = pl.DataFrame({
+        "datetime": [datetime(2024, 1, 2, h) for h in range(6)],
+        "open": [100.0] * 6, "high": [101.0] * 6, "low": [99.0] * 6, "close": [100.5] * 6,
+    })
+    # Each pattern's prepare_config returns a coerced copy for these inputs.
+    for pattern_type, pullback, module in (
+        (hc.PATTERN_TYPE, 20.0, "hwc_logic"),
+        (hc.PATTERN_TYPE_35, None, "hwc35_logic"),
+    ):
+        sc = hc.HammerContextConfig()
+        sc.entry_pullback_pct = pullback
+        cfg = bt.BacktestConfig(pattern_type=pattern_type, strategy_config=sc, timeframes_to_test=["1hour"])
+        with patch.object(bt, "load_candles_df", return_value=df), \
+             patch.object(getattr(bt, module), "run_strategy", return_value=[]) as run:
+            bt.simulate_timeframe_outcomes("1hour", cfg)
+        assert cfg.strategy_config is sc and sc.entry_pullback_pct == pullback, pattern_type
+        used = run.call_args.kwargs["config"]
+        assert used is not sc
+        assert used.entry_pullback_pct == (0.0 if module == "hwc_logic" else 35.0)
+
+
 def test_fast_and_vectorized_paths_agree():
     rng = np.random.default_rng(7)
     for _ in range(200):

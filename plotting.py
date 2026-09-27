@@ -321,27 +321,13 @@ def compute_yearly_summary(
             if std_pnl > 0:
                 sharpe_annualized = (mean_pnl / std_pnl) * math.sqrt(ann_factor)
 
-            downside = [p for p in pnls if p < 0]
-            if len(downside) >= 2:
-                downside_std = np.std(downside, ddof=1)
-                # GUARD: if every losing trade is (near-)identical in size
-                # -- the normal case for FIXED_RISK_USD or FIXED_UNITS
-                # sizing, where every loss = -risk_usd exactly -- the true
-                # standard deviation is legitimately 0, but floating-point
-                # arithmetic on large trade counts leaves tiny non-zero
-                # noise (e.g. 1e-15) instead of an exact 0. Dividing by
-                # that noise produces meaningless numbers in the
-                # quadrillions. A relative-scale epsilon (tied to the
-                # actual magnitude of the P&L values, not an absolute
-                # constant) correctly treats "effectively zero variance"
-                # as "no meaningful Sortino" and reports None/N/A instead
-                # of a nonsense figure. This is the mathematically honest
-                # outcome: Sortino is undefined when downside risk truly
-                # doesn't vary trade to trade.
-                scale = max(abs(mean_pnl), 1.0)
-                epsilon = scale * 1e-9
-                if downside_std > epsilon:
-                    sortino_annualized = (mean_pnl / downside_std) * math.sqrt(ann_factor)
+            # Downside deviation: RMS of min(pnl, 0) over every trade (target
+            # return 0). It is 0 only when nothing lost — Sortino is then
+            # undefined, so it stays None instead of dividing by float noise.
+            downside_dev = math.sqrt(float(np.mean(np.minimum(pnls, 0.0) ** 2)))
+            epsilon = max(abs(mean_pnl), 1.0) * 1e-9
+            if downside_dev > epsilon:
+                sortino_annualized = (mean_pnl / downside_dev) * math.sqrt(ann_factor)
 
         calmar = compute_calmar_ratio(row.get("total_return_pct"), row.get("max_drawdown_pct"))
 

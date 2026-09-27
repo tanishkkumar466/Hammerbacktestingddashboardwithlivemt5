@@ -517,6 +517,22 @@ def find_csv_files(
     return []
 
 
+def parse_date_range_bound(text: Optional[str], *, is_end: bool) -> Optional[datetime]:
+    """
+    Parse a Run Settings YYYY-MM-DD field (blank = None).
+
+    End Date is inclusive of the whole day: load_candles_df keeps rows
+    <= end_date, so midnight would drop every bar after 00:00 on that day.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    day = datetime.strptime(raw, "%Y-%m-%d")
+    if is_end:
+        return day.replace(hour=23, minute=59, second=59, microsecond=999999)
+    return day
+
+
 def load_candles_df(
     data_root: str,
     symbol: str,
@@ -683,6 +699,7 @@ def resolve_all_exit_models_for_trade(
     future_timestamps: List[datetime],
     max_scan: int,
     prefill_first_bar: bool = False,
+    stop_fill_first_bar: bool = False,
 ) -> Dict[ExitModel, Tuple[TradeOutcome, Optional[float], Optional[datetime], Optional[int]]]:
     """
     Computes the outcome under ALL THREE exit models for one trade in a
@@ -695,6 +712,9 @@ def resolve_all_exit_models_for_trade(
     - prefill_first_bar: bar 0 is a limit fill that happened mid-bar (open was
       on the far side of the limit). Its open and any target touch may predate
       the fill, so only the SL (which lies beyond the limit) counts on bar 0.
+    - stop_fill_first_bar: bar 0 is a stop (breakout) fill mid-bar. Its open
+      predates the fill; the target lies beyond the entry so any touch comes
+      after it, and an SL touch is counted (conservative — it may predate it).
 
     PERFORMANCE NOTE: NumPy's vectorized boolean masking + argmax has
     real per-call overhead (allocating temporary arrays) that only pays
@@ -721,7 +741,8 @@ def resolve_all_exit_models_for_trade(
     if n <= SHORT_SCAN_THRESHOLD:
         return _resolve_short_scan(direction, sl, target, future_high, future_low,
                                     future_open, future_close, future_timestamps, n,
-                                    prefill_first_bar=prefill_first_bar)
+                                    prefill_first_bar=prefill_first_bar,
+                                    stop_fill_first_bar=stop_fill_first_bar)
 
     # ---- VECTORIZED PATH: long scan windows -- NumPy wins here ----
     high = future_high[:n]
@@ -748,7 +769,7 @@ def resolve_all_exit_models_for_trade(
         float(op[i]), float(future_close[i]),
         bool(sl_mask[i]), bool(target_mask[i]),
         future_timestamps[i], i,
-        open_is_live=not (prefill_first_bar and i == 0),
+        open_is_live=not ((prefill_first_bar or stop_fill_first_bar) and i == 0),
     )
 
 
@@ -805,6 +826,7 @@ def _resolve_short_scan(
     n: int,
     *,
     prefill_first_bar: bool = False,
+    stop_fill_first_bar: bool = False,
 ) -> Dict[ExitModel, Tuple[TradeOutcome, Optional[float], Optional[datetime], Optional[int]]]:
     """
     Plain-loop fast path for short scan windows (see SHORT_SCAN_THRESHOLD
@@ -825,7 +847,7 @@ def _resolve_short_scan(
                 direction, sl, target,
                 float(future_open[i]), float(future_close[i]),
                 hit_sl, hit_target, future_timestamps[i], i,
-                open_is_live=not (prefill_first_bar and i == 0),
+                open_is_live=not ((prefill_first_bar or stop_fill_first_bar) and i == 0),
             )
 
     result = (TradeOutcome.STILL_OPEN, None, None, None)
@@ -988,6 +1010,76 @@ def _exit_scan_start_index(
     return fill_idx
 
 
+ENTRY_FILL_LIMIT = "limit"
+ENTRY_FILL_STOP = "stop"
+_ENTRY_PRICE_EPS = 1e-9
+
+
+def entry_order_reference(sig, entry_idx: int, opens, closes) -> Tuple[float, int]:
+    """
+    (market price when the entry order goes in, first bar it can fill on).
+
+    NEXT_CANDLE_CLOSE decides at the entry bar's close; every other rule
+    decides when the signal bar closes, i.e. at the entry bar's open.
+    """
+    if getattr(sig, "entry_rule", None) == logic.EntryRule.NEXT_CANDLE_CLOSE.value:
+        return float(closes[entry_idx]), entry_idx + 1
+    return float(opens[entry_idx]), entry_idx
+
+
+def find_entry_fill(
+    direction: "logic.TradeDirection",
+    entry_price: float,
+    stop_loss: float,
+    target: float,
+    reference_price: float,
+    highs,
+    lows,
+    opens,
+    start_idx: int,
+    max_bars: int,
+) -> Optional[Tuple[int, float, str, bool]]:
+    """
+    Fill for an entry priced away from the market when the order goes in.
+    Returns (fill_idx, fill_price, ENTRY_FILL_LIMIT | ENTRY_FILL_STOP, filled_mid_bar),
+    or None when the order never fills.
+
+    - BUY below / SELL above the market is a limit: fills when price trades back
+      to it; a bar opening through it fills at that (better) open. Abandoned if a
+      bar opens beyond the stop first.
+    - BUY above / SELL below the market is a stop (breakout): fills when price
+      trades up/down to it; a bar opening through it fills at that (worse) open.
+      Cancelled if the stop loss trades first, or a bar opens at/through the target.
+
+    SL and target stay where the signal put them (pending-order semantics).
+    """
+    is_buy = direction == logic.TradeDirection.BUY
+    px, sl, tp = float(entry_price), float(stop_loss), float(target)
+    is_limit = px < reference_price if is_buy else px > reference_price
+    end = min(start_idx + max(1, int(max_bars)), len(highs))
+    for i in range(start_idx, end):
+        o, h, l = float(opens[i]), float(highs[i]), float(lows[i])
+        if is_limit:
+            if (o <= sl and o < px) if is_buy else (o >= sl and o > px):
+                return None
+            if (o <= px) if is_buy else (o >= px):
+                return i, o, ENTRY_FILL_LIMIT, False
+            if (l <= px) if is_buy else (h >= px):
+                return i, px, ENTRY_FILL_LIMIT, True
+            continue
+        if (o >= px) if is_buy else (o <= px):
+            if (o >= tp) if is_buy else (o <= tp):
+                return None
+            return i, o, ENTRY_FILL_STOP, False
+        if (o <= sl) if is_buy else (o >= sl):
+            return None
+        if (h >= px) if is_buy else (l <= px):
+            return i, px, ENTRY_FILL_STOP, True
+        if (l <= sl) if is_buy else (h >= sl):
+            return None
+    return None
+
+
 def simulate_timeframe_outcomes(
     timeframe_folder: str,
     config: BacktestConfig,
@@ -1035,7 +1127,6 @@ def simulate_timeframe_outcomes(
     elif hwc35_logic.is_pattern_type(config.pattern_type):
         # Separate strategy: pullback limit entry (default 35%) — not plain HWC.
         strat = hwc35_logic.prepare_config(config.strategy_config)
-        config.strategy_config = strat
         all_signals = hwc35_logic.run_strategy(
             candles, timeframe=logic_label, config=strat,
         )
@@ -1046,7 +1137,6 @@ def simulate_timeframe_outcomes(
     elif hwc_logic.is_pattern_type(config.pattern_type):
         # Plain Hammer with candles: market entry at rule price (pullback forced off).
         strat = hwc_logic.prepare_config(config.strategy_config)
-        config.strategy_config = strat
         all_signals = hwc_logic.run_strategy(
             candles, timeframe=logic_label, config=strat,
         )
@@ -1157,11 +1247,53 @@ def simulate_timeframe_outcomes(
             except Exception:
                 pass
 
-        # Exit scan start — see _exit_scan_start_index.
-        start = _exit_scan_start_index(
-            sig, fill_idx,
-            legacy_skip_entry_candle=bool(getattr(config, "legacy_skip_entry_candle", False)),
-        )
+        resting_fill = None
+        if not getattr(sig, "await_limit_fill", False):
+            ref_px, first_fill_idx = entry_order_reference(sig, entry_idx, all_open, all_close)
+            if abs(float(sig.entry_price) - ref_px) > _ENTRY_PRICE_EPS:
+                found_fill = find_entry_fill(
+                    sig.direction,
+                    float(sig.entry_price),
+                    float(sig.stop_loss),
+                    float(sig.target),
+                    ref_px,
+                    all_high,
+                    all_low,
+                    all_open,
+                    first_fill_idx,
+                    config.max_forward_candles,
+                )
+                if found_fill is None:
+                    sig.ignored = True
+                    sig.ignore_reason = (
+                        "Entry price never traded (not reached within scan window, "
+                        "or stop loss / target traded first)"
+                    )
+                    ignored_signals.append(sig)
+                    continue
+                fill_idx, fill_px, resting_fill, fill_intrabar = found_fill
+                sig.entry_price = fill_px
+                if sig.direction == logic.TradeDirection.BUY:
+                    sig.risk = fill_px - float(sig.stop_loss)
+                else:
+                    sig.risk = float(sig.stop_loss) - fill_px
+                sig.entry_candle = logic.Candle(
+                    all_timestamps[fill_idx],
+                    float(all_open[fill_idx]),
+                    float(all_high[fill_idx]),
+                    float(all_low[fill_idx]),
+                    float(all_close[fill_idx]),
+                )
+
+        # Exit scan start — resting fills go live on their fill bar; otherwise
+        # see _exit_scan_start_index.
+        if resting_fill is not None:
+            start = fill_idx
+        else:
+            start = _exit_scan_start_index(
+                sig, fill_idx,
+                legacy_skip_entry_candle=bool(getattr(config, "legacy_skip_entry_candle", False)),
+            )
         end = min(start + config.max_forward_candles, len(all_high))
         if start >= len(all_high):
             # Entry on the last bar with nowhere to scan — empty window
@@ -1175,14 +1307,17 @@ def simulate_timeframe_outcomes(
             future_open=all_open[start:end], future_close=all_close[start:end],
             future_timestamps=all_timestamps[start:end],
             max_scan=config.max_forward_candles,
-            prefill_first_bar=fill_intrabar and start == fill_idx,
+            prefill_first_bar=(
+                fill_intrabar and start == fill_idx and resting_fill != ENTRY_FILL_STOP
+            ),
+            stop_fill_first_bar=fill_intrabar and resting_fill == ENTRY_FILL_STOP,
         )
         raw_results.append((sig, raw_outcomes))
 
-    if any(getattr(sig, "await_limit_fill", False) for sig, _ in raw_results):
-        # Pullback limits fill later than their signal bar: check overlap in real fill
-        # order, or a late fill blocks trades that filled (and closed) before it.
-        raw_results.sort(key=lambda item: item[0].entry_candle.timestamp)
+    # Pullback limits and resting entries fill later than their signal bar: check
+    # overlap in real fill order, or a late fill blocks trades that filled (and
+    # closed) before it. Stable sort — a no-op when every trade filled on its entry bar.
+    raw_results.sort(key=lambda item: item[0].entry_candle.timestamp)
 
     # ---- overlap filtering: mark SKIPPED_OVERLAP where a prior trade is
     #      still open at this signal's entry time (per exit model) ----
@@ -1245,11 +1380,15 @@ def settle_position_sizing(
 
         equity = config.starting_capital
         sized: Dict[int, Tuple[float, float]] = {}
+        # Closed trades: equity right after their exit. Skipped / still-open rows
+        # never change equity, so they keep the equity at their entry time.
+        equity_after_by_idx: Dict[int, float] = {}
 
         for _, _, i, kind, _tf in events:
             tf_folder, sig, outcome, exit_price, exit_time, bars_held = rows[i]
 
             if kind == "entry":
+                equity_after_by_idx[i] = equity
                 if outcome == TradeOutcome.SKIPPED_OVERLAP:
                     sized[i] = (0.0, 0.0)
                     continue
@@ -1257,15 +1396,7 @@ def settle_position_sizing(
             else:
                 pos_size, _risk_usd = sized.get(i, (0.0, 0.0))
                 equity += calculate_pnl(sig, outcome, exit_price, pos_size, config)
-
-        equity_replay = config.starting_capital
-        equity_after_by_idx: Dict[int, float] = {}
-        for _, _, i, kind, _tf in events:
-            if kind == "exit":
-                tf_folder, sig, outcome, exit_price, exit_time, bars_held = rows[i]
-                pos_size, _risk_usd = sized.get(i, (0.0, 0.0))
-                equity_replay += calculate_pnl(sig, outcome, exit_price, pos_size, config)
-                equity_after_by_idx[i] = equity_replay
+                equity_after_by_idx[i] = equity
 
         for i, (tf_folder, sig, outcome, exit_price, exit_time, bars_held) in enumerate(rows):
             pos_size, risk_usd = sized.get(i, (0.0, 0.0))
@@ -1273,7 +1404,7 @@ def settle_position_sizing(
                 calculate_pnl(sig, outcome, exit_price, pos_size, config)
                 if outcome in (TradeOutcome.WIN, TradeOutcome.LOSS) else 0.0
             )
-            eq_after = equity_after_by_idx.get(i, equity_replay)
+            eq_after = equity_after_by_idx.get(i, config.starting_capital)
             key = id(sig)
             if key not in merged:
                 merged[key] = SimulatedTrade(
@@ -1585,8 +1716,11 @@ def compute_metrics_grouped(
           .then(pl.col("pnl_usd")).otherwise(None).mean().alias("avg_trade_usd"),
         pl.when(pl.col("outcome").is_in(["WIN", "LOSS"]))
           .then(pl.col("pnl_usd")).otherwise(None).std().alias("pnl_std"),
-        pl.when(pl.col("outcome") == "LOSS")
-          .then(pl.col("pnl_usd")).otherwise(None).std().alias("downside_std"),
+        # Sortino downside deviation: RMS of min(pnl, 0) over every resolved trade
+        # (target return 0), not the spread of the losing trades alone.
+        pl.when(pl.col("outcome").is_in(["WIN", "LOSS"]))
+          .then(pl.min_horizontal(pl.col("pnl_usd"), pl.lit(0.0)) ** 2)
+          .otherwise(None).mean().sqrt().alias("downside_dev"),
     ])
 
     agg_df = agg_df.with_columns([
@@ -1634,8 +1768,9 @@ def compute_metrics_grouped(
         pl.when(pl.col("pnl_std") > (pl.col("avg_trade_usd").abs().clip(lower_bound=1.0) * 1e-9))
           .then(pl.col("avg_trade_usd") / pl.col("pnl_std"))
           .otherwise(None).alias("sharpe_ratio"),
-        pl.when(pl.col("downside_std") > (pl.col("avg_trade_usd").abs().clip(lower_bound=1.0) * 1e-9))
-          .then(pl.col("avg_trade_usd") / pl.col("downside_std"))
+        # No losing trades → downside deviation 0 → Sortino undefined (null).
+        pl.when(pl.col("downside_dev") > (pl.col("avg_trade_usd").abs().clip(lower_bound=1.0) * 1e-9))
+          .then(pl.col("avg_trade_usd") / pl.col("downside_dev"))
           .otherwise(None).alias("sortino_ratio"),
     ])
 

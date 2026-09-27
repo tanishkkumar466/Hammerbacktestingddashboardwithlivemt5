@@ -260,6 +260,17 @@ def test_drawdown_is_measured_from_the_running_peak():
     assert row["max_consecutive_losses"] == 1
 
 
+def test_sortino_uses_downside_deviation_over_all_closed_trades():
+    # Fixed $ risk: every loss is exactly -100, which the old losers-only std turned into N/A.
+    # mean = 50, downside deviation = sqrt((0 + 100² + 0 + 100²) / 4) = 70.71
+    df = _metrics_df([("WIN", 200.0), ("LOSS", -100.0), ("SKIPPED_OVERLAP", 0.0), ("WIN", 200.0), ("LOSS", -100.0)])
+    row = bt.compute_metrics_grouped(df, [], 10000.0).row(0, named=True)
+    assert row["sortino_ratio"] == pytest.approx(50.0 / (5000.0 ** 0.5))
+    # Nothing lost → no downside → Sortino undefined
+    df = _metrics_df([("WIN", 200.0), ("WIN", 150.0)])
+    assert bt.compute_metrics_grouped(df, [], 10000.0).row(0, named=True)["sortino_ratio"] is None
+
+
 # ---------------------------------------------------------------- indicator combine mode
 
 def test_indicator_any_mode_passes_when_one_indicator_agrees():

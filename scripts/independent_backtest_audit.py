@@ -322,13 +322,18 @@ def doji_signals(bars: List[Bar], cfg, label: str) -> List[Sig]:
 
 # ---------------------------------------------------------------------------- simulation
 
-def resolve_exit(bars: List[Bar], start: int, s: Sig, max_fwd: int, first_bar_prefill: bool):
-    """First bar touching SL/TP. Opening past a level exits at the open (SL) or at TP (never more)."""
+def resolve_exit(bars: List[Bar], start: int, s: Sig, max_fwd: int, first_bar_prefill: bool,
+                 first_bar_stop: bool = False):
+    """First bar touching SL/TP. Opening past a level exits at the open (SL) or at TP (never more).
+
+    first_bar_prefill: limit filled mid-bar — open and TP on that bar may predate the fill.
+    first_bar_stop: stop filled mid-bar — open predates the fill, TP/SL on that bar count.
+    """
     end = min(start + max_fwd, len(bars))
     for k in range(start, end):
         b = bars[k]
         prefill = first_bar_prefill and k == start
-        if not prefill:
+        if not (prefill or (first_bar_stop and k == start)):
             if (b.o <= s.sl) if s.is_buy else (b.o >= s.sl):
                 return {m: ("LOSS", b.o, b.t, k - start + 1) for m in MODELS}
             if (b.o >= s.tp) if s.is_buy else (b.o <= s.tp):
@@ -367,6 +372,39 @@ def find_fill(bars: List[Bar], s: Sig, start: int, max_fwd: int):
     return None
 
 
+def find_resting_fill(bars: List[Bar], s: Sig, ref: float, start: int, max_fwd: int):
+    """
+    Entry priced away from the market (ref) when the order goes in.
+    BUY below / SELL above ref = limit, BUY above / SELL below = stop (breakout).
+    Returns (index, fill_price, "limit"|"stop", filled_mid_bar) or None.
+    SELL is solved as a BUY on negated prices (high/low swap roles).
+    """
+    g = 1.0 if s.is_buy else -1.0
+    px, sl, tp, r = s.entry * g, s.sl * g, s.tp * g, ref * g
+    kind = "limit" if px < r else "stop"
+    for k in range(start, min(start + max(1, max_fwd), len(bars))):
+        b = bars[k]
+        o = b.o * g
+        up, down = (b.h, b.l) if s.is_buy else (-b.l, -b.h)
+        if kind == "limit":
+            if o <= sl and o < px:
+                return None
+            if o <= px:
+                return k, o * g, kind, False
+            if down <= px:
+                return k, px * g, kind, True
+        else:
+            if o >= px:
+                return None if o >= tp else (k, o * g, kind, False)
+            if o <= sl:
+                return None
+            if up >= px:
+                return k, px * g, kind, True
+            if down <= sl:
+                return None
+    return None
+
+
 def simulate(bars: List[Bar], sigs: List[Sig], bcfg) -> List[dict]:
     """Per-timeframe trades (before sizing): entry, SL/TP and outcome per exit model, overlap applied."""
     rows = []
@@ -374,7 +412,8 @@ def simulate(bars: List[Bar], sigs: List[Sig], bcfg) -> List[dict]:
         if s.ignored:
             continue
         e = s.i + 1
-        entry, risk, prefill = s.entry, s.risk, False
+        entry, risk, prefill, stopfill = s.entry, s.risk, False, False
+        ref, first = (bars[e].c, e + 1) if s.rule == "NEXT_CANDLE_CLOSE" else (bars[e].o, e)
         if s.limit:
             f = find_fill(bars, s, e, bcfg.max_forward_candles)
             if f is None:
@@ -382,11 +421,20 @@ def simulate(bars: List[Bar], sigs: List[Sig], bcfg) -> List[dict]:
             e, entry, prefill = f
             risk = (entry - s.sl) if s.is_buy else (s.sl - entry)
             start = e
+        elif abs(s.entry - ref) > 1e-9:
+            f = find_resting_fill(bars, s, ref, first, bcfg.max_forward_candles)
+            if f is None:
+                continue
+            e, entry, kind, mid = f
+            prefill, stopfill = mid and kind == "limit", mid and kind == "stop"
+            risk = (entry - s.sl) if s.is_buy else (s.sl - entry)
+            start = e
         elif bcfg.legacy_skip_entry_candle or s.rule == "NEXT_CANDLE_CLOSE":
             start = e + 1
         else:
             start = e
-        outs = resolve_exit(bars, start, Sig(s.i, s.is_buy, entry, s.sl, s.tp, risk, False, s.rule), bcfg.max_forward_candles, prefill)
+        outs = resolve_exit(bars, start, Sig(s.i, s.is_buy, entry, s.sl, s.tp, risk, False, s.rule),
+                            bcfg.max_forward_candles, prefill, stopfill)
         rows.append(dict(t=bars[e].t, sig_t=bars[s.i + 1].t, is_buy=s.is_buy, entry=entry, sl=s.sl, tp=s.tp, risk=risk, outs=outs))
     rows.sort(key=lambda r: r["sig_t"] if SIGNAL_ORDER else r["t"])
     last_t = bars[-1].t if bars else None
@@ -619,7 +667,9 @@ def main() -> int:
     for name, base in configs + extra:
         for vname, bcfg in variants(name, base):
             bcfg.start_date = datetime.strptime(args.start, "%Y-%m-%d")
-            bcfg.end_date = datetime.strptime(args.end, "%Y-%m-%d")
+            bcfg.end_date = datetime.strptime(args.end, "%Y-%m-%d").replace(
+                hour=23, minute=59, second=59, microsecond=999999,
+            )
             bcfg.timeframes_to_test = list(args.tfs)
             bcfg.indicator_stack = type(bcfg.indicator_stack)()
             bcfg.sessions_enabled = ["Asian", "London", "US"]

@@ -176,6 +176,38 @@ def test_percent_does_not_double_compound_across_timeframes():
     assert abs(ledger[1].equity_after[wc] - 14_400.0) < 1e-6
 
 
+def test_unresolved_rows_keep_equity_at_their_entry_time():
+    t0 = datetime(2024, 1, 1, 12, 0)
+    t1 = datetime(2024, 1, 1, 12, 3)
+    t2 = datetime(2024, 1, 1, 13, 0)
+    t3 = datetime(2024, 1, 1, 14, 0)
+    sig_skip = _signal(entry=2000.0, sl=1990.0, rr=2.0, when=t1)
+    sig_win = _signal(entry=2000.0, sl=1990.0, rr=2.0, when=t0)
+    sig_open = _signal(entry=2010.0, sl=2000.0, rr=2.0, when=t2)
+    sig_loss = _signal(entry=2020.0, sl=2010.0, rr=2.0, when=t3)
+    cfg = BacktestConfig(
+        position_sizing_mode=PositionSizingMode.FIXED_RISK_USD,
+        fixed_risk_usd=100.0,
+        starting_capital=10_000.0,
+        commission_per_trade=0.0,
+        slippage_usd=0.0,
+    )
+    rows = [
+        _row(sig_win, TradeOutcome.WIN, sig_win.target, t0 + timedelta(minutes=30)),
+        (sig_skip, TradeOutcome.SKIPPED_OVERLAP, 0.0, None, 0),
+        (sig_open, TradeOutcome.STILL_OPEN, 0.0, None, 0),
+        _row(sig_loss, TradeOutcome.LOSS, sig_loss.stop_loss, t3 + timedelta(minutes=3)),
+    ]
+    ledger = settle_position_sizing(_bundle(rows), cfg)
+    wc = ExitModel.WORST_CASE
+    by_outcome = {t.outcomes[wc][0]: t for t in ledger}
+    # Skipped at 12:03 while the 12:00 winner is still open → nothing realised yet.
+    assert abs(by_outcome[TradeOutcome.SKIPPED_OVERLAP].equity_after[wc] - 10_000.0) < 1e-6
+    # Still open from 13:00 → the +200 win is realised, the later -100 loss is not.
+    assert abs(by_outcome[TradeOutcome.STILL_OPEN].equity_after[wc] - 10_200.0) < 1e-6
+    assert abs(by_outcome[TradeOutcome.LOSS].equity_after[wc] - 10_100.0) < 1e-6
+
+
 def test_validate_rejects_bad_inputs():
     bad = BacktestConfig(position_sizing_mode=PositionSizingMode.FIXED_RISK_USD, fixed_risk_usd=0)
     assert validate_position_sizing_config(bad)
