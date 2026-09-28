@@ -1830,6 +1830,11 @@ RESULTS_MAX_SL_NOTE = (
     '<b>Gap Past Sl Losses</b> = the market opened beyond the SL (weekend / news gap), so the '
     'exit is that open price — like an MT5 stop — and the loss can be bigger than Max SL × size. '
     'Trades tab → sort <b>biggest loss first</b> and read <b>Exit Reason</b>.'
+    '<br><b>Trades Where Models Differ</b> = trades where ONE candle touched both SL and TP '
+    '(or the pullback fill and TP), so the order inside that candle is unknown: worst case takes SL, '
+    'best case takes TP, candle bias follows the candle colour. On every other trade the first level '
+    'touched decides, the same in all three. <b>0 here means Best / Candle Bias / Worst are '
+    'identical — that is correct, not a bug.</b> Trades tab → <b>Models Disagree</b> = true marks them.'
 )
 
 
@@ -1871,6 +1876,19 @@ def result_tint_for_exit_model_column(exit_model_name: str) -> Optional[QColor]:
     if _normalize_result_label(exit_model_name) == "CANDLE_BIAS":
         return RESULT_BG_CANDLE_BIAS
     return None
+
+
+def _parameter_error_text(e: Exception) -> str:
+    # zlib "incorrect header check" = the one-file exe was replaced under this
+    # running window, so every later lazy import reads garbage.
+    if "while decompressing data" in str(e):
+        return (
+            "Hammer was updated while this window was open, so this window can no "
+            "longer load its program files.\n\n"
+            "Close every Hammer window (also end HammerRuntime.exe in Task Manager "
+            "if it is still listed), then open Hammer again."
+        )
+    return f"Could not read parameters:\n{e}"
 
 
 def _table_item(
@@ -11102,7 +11120,7 @@ class BacktestDashboard(QMainWindow):
         try:
             cfg = self._build_hammer_strategy_config()
         except Exception as e:
-            QMessageBox.critical(self, "Verify rules", f"Could not read parameters:\n{e}")
+            QMessageBox.critical(self, "Verify rules", _parameter_error_text(e))
             return
         lines = logic.run_hammer_direction_self_test(cfg)
         body = "\n".join(lines)
@@ -15008,7 +15026,7 @@ class BacktestDashboard(QMainWindow):
             strategy_config = self._build_strategy_config()
             backtest_config = self._build_backtest_config(strategy_config)
         except Exception as e:
-            QMessageBox.critical(self, "Invalid Parameters", f"Could not read parameters:\n{e}")
+            QMessageBox.critical(self, "Invalid Parameters", _parameter_error_text(e))
             return
 
         if not backtest_config.timeframes_to_test:
@@ -15606,7 +15624,7 @@ class BacktestDashboard(QMainWindow):
         self._trade_ledger_display_df = view
         prefer = [
             "market", "entry_time_ist", "entry_time", "timeframe", "direction", "session", "outcome", "exit_model",
-            "exit_reason", "signal_time", "entry_order_type", "filled_mid_bar",
+            "exit_reason", "models_disagree", "signal_time", "entry_order_type", "filled_mid_bar",
             "entry_price", "signal_entry_price", "entry_pullback_pct", "await_limit_fill",
             "stop_loss", "target", "exit_price", "exit_time_ist", "exit_time",
             "bars_held", "pnl_usd", "pattern_variant", "risk_usd", "session_clock",

@@ -280,3 +280,40 @@ def test_download_and_install_retries_then_raises(monkeypatch, tmp_path):
         assert "Try Again" in str(exc)
     assert calls["n"] == 2
 
+
+def _stub_install(tmp_path, monkeypatch):
+    import update.paths as hp
+    import update.stub as stub
+
+    monkeypatch.setattr(stub, "MIN_RUNTIME_BYTES", 4)
+    monkeypatch.setattr(stub, "_unblock", lambda path: None)
+    root = str(tmp_path)
+    os.makedirs(hp.app_dir(root), exist_ok=True)
+    with open(hp.runtime_exe_path(root), "wb") as f:
+        f.write(b"old runtime")
+    with open(hp.pending_runtime_bin_path(root), "wb") as f:
+        f.write(b"new runtime")
+    return stub, hp, root
+
+
+def test_stub_keeps_pending_update_while_runtime_is_still_running(tmp_path, monkeypatch):
+    stub, hp, root = _stub_install(tmp_path, monkeypatch)
+    monkeypatch.setattr(stub, "_wait_until_runtime_free", lambda path, timeout_s: False)
+
+    stub._apply_pending(root)
+
+    with open(hp.runtime_exe_path(root), "rb") as f:
+        assert f.read() == b"old runtime"
+    assert os.path.isfile(hp.pending_runtime_bin_path(root))
+
+
+def test_stub_applies_pending_update_once_runtime_has_exited(tmp_path, monkeypatch):
+    stub, hp, root = _stub_install(tmp_path, monkeypatch)
+    monkeypatch.setattr(stub, "_wait_until_runtime_free", lambda path, timeout_s: True)
+
+    stub._apply_pending(root)
+
+    with open(hp.runtime_exe_path(root), "rb") as f:
+        assert f.read() == b"new runtime"
+    assert not os.path.isfile(hp.pending_runtime_bin_path(root))
+

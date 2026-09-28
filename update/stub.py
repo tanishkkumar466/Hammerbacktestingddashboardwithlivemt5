@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 import traceback
 from typing import Optional
 
@@ -76,12 +77,42 @@ def _unblock(path: str) -> None:
         pass
 
 
+def _runtime_in_use(path: str) -> bool:
+    """
+    True while any process is running this exe (Windows refuses write access to
+    a mapped image, but still allows a rename).
+    """
+    if os.name != "nt" or not os.path.isfile(path) or not os.access(path, os.W_OK):
+        return False
+    try:
+        with open(path, "r+b"):
+            return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _wait_until_runtime_free(path: str, timeout_s: float) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while _runtime_in_use(path):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
+    return True
+
+
 def _apply_pending(root: str) -> None:
     """
     Swap staged runtime into place before launching the UI.
 
     Prefers HammerRuntime.pending.bin (non-.exe name) over *.exe.pending so
     security software is less likely to quarantine a half-applied update.
+
+    A running one-file runtime re-reads its own exe for every lazy import, so
+    swapping it under an open window breaks that window ("Error -3 while
+    decompressing data"). Wait for it to exit; if it stays open, keep the
+    pending file for the next start.
     """
     current = runtime_exe_path(root)
     bin_pending = pending_runtime_bin_path(root)
@@ -106,6 +137,10 @@ def _apply_pending(root: str) -> None:
         break
 
     if not source:
+        return
+
+    if not _wait_until_runtime_free(current, timeout_s=20.0):
+        _log(root, "runtime still running; pending update kept for the next start")
         return
 
     os.makedirs(app_dir(root), exist_ok=True)

@@ -1625,6 +1625,7 @@ def ledger_to_polars(
             "signal_open": pl.Float64, "signal_high": pl.Float64,
             "signal_low": pl.Float64, "signal_close": pl.Float64,
             "entry_rule": pl.Utf8, "entry_order_type": pl.Utf8, "filled_mid_bar": pl.Boolean,
+            "models_disagree": pl.Boolean,
             "position_size": pl.Float64, "risk_usd": pl.Float64,
             "exit_model": pl.Utf8, "outcome": pl.Utf8, "exit_reason": pl.Utf8,
             "exit_price": pl.Float64, "exit_time": pl.Datetime, "exit_time_ist": pl.Datetime,
@@ -1640,6 +1641,14 @@ def ledger_to_polars(
         signal_entry = getattr(sig, "signal_entry_price", None)
         await_limit = bool(getattr(sig, "await_limit_fill", False))
         pull_pct = getattr(sig, "entry_pullback_pct", None)
+        best = t.outcomes[ExitModel.BEST_CASE]
+        worst = t.outcomes[ExitModel.WORST_CASE]
+        # Only a candle touching both SL and TP (or the limit fill and TP) can
+        # split the models; overlap skips are a different reason.
+        models_disagree = (
+            TradeOutcome.SKIPPED_OVERLAP not in (best[0], worst[0])
+            and (best[0] != worst[0] or best[2] != worst[2])
+        )
         base = {
             "timeframe": t.timeframe_folder,
             "direction": sig.direction.value,
@@ -1664,6 +1673,7 @@ def ledger_to_polars(
             "entry_rule": getattr(sig, "entry_rule", None) or "",
             "entry_order_type": getattr(sig, "entry_order_type", None) or "MARKET",
             "filled_mid_bar": bool(getattr(sig, "filled_mid_bar", False)),
+            "models_disagree": bool(models_disagree),
             "year": t.entry_time.year,
             "month_key": f"{t.entry_time.year:04d}-{t.entry_time.month:02d}",
             "session_clock": session_clock,
@@ -1703,6 +1713,8 @@ def _add_helper_columns(df: pl.DataFrame) -> pl.DataFrame:
     expressions below, computed once as vectorized Polars expressions."""
     if "exit_reason" not in df.columns:
         df = df.with_columns(pl.lit(None, dtype=pl.Utf8).alias("exit_reason"))
+    if "models_disagree" not in df.columns:
+        df = df.with_columns(pl.lit(False).alias("models_disagree"))
     return df.with_columns([
         (pl.col("outcome") == "WIN").alias("is_win"),
         (pl.col("exit_reason") == EXIT_REASON_GAP_SL).fill_null(False).alias("is_gap_sl"),
@@ -1816,6 +1828,8 @@ def compute_metrics_grouped(
         pl.col("win_pnl").max().alias("largest_win_usd"),
         pl.col("loss_pnl").min().alias("largest_loss_usd"),
         pl.col("is_gap_sl").sum().alias("gap_past_sl_losses"),
+        (pl.col("models_disagree").fill_null(False) & pl.col("outcome").is_in(["WIN", "LOSS"]))
+          .sum().alias("trades_where_models_differ"),
         pl.col("win_bars").mean().alias("avg_bars_held_win"),
         pl.col("loss_bars").mean().alias("avg_bars_held_loss"),
         pl.col("r_multiple").filter(pl.col("outcome").is_in(["WIN", "LOSS"])).mean().alias("avg_rr_achieved"),
@@ -1924,7 +1938,8 @@ def compute_metrics_grouped(
         "group", "exit_model", "total_signals", "total_trades", "skipped_overlap",
         "still_open", "wins", "losses", "win_rate_pct", "gross_profit", "gross_loss",
         "net_pnl", "avg_win_usd", "avg_loss_usd", "avg_trade_usd", "largest_win_usd",
-        "largest_loss_usd", "gap_past_sl_losses", "profit_factor", "expectancy_usd", "payoff_ratio",
+        "largest_loss_usd", "gap_past_sl_losses", "trades_where_models_differ",
+        "profit_factor", "expectancy_usd", "payoff_ratio",
         "avg_rr_achieved", "avg_bars_held_win", "avg_bars_held_loss",
         "max_drawdown_usd", "max_drawdown_pct", "max_consecutive_wins",
         "max_consecutive_losses", "sharpe_ratio", "sortino_ratio",

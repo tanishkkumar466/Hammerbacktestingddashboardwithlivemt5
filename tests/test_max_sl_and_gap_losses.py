@@ -111,3 +111,26 @@ def test_gap_count_metric_matches_ledger(client_case_ledger):
 def test_metrics_without_exit_reason_column_still_work(client_case_ledger):
     overall = compute_metrics_grouped(client_case_ledger.drop("exit_reason"), [], 10000.0)
     assert overall["gap_past_sl_losses"].to_list() == [0, 0, 0]
+
+
+def test_models_differ_only_on_flagged_trades(client_case_ledger):
+    """Unflagged trades have the same result in all three models; flagged ones split best vs worst."""
+    key = ["timeframe", "signal_time", "entry_time", "direction", "entry_price"]
+    wide = client_case_ledger.pivot(on="exit_model", index=key + ["models_disagree"], values="outcome")
+    models = ["best_case", "candle_bias", "worst_case"]
+    none_skipped = pl.all_horizontal([pl.col(m) != "SKIPPED_OVERLAP" for m in models])
+    same = wide.filter(~pl.col("models_disagree") & none_skipped)
+    assert (same["best_case"] == same["worst_case"]).all()
+    assert (same["candle_bias"] == same["worst_case"]).all()
+    flagged = wide.filter(pl.col("models_disagree"))
+    assert flagged.height > 0
+    overall = compute_metrics_grouped(client_case_ledger, [], 10000.0)
+    wins = {r["exit_model"]: r["wins"] for r in overall.iter_rows(named=True)}
+    differ = {r["exit_model"]: r["trades_where_models_differ"] for r in overall.iter_rows(named=True)}
+    assert differ["best_case"] > 0
+    assert wins["best_case"] - wins["worst_case"] <= differ["best_case"]
+
+
+def test_metrics_without_models_disagree_column_still_work(client_case_ledger):
+    overall = compute_metrics_grouped(client_case_ledger.drop("models_disagree"), [], 10000.0)
+    assert overall["trades_where_models_differ"].to_list() == [0, 0, 0]
