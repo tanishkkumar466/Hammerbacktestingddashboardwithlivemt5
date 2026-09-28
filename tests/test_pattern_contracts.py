@@ -405,7 +405,7 @@ def test_max_sl_limit_rejects_exactly_the_signals_above_it(label):
             for s in backtest_signals(c.pattern_type, c.make_config(0.0, 0.0)) if not s["ignored"]}
 
     def risk(s):
-        return abs((s["signal_entry"] if s["await_fill"] else s["entry"]) - s["sl"])
+        return abs(s["entry"] - s["sl"])  # real trade risk: HWC35 checks its pullback entry
 
     risks = sorted(risk(s) for s in free.values())
     limit = risks[len(risks) // 2]

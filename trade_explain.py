@@ -415,9 +415,7 @@ def explain_trade(
                     notes.append(f"entry at the open {_px(entry)}")
             closed = outcome in ("WIN", "LOSS") and exit_idx is not None
             live = taken and live_idx is not None and k >= live_idx and (not closed or k <= exit_idx)
-            if live and k == entry_idx and limit_mid_fill and hit_tp and exit_idx != k:
-                notes.append("target touched, possibly before the fill — not counted by this exit model")
-            elif live and (open_sl or open_tp) and not (k == entry_idx and mid_bar):
+            if live and (open_sl or open_tp) and not (k == entry_idx and mid_bar):
                 notes.append("opened beyond " + ("the stop (gap)" if open_sl else "the target"))
             if k == exit_idx and outcome in ("WIN", "LOSS"):
                 notes.append(f"EXIT — {outcome} at {_px(exit_px)}")
@@ -485,7 +483,8 @@ def _verdict(trade, rows, entry_idx, exit_idx, live_idx, touches, is_buy, model,
     elif hit_sl and hit_tp and limit_mid_fill and on_fill_bar:
         lines.append(
             f"{outcome} {when}: the limit filled mid-candle and this candle also traded both the stop "
-            f"{_px(sl)} and the target {_px(tp)}. The target may have traded before the fill.\n"
+            f"{_px(sl)} and the target {_px(tp)}. OHLC cannot show whether the stop or the target came "
+            f"after the fill.\n"
             f"Worst case → stop. Best case → fill first, then target. Candle bias → candle is {color} "
             f"→ {bias_level}."
         )
@@ -509,12 +508,9 @@ def _verdict(trade, rows, entry_idx, exit_idx, live_idx, touches, is_buy, model,
                      f"({'high' if is_buy else 'low'} {_px(bar['high'] if is_buy else bar['low'])}) "
                      f"without touching the stop first.")
         if limit_mid_fill and on_fill_bar:
-            if (bar["close"] >= tp) if is_buy else (bar["close"] <= tp):
-                lines.append(f"The limit filled mid-candle and the candle closed at {_px(bar['close'])}, beyond "
-                             f"the target — price went from the fill to the close, so it reached the target "
-                             f"after the fill (every exit model).")
-            else:
-                lines.append(f"The limit filled mid-candle; {label} assumes price reached the target after the fill.")
+            lines.append("The limit filled mid-candle. Had the target traded before the fill, the order "
+                         "would have been cancelled (no trade) — so the target came after the fill: "
+                         "a WIN in every exit model.")
     else:
         lines.append(f"{outcome} recorded {when}, but that candle does not reach the stop or target "
                      f"in the loaded data — see Math checks.")

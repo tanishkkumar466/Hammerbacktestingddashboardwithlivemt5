@@ -443,13 +443,15 @@ def build_trade_signal(
     tf_setting = logic.resolve_timeframe_setting(config.timeframe_settings, timeframe)
     signal_candle = doji_result.candle
 
-    entry_price = calculate_entry_price(signal_candle, next_candle, config)
-    stop_loss = calculate_stop_loss(signal_candle, direction, config, entry_price=entry_price)
+    entry_price = logic.clean_price(calculate_entry_price(signal_candle, next_candle, config))
+    stop_loss = logic.clean_price(
+        calculate_stop_loss(signal_candle, direction, config, entry_price=entry_price)
+    )
 
     if direction == logic.TradeDirection.BUY:
-        risk = entry_price - stop_loss
+        risk = logic.clean_price(entry_price - stop_loss)
     else:
-        risk = stop_loss - entry_price
+        risk = logic.clean_price(stop_loss - entry_price)
 
     ignored = False
     ignore_reason = None
@@ -467,9 +469,9 @@ def build_trade_signal(
 
     reward = risk * tf_setting.rr_multiple
     if direction == logic.TradeDirection.BUY:
-        target = entry_price + reward
+        target = logic.clean_price(entry_price + reward)
     else:
-        target = entry_price - reward
+        target = logic.clean_price(entry_price - reward)
 
     return logic.TradeSignal(
         direction=direction,

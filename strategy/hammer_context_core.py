@@ -518,19 +518,19 @@ def build_context_signal(
     wick_required = config.buy_require_wick if is_buy else config.sell_require_wick
     stored_variant = variant.value if wick_required else "BODY_ONLY"
 
-    base_entry = logic.calculate_entry_price(
+    base_entry = logic.clean_price(logic.calculate_entry_price(
         signal_candle, next_candle, trade_cfg, variant,
-    )
-    stop_loss = logic.calculate_stop_loss(
+    ))
+    stop_loss = logic.clean_price(logic.calculate_stop_loss(
         signal_candle, direction, trade_cfg, variant, entry_price=base_entry,
-    )
+    ))
 
     # RR / target always use the signal entry vs SL (pullback must not move TP).
     # Example: base 4010, SL 4000, RR 2 → target 4030 even if fill is 4006.5.
     if direction == logic.TradeDirection.BUY:
-        signal_risk = base_entry - stop_loss
+        signal_risk = logic.clean_price(base_entry - stop_loss)
     else:
-        signal_risk = stop_loss - base_entry
+        signal_risk = logic.clean_price(stop_loss - base_entry)
 
     pullback_pct = float(getattr(config, "entry_pullback_pct", 0.0) or 0.0)
     await_limit = False
@@ -539,30 +539,33 @@ def build_context_signal(
         entry_price, _raw_dist = pullback_entry_price(
             direction, base_entry, stop_loss, pullback_pct,
         )
+        entry_price = logic.clean_price(entry_price)
         await_limit = True
 
     if direction == logic.TradeDirection.BUY:
-        fill_risk = entry_price - stop_loss
+        fill_risk = logic.clean_price(entry_price - stop_loss)
     else:
-        fill_risk = stop_loss - entry_price
+        fill_risk = logic.clean_price(stop_loss - entry_price)
 
+    # Max SL / zero-risk use the price the trade actually enters at (the pullback
+    # limit when await_limit) — that is the real SL distance the trade carries.
     ignored = False
     ignore_reason = None
-    if config.reject_zero_or_negative_risk and signal_risk <= 0:
+    if config.reject_zero_or_negative_risk and (signal_risk <= 0 or fill_risk <= 0):
         ignored = True
         ignore_reason = "Risk is zero or negative — check entry vs SL."
-    elif config.enable_risk_limit and signal_risk > tf_setting.max_sl_usd:
+    elif config.enable_risk_limit and fill_risk > tf_setting.max_sl_usd:
         ignored = True
         ignore_reason = (
-            f"Risk (${signal_risk:.2f}) exceeds max SL (${tf_setting.max_sl_usd}) for '{timeframe}' "
+            f"Risk (${fill_risk:.2f}) exceeds max SL (${tf_setting.max_sl_usd}) for '{timeframe}' "
             f"(max SL is price distance, not lot P&L)."
         )
 
     reward = signal_risk * tf_setting.rr_multiple
     if direction == logic.TradeDirection.BUY:
-        target = base_entry + reward
+        target = logic.clean_price(base_entry + reward)
     else:
-        target = base_entry - reward
+        target = logic.clean_price(base_entry - reward)
 
     return logic.TradeSignal(
         direction=direction,

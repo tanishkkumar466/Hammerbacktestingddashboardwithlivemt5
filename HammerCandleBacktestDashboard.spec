@@ -161,6 +161,21 @@ for asset_name in ("logo.ico", "app_icon.ico", "app_icon.png", "logo.png"):
     if asset_path.is_file():
         datas.append((str(asset_path), "."))
 
+# Commit the exe was built from — version.build_commit() reads it (a frozen exe has no git).
+try:
+    import subprocess as _sp
+
+    _commit = _sp.run(["git", "rev-parse", "HEAD"], cwd=str(ROOT), capture_output=True,
+                      text=True, timeout=10).stdout.strip() or "unknown"
+except Exception as exc:
+    print(f"[spec] git rev-parse failed: {exc}")
+    _commit = "unknown"
+_commit_file = ROOT / "build" / "_build_commit.txt"
+_commit_file.parent.mkdir(parents=True, exist_ok=True)
+_commit_file.write_text(_commit + "\n", encoding="utf-8")
+datas.append((str(_commit_file), "."))
+print(f"[spec] build commit: {_commit}")
+
 
 def _collect_package(name: str) -> None:
     try:

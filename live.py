@@ -487,6 +487,17 @@ def parity_warnings(cfg: "LiveRunConfig") -> List[str]:
             f"Pending entries expire after {max_bars} bars (Max Forward Scan)."
             if max_bars > 0 else "Pending entries never expire (Max Forward Scan is 0)."
         )
+    if int(cfg.max_daily_trades or 0) > 0:
+        notes.append(
+            f"Max trades / day = {int(cfg.max_daily_trades)}: after that many trades today every "
+            "further signal is blocked (SAFETY_BLOCK). The backtest has no daily cap — raise it "
+            "if live registers fewer trades than the backtest."
+        )
+    if float(cfg.min_minutes_between_trades or 0) > 0:
+        notes.append(
+            f"Cooldown {float(cfg.min_minutes_between_trades):g} min between trades: signals inside "
+            "it are blocked. The backtest has no cooldown — set it to 0 to match."
+        )
     return notes
 
 
@@ -1258,10 +1269,25 @@ class LiveTradingEngine:
             self._check_new_fills(sym, filled)
         self._hold_or_release_pending(sym, forming)
 
+    def _refund_daily_trade(self, info: Dict[str, Any]) -> None:
+        """An order that never became a trade (backtest: no trade) frees its Max trades / day slot."""
+        if not info.get("counted") or info.get("counted_day") is None:
+            return
+        info["counted"] = False
+        today = getattr(self, "_calendar_day", None)
+        if info.get("counted_day") != today or int(getattr(self, "_trades_today", 0) or 0) <= 0:
+            return
+        self._trades_today -= 1
+        self.log(
+            f"[SAFETY] Not a trade — Max trades / day count back to "
+            f"{self._trades_today}/{getattr(self.live_config, 'max_daily_trades', '?')} today."
+        )
+
     def _pending_dropped(self, ticket: int, info: Dict[str, Any], reason: str, mt5_message: str = "") -> None:
         kind = info.get("kind", "limit")
         where = "held" if info.get("held") else f"#{ticket}"
         self.log(f"[ORDER] Pending {kind} {where} @ {float(info['entry']):.2f} cancelled — {reason}.")
+        self._refund_daily_trade(info)
         self._record_trade_event(
             "ORDER_CANCEL", info.get("signal"), volume=float(info.get("volume") or 0.0),
             dry_run=False, mt5_order_id=ticket if ticket > 0 else None,
@@ -1309,6 +1335,7 @@ class LiveTradingEngine:
                     self._track_open_position(sig, volume=float(pos["volume"]), ticket=int(pos["ticket"]))
                 continue
             self._auto_close(int(pos["ticket"]), float(pos["volume"]), fill_px, info, why)
+            self._refund_daily_trade(info)
 
     def _announce_fill(self, ticket: int, pos: Dict[str, Any], info: Dict[str, Any]) -> None:
         """Entry is reported at the strategy price; the MT5 fill difference is spread / bid-ask."""
@@ -1455,9 +1482,11 @@ class LiveTradingEngine:
                 self.log(f"[WARN] Re-placing held entry failed: {msg} (will retry)")
             return
         self._pending_limits.pop(ticket, None)
+        counted_day = info.get("counted_day")
         if not info.get("counted"):
             self._trades_today += 1
             self._last_order_time = time.monotonic()
+            counted_day = getattr(self, "_calendar_day", None)
         reason = "Slot freed — held entry re-placed" if mode != "market" else f"Slot freed — {why}"
         self.log(f"[ORDER] {reason}: {msg}")
         self._record_trade_event(
@@ -1467,7 +1496,8 @@ class LiveTradingEngine:
         )
         if mode != "market" and order_id:
             self._pending_limits[int(order_id)] = dict(
-                info, held=False, held_since=None, counted=True, replace_failures=0,
+                info, held=False, held_since=None, counted=True, counted_day=counted_day,
+                replace_failures=0,
             )
 
     def _adopt_pending_orders(self, at_broker: Dict[int, Dict[str, Any]]) -> None:
@@ -2529,6 +2559,7 @@ class LiveTradingEngine:
                 reason="Order accepted by broker",
             )
             if pending_info is not None and order_id:
+                pending_info["counted_day"] = getattr(self, "_calendar_day", None)
                 self._pending_limits[int(order_id)] = pending_info
             self._traded_keys.add(key)
             self._trades_today += 1

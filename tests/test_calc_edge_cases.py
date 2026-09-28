@@ -184,16 +184,18 @@ def test_mid_bar_limit_fill_closing_past_target_wins_in_every_model(direction):
         assert res[model][:2] == (TradeOutcome.WIN, tp) and res[model][3] == 1
 
 
-def test_mid_bar_limit_fill_touching_target_without_closing_past_it_stays_ambiguous():
-    # Worst case: the TP touch may predate the fill → keep scanning; next bar hits SL.
+def test_mid_bar_limit_fill_touching_target_is_a_win_on_the_fill_bar_in_every_model():
+    # TP touched on the fill bar (close back below it), next bar hits SL. TP before the fill
+    # would have cancelled the limit, so TP came after the fill: WIN on bar 0, the later SL
+    # never counts (client case 2026-08-07 12:15 BUY 4305.70).
     arr = np.array([(101.0, 122.0, 99.5, 110.0), (110.0, 111.0, 85.0, 86.0)], dtype=float)
     ts = [T0, T0 + timedelta(hours=1)]
     res = bt.resolve_all_exit_models_for_trade(
         BUY, 90.0, 120.0, arr[:, 1], arr[:, 2], arr[:, 0], arr[:, 3], ts, max_scan=2,
         prefill_first_bar=True,
     )
-    assert res[ExitModel.WORST_CASE][:2] == (TradeOutcome.LOSS, 90.0)
-    assert res[ExitModel.BEST_CASE][:2] == (TradeOutcome.WIN, 120.0)
+    for model in bt.ALL_EXIT_MODELS:
+        assert res[model] == (TradeOutcome.WIN, 120.0, T0, 1)
 
 
 def test_hwc35_backtest_skips_pullback_fill_after_target_already_traded():

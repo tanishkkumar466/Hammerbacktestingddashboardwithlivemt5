@@ -113,9 +113,10 @@ def test_stop_fill_first_bar_counts_target_but_not_open():
     out = _resolve(BUY, 98.0, 106.0, [(100, 106.5, 99.5, 106)], stop_fill_first_bar=True)
     for m in ExitModel:
         assert out[m] == (TradeOutcome.WIN, 106.0, datetime(2026, 1, 1), 1)
-    # A limit-style prefill: the target touch may predate the fill (worst case ignores it)
-    out = _resolve(BUY, 98.0, 106.0, [(100, 106.5, 99.5, 106)], prefill_first_bar=True)
-    assert out[ExitModel.WORST_CASE][0] == TradeOutcome.STILL_OPEN
+    # A limit-style prefill: target first would have cancelled the limit → TP after the fill
+    out = _resolve(BUY, 98.0, 106.0, [(100, 106.5, 99.5, 102)], prefill_first_bar=True)
+    for m in ExitModel:
+        assert out[m] == (TradeOutcome.WIN, 106.0, datetime(2026, 1, 1), 1)
     # Open beyond SL on bar 0 predates a stop fill → not an exit at the open
     out = _resolve(SELL, 104.0, 90.0, [(105, 105.5, 97, 97.5)], stop_fill_first_bar=True)
     assert out[ExitModel.WORST_CASE] == (TradeOutcome.LOSS, 104.0, datetime(2026, 1, 1), 1)
@@ -169,15 +170,16 @@ def test_entry_price_never_traded_is_not_a_trade(tmp_path):
 def test_limit_entry_fills_on_the_bar_that_trades_it(tmp_path):
     t0 = _write_bars(
         tmp_path,
-        [(100.0, 101.0, 99.9, 101.0), HAMMER, (102.0, 102.5, 89.9, 101.0)] + [FULL_BODY_UP] * 4,
+        # Opens below the 91.08 target (an open at/through it cancels the limit), trades the 90 limit.
+        [(100.0, 101.0, 99.9, 101.0), HAMMER, (91.0, 91.2, 89.9, 91.0)] + [FULL_BODY_UP] * 4,
     )
     rows, ignored = _simulate(tmp_path, logic.EntryRule.HAMMER_LOW)
     assert ignored == []
     (sig, outcome, exit_px, exit_time, bars_held), = rows
     assert sig.entry_price == 90.0
     assert sig.entry_candle.timestamp == t0 + timedelta(hours=2)
-    # Target touched on the fill bar may predate the fill → first counted on the next bar
-    assert outcome == TradeOutcome.WIN and bars_held == 2
+    # Target touched on the fill bar counts (target first would have cancelled the limit)
+    assert outcome == TradeOutcome.WIN and bars_held == 1
     assert abs(exit_px - sig.target) < 1e-9
 
 

@@ -147,7 +147,7 @@ def test_resolve_live_order_limit_mode_keeps_pullback_limit():
 
 def test_resolve_live_order_pullback_ignores_limit_offset_mode():
     broker = MagicMock()
-    broker.get_tick_prices.return_value = (4009.0, 4010.0)
+    broker.get_tick_prices.return_value = (4001.0, 4001.2)  # below the SELL limit, clear of SL 4010
     broker.symbol_point.return_value = 0.01
     broker.limit_price_with_offset.return_value = (4009.5, True)
 
@@ -336,6 +336,25 @@ def test_manager_cancels_pending_limit_once_tp_traded():
     assert [e for e, _ in engine.events] == ["ORDER_CANCEL"]
 
 
+def test_cancelled_pending_order_frees_its_max_trades_per_day_slot():
+    # A pullback limit that never fills is not a trade: it must not use up Max trades / day.
+    broker = MagicMock()
+    broker.list_pending_orders_for_magic.return_value = [{"ticket": 11}]
+    broker.cancel_pending_order.return_value = (True, "Pending order #11 cancelled")
+    engine = _manager_engine(broker, max_daily_trades=10)
+    today = datetime(2026, 9, 28).date()
+    engine._calendar_day = today
+    engine._trades_today = 3
+    engine._pending_limits[11] = _info(counted_day=today)
+    engine._manage_pending_orders("XAUUSD", [_bar(3, 4010.0, 4031.0, 4009.0, 4028.0)], None)
+    assert engine._trades_today == 2
+    # An order counted on an earlier day does not touch today's count.
+    engine._pending_limits[12] = _info(counted_day=datetime(2026, 9, 27).date())
+    broker.list_pending_orders_for_magic.return_value = [{"ticket": 12}]
+    engine._manage_pending_orders("XAUUSD", [_bar(3, 4010.0, 4031.0, 4009.0, 4028.0)], None)
+    assert engine._trades_today == 2
+
+
 def test_manager_retries_cancel_when_broker_rejects_and_skips_when_query_fails():
     broker = MagicMock()
     broker.list_pending_orders_for_magic.return_value = [{"ticket": 11}]
@@ -369,7 +388,7 @@ def test_fill_that_overlaps_an_open_position_is_closed_and_first_fill_kept():
     broker.close_position_ticket.assert_called_once()
     assert broker.close_position_ticket.call_args[0][0] == 112
     assert engine.tracked == [111]
-    assert [e for e, _ in engine.events] == ["AUTO_CLOSE"]
+    assert [e for e, _ in engine.events] == ["ENTRY_FILLED", "AUTO_CLOSE"]
 
 
 def test_pullback_fill_is_reported_at_the_pullback_price_with_the_spread_difference():

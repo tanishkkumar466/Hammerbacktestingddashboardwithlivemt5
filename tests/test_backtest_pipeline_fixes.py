@@ -166,16 +166,13 @@ def test_gap_open_beyond_target_is_capped_at_target():
         assert out[m][0] == TradeOutcome.WIN and out[m][1] == 120.0
 
 
-def test_intrabar_limit_fill_target_on_fill_bar_depends_on_exit_model():
-    # BUY limit 100 filled mid-bar (open 110 > limit); high 125 ≥ TP may be before or after the fill
-    red = [(110, 125, 99, 105), (105, 106, 104, 105)]
-    out = _resolve(TradeDirection.BUY, 90.0, 120.0, red, prefill_first_bar=True)
-    assert out[ExitModel.WORST_CASE][0] == TradeOutcome.STILL_OPEN
-    assert out[ExitModel.BEST_CASE] == (TradeOutcome.WIN, 120.0, datetime(2026, 1, 1), 1)
-    assert out[ExitModel.CANDLE_BIAS][0] == TradeOutcome.STILL_OPEN
-    green = [(110, 125, 99, 115)]
-    out = _resolve(TradeDirection.BUY, 90.0, 120.0, green, prefill_first_bar=True)
-    assert out[ExitModel.CANDLE_BIAS] == (TradeOutcome.WIN, 120.0, datetime(2026, 1, 1), 1)
+def test_intrabar_limit_fill_target_on_fill_bar_wins_in_every_model():
+    # BUY limit 100 filled mid-bar (open 110 > limit); high 125 ≥ TP. TP before the fill would
+    # have cancelled the limit, so the TP came after it — red or green candle alike.
+    for bars in ([(110, 125, 99, 105), (105, 106, 104, 105)], [(110, 125, 99, 115)]):
+        out = _resolve(TradeDirection.BUY, 90.0, 120.0, bars, prefill_first_bar=True)
+        for m in ExitModel:
+            assert out[m] == (TradeOutcome.WIN, 120.0, datetime(2026, 1, 1), 1)
     # SL beyond the limit on the fill bar is certain after the fill
     bars_sl = [(110, 111, 89, 95)]
     out = _resolve(TradeDirection.BUY, 90.0, 120.0, bars_sl, prefill_first_bar=True)
@@ -190,13 +187,20 @@ def test_intrabar_limit_fill_target_on_fill_bar_depends_on_exit_model():
 
 
 def test_limit_fill_models_still_open_after_fill_bar_continue_scanning():
-    # SELL limit filled mid-bar; TP 90 touched on the fill bar (green → not for candle bias),
-    # SL 110 hit on bar 2
+    # SELL limit filled mid-bar; neither TP 90 nor SL 110 on the fill bar, SL hit on bar 2
+    bars = [(95, 101, 91, 96), (96, 99, 94, 97), (97, 111, 96, 108)]
+    out = _resolve(TradeDirection.SELL, 110.0, 90.0, bars, prefill_first_bar=True)
+    for m in ExitModel:
+        assert out[m] == (TradeOutcome.LOSS, 110.0, datetime(2026, 1, 1, 2), 3)
+
+
+def test_limit_fill_target_on_fill_bar_is_not_undone_by_a_later_stop():
+    # SELL limit filled mid-bar; TP 90 touched on the fill bar (green candle), SL 110 on bar 2.
+    # The later SL must not turn it into a loss in any exit model.
     bars = [(95, 101, 89, 96), (96, 99, 94, 97), (97, 111, 96, 108)]
     out = _resolve(TradeDirection.SELL, 110.0, 90.0, bars, prefill_first_bar=True)
-    assert out[ExitModel.BEST_CASE] == (TradeOutcome.WIN, 90.0, datetime(2026, 1, 1), 1)
-    for m in (ExitModel.WORST_CASE, ExitModel.CANDLE_BIAS):
-        assert out[m] == (TradeOutcome.LOSS, 110.0, datetime(2026, 1, 1, 2), 3)
+    for m in ExitModel:
+        assert out[m] == (TradeOutcome.WIN, 90.0, datetime(2026, 1, 1), 1)
 
 
 def test_end_date_includes_the_whole_last_day(tmp_path):

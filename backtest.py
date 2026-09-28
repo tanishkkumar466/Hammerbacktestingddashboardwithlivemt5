@@ -71,6 +71,7 @@ OUTPUT FILES (all CSV, ready for Excel/Numbers import)
     output/<run_name>/summary_by_session.csv     -- Asian/London/US x exit model (IC Markets server time)
 """
 
+import collections
 import os
 import sys
 import math
@@ -88,6 +89,7 @@ import hammer_context_logic
 from strategy import hammer_with_candles_35_logic as hwc35_logic
 from strategy import hammer_with_candles_logic as hwc_logic
 import sessions
+import version
 from indicators.config import IndicatorStackConfig
 from indicators.filter import apply_indicator_filters
 
@@ -705,7 +707,7 @@ def resolve_all_exit_models_for_trade(
       itself never traded, so it cannot be the fill price.
     - prefill_first_bar: bar 0 is a limit fill that happened mid-bar (open was
       on the far side of the limit). Its open predates the fill; a target touch
-      on bar 0 may come before or after it (see _resolve_after_mid_bar_limit_fill).
+      on bar 0 counts (see _resolve_after_mid_bar_limit_fill).
     - stop_fill_first_bar: bar 0 is a stop (breakout) fill mid-bar. Its open
       predates the fill; the target lies beyond the entry so any touch comes
       after it, and an SL touch is counted (conservative — it may predate it).
@@ -788,12 +790,12 @@ def _resolve_after_mid_bar_limit_fill(
 ) -> Dict[ExitModel, Tuple[TradeOutcome, Optional[float], Optional[datetime], Optional[int]]]:
     """
     Bar 0 is a limit fill that happened mid-bar: price travelled from the open
-    to the limit, so a target touch on that bar may come before the fill (it
-    does not count) or after it (a win on the fill bar).
+    to the limit. A target touch on that bar can only have come after the fill —
+    had the target traded first, the pending limit is cancelled (find_entry_fill /
+    find_limit_fill_index) and there is no trade at all. So a target touch with
+    no SL touch is a win on the fill bar in every exit model.
 
-    - worst_case: the target touch predates the fill; only the SL counts —
-      unless the bar closed at/through the target without touching the SL:
-      price went fill → close, so the target was certainly reached after the fill.
+    - worst_case: SL and target both on bar 0 → the SL (fill → stop).
     - best_case: fill first, then target; the target wins any tie with the SL.
     - candle_bias: a candle closing in the trade's direction favours the target
       (as best_case); otherwise as worst_case.
@@ -809,9 +811,8 @@ def _resolve_after_mid_bar_limit_fill(
     ts = future_timestamps[0]
     loss = (TradeOutcome.LOSS, sl, ts, 1)
     win = (TradeOutcome.WIN, target, ts, 1)
-    closed_past_target = (c >= target) if is_buy else (c <= target)
     target_first = win if hit_target else (loss if hit_sl else None)
-    fill_first = loss if hit_sl else (win if closed_past_target else None)
+    fill_first = loss if hit_sl else (win if hit_target else None)
     bias_target = candle_closes_in_trade_direction(is_buy, o, c)
     first_bar: Dict[ExitModel, Optional[Tuple]] = {
         ExitModel.WORST_CASE: fill_first,
@@ -1601,8 +1602,130 @@ def backtest_single_timeframe(
     return ledger, ignored
 
 
+def _equity_chain(group: List[SimulatedTrade], eq: float, m: "ExitModel",
+                  _seen: Optional[set] = None) -> Optional[float]:
+    """
+    Trades exiting on the same timestamp (several timeframes / overlap on): find an order
+    where each equity_after = previous equity + pnl. Returns the equity after the group,
+    or None when no order works.
+    """
+    if not group:
+        return eq
+    seen = set() if _seen is None else _seen
+    state = (tuple(sorted(id(t) for t in group)), round(eq, 6))
+    if state in seen:
+        return None
+    seen.add(state)
+    tol = 1e-6 * max(1.0, abs(eq))
+    for k, t in enumerate(group):
+        if abs(eq + float(t.pnl[m]) - float(t.equity_after[m])) <= tol:
+            rest = _equity_chain(group[:k] + group[k + 1:], float(t.equity_after[m]), m, seen)
+            if rest is not None:
+                return rest
+    return None
+
+
+def check_ledger_invariants(trades: List[SimulatedTrade], config: BacktestConfig) -> List[str]:
+    """
+    End-of-run invariants for every pattern (one shared engine). Returns one line per
+    violation (empty = all hold):
+      - exit_time is never before entry_time
+      - no two taken trades overlap within one exit model + timeframe (overlap off)
+      - WIN exits at TP; LOSS exits at SL, or beyond it when the bar gapped past SL
+      - every signal has a row in all 3 exit models (same total_signals per model);
+        rows = wins + losses + skipped_overlap + still_open
+      - pnl = (exit − entry) × size (sign flipped for SELL, slippage and commission applied)
+      - equity_after = previous equity + pnl, in exit order, from starting capital
+    """
+    eps = 1e-6
+    out: List[str] = []
+
+    def tag(t):
+        s = t.signal
+        return (f"{t.timeframe_folder} signal {s.hammer_candle.timestamp:%Y-%m-%d %H:%M} "
+                f"{s.direction.value} entry {float(s.entry_price):.2f} SL {float(s.stop_loss):.2f} "
+                f"TP {float(s.target):.2f}")
+
+    for t in trades:
+        missing = [m.value for m in ALL_EXIT_MODELS if m not in t.outcomes]
+        if missing:
+            out.append(f"{tag(t)}: no row for exit model(s) {missing}")
+    for m in ALL_EXIT_MODELS:
+        counts = collections.Counter(t.outcomes[m][0] for t in trades if m in t.outcomes)
+        if sum(counts.values()) != len(trades):
+            out.append(f"[{m.value}] rows {sum(counts.values())} != signals {len(trades)}")
+        for t in trades:
+            if m not in t.outcomes:
+                continue
+            outcome, px, xt, _bars = t.outcomes[m]
+            s = t.signal
+            is_buy = s.direction == logic.TradeDirection.BUY
+            if outcome in (TradeOutcome.WIN, TradeOutcome.LOSS):
+                if xt is None or xt < t.entry_time:
+                    out.append(f"{tag(t)} [{m.value}]: exit_time {xt} before entry_time {t.entry_time}")
+                if outcome == TradeOutcome.WIN and abs(float(px) - float(s.target)) > eps:
+                    out.append(f"{tag(t)} [{m.value}]: WIN exit {px} != TP {s.target}")
+                if outcome == TradeOutcome.LOSS:
+                    sl = float(s.stop_loss)
+                    beyond = (float(px) <= sl + eps) if is_buy else (float(px) >= sl - eps)
+                    if not beyond:
+                        out.append(f"{tag(t)} [{m.value}]: LOSS exit {px} is not at/beyond SL {sl}")
+            size = t.position_size.get(m, 0.0)
+            want = 0.0
+            if outcome in (TradeOutcome.WIN, TradeOutcome.LOSS) and size > 0:
+                slip = float(config.slippage_usd)
+                ein = float(s.entry_price) + (slip if is_buy else -slip)
+                eout = float(px) - (slip if is_buy else -slip)
+                want = ((eout - ein) if is_buy else (ein - eout)) * size - float(config.commission_per_trade)
+            if abs(float(t.pnl.get(m, 0.0)) - want) > 1e-6 * max(1.0, abs(want)):
+                out.append(f"{tag(t)} [{m.value}]: pnl {t.pnl.get(m)} != {want}")
+
+        if not config.allow_overlapping_trades:
+            by_tf: Dict[str, List[SimulatedTrade]] = collections.defaultdict(list)
+            for t in trades:
+                if m in t.outcomes and t.outcomes[m][0] != TradeOutcome.SKIPPED_OVERLAP:
+                    by_tf[t.timeframe_folder].append(t)
+            for tf, rows in by_tf.items():
+                rows.sort(key=lambda t: (t.entry_time, bool(getattr(t.signal, "filled_mid_bar", False)
+                                                              or getattr(t.signal, "enters_at_bar_close", False))))
+                for prev, nxt in zip(rows, rows[1:]):
+                    p_out, p_px, p_xt, _ = prev.outcomes[m]
+                    if p_out == TradeOutcome.STILL_OPEN or p_xt is None:
+                        out.append(f"{tag(nxt)} [{m.value}]: taken while {tag(prev)} is still open at data end")
+                        continue
+                    ets = nxt.entry_time
+                    late = bool(getattr(nxt.signal, "enters_at_bar_close", False))
+                    if ets < p_xt or (ets == p_xt and not late
+                                      and not _exit_trades_before_fill(p_px, nxt.signal)):
+                        out.append(f"{tag(nxt)} [{m.value}]: overlaps {tag(prev)} (open until {p_xt})")
+
+        closed = [t for t in trades if m in t.outcomes
+                  and t.outcomes[m][0] in (TradeOutcome.WIN, TradeOutcome.LOSS)]
+        closed.sort(key=lambda t: t.outcomes[m][2])
+        eq = float(config.starting_capital)
+        i = 0
+        while i < len(closed):
+            j = i
+            while j < len(closed) and closed[j].outcomes[m][2] == closed[i].outcomes[m][2]:
+                j += 1
+            group = closed[i:j]
+            chain = _equity_chain(group, eq, m)
+            if chain is None:
+                out.append(
+                    f"[{m.value}] exits at {closed[i].outcomes[m][2]}: no order of these trades gives "
+                    f"equity_after = previous equity + pnl from {eq}: "
+                    + "; ".join(f"{tag(t)} pnl {t.pnl[m]:.4f} equity_after {t.equity_after[m]:.4f}" for t in group)
+                )
+                eq = float(config.starting_capital) + sum(float(t.pnl[m]) for t in closed[:j])
+            else:
+                eq = chain
+            i = j
+    return out
+
+
 def run_full_backtest(config: BacktestConfig) -> Tuple[List[SimulatedTrade], List["logic.TradeSignal"]]:
     """Run every timeframe, then size all trades on one shared account."""
+    print(version.build_line())
     sizing_err = validate_position_sizing_config(config)
     if sizing_err:
         raise ValueError(sizing_err)
@@ -1628,6 +1751,11 @@ def run_full_backtest(config: BacktestConfig) -> Tuple[List[SimulatedTrade], Lis
         full_ignored.extend(ignored)
 
     ledger = settle_position_sizing(per_tf_filtered, config)
+    problems = check_ledger_invariants(ledger, config)
+    if problems:
+        print(f"[INVARIANT FAIL] {len(problems)} ledger invariant violation(s):")
+        for line in problems[:50]:
+            print(f"    {line}")
     return ledger, full_ignored
 
 

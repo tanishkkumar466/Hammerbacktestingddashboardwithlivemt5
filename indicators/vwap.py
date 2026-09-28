@@ -42,17 +42,16 @@ def compute_vwap(
         vol = np.maximum(np.asarray(volume, dtype=float), 0.0)
         vol[vol <= 0] = 1.0
 
-    cum_vol = np.cumsum(vol)
-    cum_tp_vol = np.cumsum(typical * vol)
-
-    # Subtract the running totals up to the start of each session so the
-    # average restarts every day (session-anchored, like TradingView).
+    # Sum each session from zero. Subtracting whole-history running totals
+    # leaves ~1e-8 noise, enough to flip "close above VWAP" when close == VWAP.
     session_start = _session_start_indices(timestamps, n)
-    base_vol = np.where(session_start > 0, cum_vol[session_start - 1], 0.0)
-    base_tp = np.where(session_start > 0, cum_tp_vol[session_start - 1], 0.0)
-
-    sess_vol = cum_vol - base_vol
-    sess_tp = cum_tp_vol - base_tp
+    tp_vol = typical * vol
+    sess_vol = np.empty(n, dtype=float)
+    sess_tp = np.empty(n, dtype=float)
+    edges = np.flatnonzero(np.r_[True, session_start[1:] != session_start[:-1]]).tolist() + [n]
+    for a, b in zip(edges[:-1], edges[1:]):
+        sess_vol[a:b] = np.cumsum(vol[a:b])
+        sess_tp[a:b] = np.cumsum(tp_vol[a:b])
     with np.errstate(divide="ignore", invalid="ignore"):
         vwap = np.where(sess_vol > 0, sess_tp / sess_vol, typical)
-    return vwap
+    return np.round(vwap, 8)

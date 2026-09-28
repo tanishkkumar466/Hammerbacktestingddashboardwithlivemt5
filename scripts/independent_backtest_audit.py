@@ -154,11 +154,15 @@ class Sig:
 
 
 def finish(i, is_buy, entry, sl, rr, max_sl, cfg, rule, *, base=None, limit=False) -> Sig:
-    base = entry if base is None else base
-    sig_risk = (base - sl) if is_buy else (sl - base)
-    ignored = (cfg.reject_zero_or_negative_risk and sig_risk <= 0) or (cfg.enable_risk_limit and sig_risk > max_sl)
-    tp = base + sig_risk * rr if is_buy else base - sig_risk * rr
-    fill_risk = (entry - sl) if is_buy else (sl - entry)
+    # Prices are cents: drop float noise so a level equal to a candle price touches it.
+    q = lambda x: round(x, 8)
+    entry, sl = q(entry), q(sl)
+    base = entry if base is None else q(base)
+    sig_risk = q((base - sl) if is_buy else (sl - base))
+    fill_risk = q((entry - sl) if is_buy else (sl - entry))
+    ignored = (cfg.reject_zero_or_negative_risk and (sig_risk <= 0 or fill_risk <= 0)) \
+        or (cfg.enable_risk_limit and fill_risk > max_sl)
+    tp = q(base + sig_risk * rr if is_buy else base - sig_risk * rr)
     return Sig(i, is_buy, entry, sl, tp, fill_risk if fill_risk > 0 else sig_risk, ignored, rule, limit)
 
 
@@ -333,7 +337,8 @@ def day_vwap(bars: List[Bar]) -> List[float]:
         pv += (b.h + b.l + b.c) / 3.0 * w
         vv += w
         out.append(pv / vv)
-    return out
+    import numpy as np  # same 8-decimal rounding as the app's VWAP line
+    return [float(x) for x in np.round(np.array(out), 8)]
 
 
 def wilder_rsi(bars: List[Bar], period: int) -> List[Optional[float]]:
@@ -390,7 +395,8 @@ def resolve_exit(bars: List[Bar], start: int, s: Sig, max_fwd: int, first_bar_pr
     """First bar touching SL/TP. Opening past a level exits at the open (SL) or at TP (never more).
 
     first_bar_prefill: limit filled mid-bar — open predates the fill; a TP touch on that bar
-      counts for best case, for candle bias if the candle closes the trade's way, never for worst.
+      comes after the fill (TP first would have cancelled the limit), so TP alone is a win in
+      every model; SL + TP on that bar: worst → SL, best → TP, candle bias by candle colour.
     first_bar_stop: stop filled mid-bar — open predates the fill, TP/SL on that bar count.
     """
     end = min(start + max_fwd, len(bars))
@@ -399,9 +405,8 @@ def resolve_exit(bars: List[Bar], start: int, s: Sig, max_fwd: int, first_bar_pr
         hit_sl = (b.l <= s.sl) if s.is_buy else (b.h >= s.sl)
         hit_tp = (b.h >= s.tp) if s.is_buy else (b.l <= s.tp)
         loss, win = ("LOSS", s.sl, b.t, 1), ("WIN", s.tp, b.t, 1)
-        closed_past_tp = (b.c >= s.tp) if s.is_buy else (b.c <= s.tp)
         optimistic = win if hit_tp else (loss if hit_sl else None)
-        pessimistic = loss if hit_sl else (win if closed_past_tp else None)
+        pessimistic = loss if hit_sl else (win if hit_tp else None)
         bias_tp = (b.c > b.o) if s.is_buy else (b.c < b.o)
         first = {"worst_case": pessimistic, "best_case": optimistic,
                  "candle_bias": optimistic if bias_tp else pessimistic}

@@ -1001,6 +1001,16 @@ def entry_rule_for_variant(config, variant=None) -> EntryRule:
     return coerce_entry_rule(config.entry_rule)
 
 
+def clean_price(value: float) -> float:
+    """
+    Strip binary float noise from a computed price / distance
+    (4305.70 + 3.72 → 4309.420000000001 → 4309.42), so a level equal to a candle
+    price compares equal to it and a risk of exactly max SL is not "above" it.
+    8 decimals is far below any broker tick, so real values are unchanged.
+    """
+    return round(float(value), 8)
+
+
 def calculate_entry_price(
     hammer_candle: Candle,
     next_candle: Candle,
@@ -1174,15 +1184,15 @@ def build_trade_signal(
     hammer_candle = hammer_result.candle
     direction = hammer_result.direction
 
-    entry_price = calculate_entry_price(hammer_candle, next_candle, config, variant)
-    stop_loss = calculate_stop_loss(
+    entry_price = clean_price(calculate_entry_price(hammer_candle, next_candle, config, variant))
+    stop_loss = clean_price(calculate_stop_loss(
         hammer_candle, direction, config, variant, entry_price=entry_price,
-    )
+    ))
 
     if direction == TradeDirection.BUY:
-        risk = entry_price - stop_loss
+        risk = clean_price(entry_price - stop_loss)
     else:
-        risk = stop_loss - entry_price
+        risk = clean_price(stop_loss - entry_price)
 
     # ---- STEP 6: RISK LIMIT CHECK (fully toggleable) -------------------
     ignored = False
@@ -1202,9 +1212,9 @@ def build_trade_signal(
     # ---- STEP 5: TARGET CALCULATION -----------------------------------
     reward = risk * tf_setting.rr_multiple
     if direction == TradeDirection.BUY:
-        target = entry_price + reward
+        target = clean_price(entry_price + reward)
     else:
-        target = entry_price - reward
+        target = clean_price(entry_price - reward)
 
     return TradeSignal(
         direction=direction,
