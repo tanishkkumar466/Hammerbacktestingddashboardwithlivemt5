@@ -351,15 +351,22 @@ def find_limit_fill_index(
     opens,
     start_idx: int,
     max_bars: int,
+    target: Optional[float] = None,
 ) -> Optional[int]:
     """
     First bar at/after start_idx where a limit at limit_price would fill.
     Returns None if the path is abandoned (never touched before max_bars).
+    With ``target`` set, the pending limit is cancelled (None) on the first bar
+    that trades the target without filling the limit — the move already ran to
+    TP, so a later pullback fill would be a new, unrelated trade. A bar that
+    opens at/through the target cancels before any fill on that bar (the open
+    is its first price).
     Same-bar SL after fill is left to the exit resolver.
     """
     n = len(highs)
     end = min(start_idx + max(1, int(max_bars)), n)
     is_buy = direction == logic.TradeDirection.BUY
+    tgt = None if target is None else float(target)
     for i in range(start_idx, end):
         o = float(opens[i])
         h = float(highs[i])
@@ -368,17 +375,25 @@ def find_limit_fill_index(
             # Gap through stop without trading the limit zone
             if o <= stop_loss and o < limit_price:
                 return None
+            if tgt is not None and o >= tgt:
+                return None
             if o <= limit_price:
                 return i
             if l <= limit_price:
                 return i
+            if tgt is not None and h >= tgt:
+                return None
         else:
             if o >= stop_loss and o > limit_price:
+                return None
+            if tgt is not None and o <= tgt:
                 return None
             if o >= limit_price:
                 return i
             if h >= limit_price:
                 return i
+            if tgt is not None and l <= tgt:
+                return None
     return None
 
 

@@ -614,6 +614,105 @@ class MT5Broker:
             })
         return out
 
+    def list_pending_orders_for_magic(
+        self, symbol: str, magic: int,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Pending (unfilled) orders for symbol+magic. None when the query itself failed."""
+        if not self.is_connected:
+            return None
+        ok, _, resolved = self.resolve_and_ensure_symbol(symbol)
+        if not ok:
+            return None
+        with self.api_lock:
+            orders = self._mt5.orders_get(symbol=resolved)
+        if orders is None:
+            return None
+        mt5 = self._mt5
+        kinds = {
+            int(getattr(mt5, "ORDER_TYPE_BUY_LIMIT", 2)): ("BUY", "limit"),
+            int(getattr(mt5, "ORDER_TYPE_SELL_LIMIT", 3)): ("SELL", "limit"),
+            int(getattr(mt5, "ORDER_TYPE_BUY_STOP", 4)): ("BUY", "stop"),
+            int(getattr(mt5, "ORDER_TYPE_SELL_STOP", 5)): ("SELL", "stop"),
+        }
+        out: List[Dict[str, Any]] = []
+        for o in orders:
+            if int(getattr(o, "magic", 0) or 0) != int(magic):
+                continue
+            otype = int(getattr(o, "type", -1))
+            direction, kind = kinds.get(otype, ("", ""))
+            setup = int(getattr(o, "time_setup", 0) or 0)
+            out.append({
+                "ticket": int(getattr(o, "ticket", 0) or 0),
+                "symbol": str(getattr(o, "symbol", resolved) or resolved),
+                "type": otype,
+                "direction": direction,
+                "kind": kind,
+                "price_open": float(getattr(o, "price_open", 0) or 0),
+                "sl": float(getattr(o, "sl", 0) or 0),
+                "tp": float(getattr(o, "tp", 0) or 0),
+                "volume": float(getattr(o, "volume_current", 0) or getattr(o, "volume_initial", 0) or 0),
+                # Same clock as bar timestamps (broker server time, naive)
+                "time_setup": (
+                    datetime.fromtimestamp(setup, tz=timezone.utc).replace(tzinfo=None) if setup else None
+                ),
+            })
+        return out
+
+    def position_for_order(self, symbol: str, magic: int, order_ticket: int) -> Optional[Dict[str, Any]]:
+        """Open position created by a (pending) order ticket, else None."""
+        if not self.is_connected or not order_ticket:
+            return None
+        ok, _, resolved = self.resolve_and_ensure_symbol(symbol)
+        if not ok:
+            return None
+        with self.api_lock:
+            positions = self._mt5.positions_get(symbol=resolved)
+        buy_type = int(getattr(self._mt5, "POSITION_TYPE_BUY", 0))
+        for p in positions or ():
+            if int(getattr(p, "magic", 0) or 0) != int(magic):
+                continue
+            if int(getattr(p, "identifier", 0) or 0) != int(order_ticket) and int(
+                getattr(p, "ticket", 0) or 0
+            ) != int(order_ticket):
+                continue
+            return {
+                "ticket": int(getattr(p, "ticket", 0) or 0),
+                "price_open": float(getattr(p, "price_open", 0) or 0),
+                "sl": float(getattr(p, "sl", 0) or 0),
+                "tp": float(getattr(p, "tp", 0) or 0),
+                "volume": float(getattr(p, "volume", 0) or 0),
+                "time_msc": int(getattr(p, "time_msc", 0) or int(getattr(p, "time", 0) or 0) * 1000),
+                "direction": "BUY" if int(getattr(p, "type", 0) or 0) == buy_type else "SELL",
+            }
+        return None
+
+    def close_position_ticket(
+        self, position_ticket: int, deviation: int = 30, comment: str = "HammerAuto",
+    ) -> Tuple[bool, str]:
+        """Market-close one open position by ticket."""
+        if not self.is_connected:
+            return False, "Not connected."
+        with self.api_lock:
+            positions = self._mt5.positions_get(ticket=int(position_ticket))
+            if not positions:
+                return False, f"Position #{int(position_ticket)} not found."
+            ok, err = self._market_close_position(positions[0], deviation, comment)
+        return (True, f"Position #{int(position_ticket)} closed") if ok else (False, err)
+
+    def cancel_pending_order(self, ticket: int) -> Tuple[bool, str]:
+        """Delete one pending order (TRADE_ACTION_REMOVE)."""
+        if not self.is_connected:
+            return False, "Not connected."
+        mt5 = self._mt5
+        request = {"action": mt5.TRADE_ACTION_REMOVE, "order": int(ticket)}
+        with self.api_lock:
+            result = mt5.order_send(request)
+            if result is None:
+                return False, f"order_send failed: {mt5.last_error()}"
+        if result.retcode == mt5.TRADE_RETCODE_DONE:
+            return True, f"Pending order #{int(ticket)} cancelled"
+        return False, f"Cancel #{int(ticket)} rejected: {result.retcode} — {result.comment}"
+
     def lookup_closed_deal_for_position(
         self,
         position_ticket: int,
@@ -1043,7 +1142,7 @@ class MT5Broker:
         deviation: int = 20,
     ) -> Tuple[bool, str, Optional[int]]:
         mode = (order_mode or "market").strip().lower()
-        if mode not in ("market", "limit_entry", "limit_offset"):
+        if mode not in ("market", "limit_entry", "limit_offset", "stop_entry"):
             return False, f"Unknown order_mode {order_mode!r}.", None
         if mode == "market":
             return self.send_market_order(
@@ -1051,8 +1150,13 @@ class MT5Broker:
                 comment=comment, deviation=deviation,
             )
         if limit_price is None:
-            return False, "Limit order requires a price (strategy entry).", None
+            return False, "Pending order requires a price (strategy entry).", None
         lp = float(limit_price)
+        if mode == "stop_entry":
+            return self.send_stop_order(
+                symbol, direction, volume, lp, sl, tp, magic,
+                comment=comment, deviation=deviation,
+            )
         if mode == "limit_offset":
             sym_info = self._mt5.symbol_info(symbol) if self.is_connected else None
             if sym_info is None:
@@ -1192,6 +1296,44 @@ class MT5Broker:
         comment: str = "HammerLive",
         deviation: int = 20,
     ) -> Tuple[bool, str, Optional[int]]:
+        return self._send_pending_order(
+            "limit", symbol, direction, volume, limit_price, sl, tp, magic,
+            comment=comment, deviation=deviation,
+        )
+
+    def send_stop_order(
+        self,
+        symbol: str,
+        direction: logic.TradeDirection,
+        volume: float,
+        stop_price: float,
+        sl: float,
+        tp: float,
+        magic: int,
+        comment: str = "HammerLive",
+        deviation: int = 20,
+    ) -> Tuple[bool, str, Optional[int]]:
+        """Breakout entry: BUY STOP above ask / SELL STOP below bid."""
+        return self._send_pending_order(
+            "stop", symbol, direction, volume, stop_price, sl, tp, magic,
+            comment=comment, deviation=deviation,
+        )
+
+    def _send_pending_order(
+        self,
+        kind: str,
+        symbol: str,
+        direction: logic.TradeDirection,
+        volume: float,
+        limit_price: float,
+        sl: float,
+        tp: float,
+        magic: int,
+        comment: str = "HammerLive",
+        deviation: int = 20,
+    ) -> Tuple[bool, str, Optional[int]]:
+        is_stop = kind == "stop"
+        label = "Stop" if is_stop else "Limit"
         if not self.is_connected:
             return False, "Not connected.", None
 
@@ -1217,7 +1359,16 @@ class MT5Broker:
             return False, "No tick data.", None
 
         price = self._normalize_price(sym_info, limit_price)
-        if direction == logic.TradeDirection.BUY:
+        if is_stop:
+            if direction == logic.TradeDirection.BUY:
+                order_type = self._mt5.ORDER_TYPE_BUY_STOP
+                if price <= float(tick.ask):
+                    return False, f"Buy stop price {price} must be above ask {tick.ask}.", None
+            else:
+                order_type = self._mt5.ORDER_TYPE_SELL_STOP
+                if price >= float(tick.bid):
+                    return False, f"Sell stop price {price} must be below bid {tick.bid}.", None
+        elif direction == logic.TradeDirection.BUY:
             order_type = self._mt5.ORDER_TYPE_BUY_LIMIT
             if price >= float(tick.ask):
                 return False, (
@@ -1269,8 +1420,8 @@ class MT5Broker:
                 continue
             if result.retcode == self._mt5.TRADE_RETCODE_DONE:
                 order_id = int(getattr(result, "order", 0) or 0)
-                return True, f"Limit order placed #{order_id} @ {price} vol={volume} SL={sl} TP={tp}", order_id or None
-            last_err = f"Limit rejected: {result.retcode} — {result.comment}"
+                return True, f"{label} order placed #{order_id} @ {price} vol={volume} SL={sl} TP={tp}", order_id or None
+            last_err = f"{label} rejected: {result.retcode} — {result.comment}"
             if result.retcode == retcode_invalid_stops:
                 sl2, tp2 = self._coerce_stops_to_broker(sym_info, direction, price, sl, tp)
                 request["sl"] = float(sl2)
@@ -1278,8 +1429,8 @@ class MT5Broker:
                 result2 = self._mt5.order_send(request)
                 if result2 and result2.retcode == self._mt5.TRADE_RETCODE_DONE:
                     oid = int(getattr(result2, "order", 0) or 0)
-                    return True, f"Limit placed #{oid} @ {price} (widened SL/TP)", oid or None
+                    return True, f"{label} placed #{oid} @ {price} (widened SL/TP)", oid or None
             if result.retcode != retcode_unsupported:
                 return False, last_err, None
 
-        return False, f"{last_err}. Check limit price vs market.", None
+        return False, f"{last_err}. Check {label.lower()} price vs market.", None

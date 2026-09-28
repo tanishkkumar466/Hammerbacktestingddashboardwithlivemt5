@@ -399,9 +399,10 @@ def resolve_exit(bars: List[Bar], start: int, s: Sig, max_fwd: int, first_bar_pr
         hit_sl = (b.l <= s.sl) if s.is_buy else (b.h >= s.sl)
         hit_tp = (b.h >= s.tp) if s.is_buy else (b.l <= s.tp)
         loss, win = ("LOSS", s.sl, b.t, 1), ("WIN", s.tp, b.t, 1)
+        closed_past_tp = (b.c >= s.tp) if s.is_buy else (b.c <= s.tp)
         optimistic = win if hit_tp else (loss if hit_sl else None)
-        pessimistic = loss if hit_sl else None
-        bias_tp = (b.c > b.o) if s.is_buy else not (b.c > b.o)
+        pessimistic = loss if hit_sl else (win if closed_past_tp else None)
+        bias_tp = (b.c > b.o) if s.is_buy else (b.c < b.o)
         first = {"worst_case": pessimistic, "best_case": optimistic,
                  "candle_bias": optimistic if bias_tp else pessimistic}
         rest = resolve_exit(bars, start + 1, s, max_fwd - 1, False)
@@ -422,30 +423,41 @@ def resolve_exit(bars: List[Bar], start: int, s: Sig, max_fwd: int, first_bar_pr
         loss = ("LOSS", s.sl, b.t, k - start + 1)
         win = ("WIN", s.tp, b.t, k - start + 1)
         if hit_sl and hit_tp:
-            bias_win = (b.c > b.o) if s.is_buy else not (b.c > b.o)
+            bias_win = (b.c > b.o) if s.is_buy else (b.c < b.o)
             return {"worst_case": loss, "best_case": win, "candle_bias": win if bias_win else loss}
         return {m: (loss if hit_sl else win) for m in MODELS}
     return {m: ("STILL_OPEN", None, None, None) for m in MODELS}
 
 
 def find_fill(bars: List[Bar], s: Sig, start: int, max_fwd: int):
-    """Pullback limit: (index, fill_price, filled_mid_bar) or None if never filled / gapped past SL."""
+    """
+    Pullback limit: (index, fill_price, filled_mid_bar) or None if never filled,
+    gapped past SL, or cancelled because TP traded before the limit filled.
+    """
     for k in range(start, min(start + max(1, max_fwd), len(bars))):
         b = bars[k]
         if s.is_buy:
             if b.o <= s.sl and b.o < s.entry:
                 return None
+            if b.o >= s.tp:
+                return None
             if b.o <= s.entry:
                 return k, b.o, False
             if b.l <= s.entry:
                 return k, s.entry, True
+            if b.h >= s.tp:
+                return None
         else:
             if b.o >= s.sl and b.o > s.entry:
+                return None
+            if b.o <= s.tp:
                 return None
             if b.o >= s.entry:
                 return k, b.o, False
             if b.h >= s.entry:
                 return k, s.entry, True
+            if b.l <= s.tp:
+                return None
     return None
 
 
@@ -466,10 +478,14 @@ def find_resting_fill(bars: List[Bar], s: Sig, ref: float, start: int, max_fwd: 
         if kind == "limit":
             if o <= sl and o < px:
                 return None
+            if o >= tp:
+                return None
             if o <= px:
                 return k, o * g, kind, False
             if down <= px:
                 return k, px * g, kind, True
+            if up >= tp:
+                return None
         else:
             if o >= px:
                 return None if o >= tp else (k, o * g, kind, False)
@@ -482,8 +498,11 @@ def find_resting_fill(bars: List[Bar], s: Sig, ref: float, start: int, max_fwd: 
     return None
 
 
-def simulate(bars: List[Bar], sigs: List[Sig], bcfg) -> List[dict]:
-    """Per-timeframe trades (before sizing): entry, SL/TP and outcome per exit model, overlap applied."""
+def simulate(bars: List[Bar], sigs: List[Sig], bcfg, max_sl: Optional[float] = None) -> List[dict]:
+    """
+    Per-timeframe trades (before sizing): entry, SL/TP and outcome per exit model, overlap applied.
+    max_sl (risk limit on): a resting fill whose gap open widens the SL distance past it is skipped.
+    """
     rows = []
     for s in sigs:
         if s.ignored:
@@ -492,7 +511,9 @@ def simulate(bars: List[Bar], sigs: List[Sig], bcfg) -> List[dict]:
         entry, risk, prefill, stopfill = s.entry, s.risk, False, False
         ref, first = (bars[e].c, e + 1) if s.rule == "NEXT_CANDLE_CLOSE" else (bars[e].o, e)
         if s.limit:
-            f = find_fill(bars, s, e, bcfg.max_forward_candles)
+            # The pullback limit is priced off the rule entry: for next-candle-close it
+            # exists only after that candle closes.
+            f = find_fill(bars, s, first, bcfg.max_forward_candles)
             if f is None:
                 continue
             e, entry, prefill = f
@@ -505,6 +526,8 @@ def simulate(bars: List[Bar], sigs: List[Sig], bcfg) -> List[dict]:
             e, entry, kind, mid = f
             prefill, stopfill = mid and kind == "limit", mid and kind == "stop"
             risk = (entry - s.sl) if s.is_buy else (s.sl - entry)
+            if max_sl is not None and risk > max_sl + 1e-9:
+                continue
             start = e
         elif s.rule == "NEXT_CANDLE_CLOSE":
             start = e + 1
@@ -518,7 +541,7 @@ def simulate(bars: List[Bar], sigs: List[Sig], bcfg) -> List[dict]:
     rows.sort(key=lambda r: r["sig_t"] if SIGNAL_ORDER else (r["t"], r["at_close"], r["from_open"]))
     last_t = bars[-1].t if bars else None
     for m in MODELS:
-        busy_until, busy_px = None, None
+        busy_until, busy_px, busy_forever = None, None, False
         for r in rows:
             # A trade that exits during bar X is still open at X's open; only an
             # entry at X's close (next candle close) comes after that exit — or a
@@ -527,17 +550,17 @@ def simulate(bars: List[Bar], sigs: List[Sig], bcfg) -> List[dict]:
                             and min(r["o"], r["entry"]) <= busy_px <= max(r["o"], r["entry"]))
             if not bcfg.allow_overlapping_trades and busy_until is not None and (
                 r["t"] < busy_until
-                or (r["t"] == busy_until and not r["at_close"] and not exited_first)
+                or (r["t"] == busy_until and (busy_forever or (not r["at_close"] and not exited_first)))
             ):
                 r.setdefault("skip", set()).add(m)
                 continue
             oc, px, xt, _n = r["outs"][m]
             if not bcfg.allow_overlapping_trades:
-                busy_px = px
+                busy_px, busy_forever = px, False
                 if xt is not None:
                     busy_until = xt
                 elif oc == "STILL_OPEN":
-                    busy_until = last_t
+                    busy_until, busy_forever = last_t, True
     return rows
 
 
@@ -547,15 +570,17 @@ def size_and_pnl(all_rows: List[Tuple[str, dict]], bcfg) -> None:
     for m in MODELS:
         events = []
         for idx, (tf, r) in enumerate(all_rows):
-            events.append((r["t"], 0, tf, idx))
+            # Bar-open entries, then exits inside the bar, then entries reached later in it.
+            late = r["at_close"] or r["mid"]
+            events.append((r["t"], 2 if late else 0, tf, idx))
             oc, _px, xt, _n = r["outs"][m]
             if m not in r.get("skip", ()) and oc in ("WIN", "LOSS"):
-                events.append((xt, 1, tf, idx))
+                events.append((xt, 3 if late and xt == r["t"] else 1, tf, idx))
         events.sort()
         eq = bcfg.starting_capital
         for _t, kind, _tf, idx in events:
             r = all_rows[idx][1]
-            if kind == 0:
+            if kind in (0, 2):
                 if m in r.get("skip", ()) or r["risk"] <= 0:
                     r.setdefault("size", {})[m] = 0.0
                     continue
@@ -572,6 +597,9 @@ def size_and_pnl(all_rows: List[Tuple[str, dict]], bcfg) -> None:
                 r.setdefault("size", {})[m] = size
             else:
                 oc, px, _xt, _n = r["outs"][m]
+                if r["size"][m] <= 0:
+                    r.setdefault("pnl", {})[m] = 0.0
+                    continue
                 slip = bcfg.slippage_usd
                 ein = r["entry"] + slip if r["is_buy"] else r["entry"] - slip
                 eout = px - slip if r["is_buy"] else px + slip
@@ -624,7 +652,8 @@ def ref_rows(bcfg):
         else:
             sigs = hammer_signals(bars, cfg, label)
         indicator_filter(bars, sigs, bcfg.indicator_stack)
-        for r in simulate(bars, sigs, bcfg):
+        _rr, max_sl = rr_and_max(cfg.timeframe_settings, label)
+        for r in simulate(bars, sigs, bcfg, max_sl if cfg.enable_risk_limit else None):
             r["tf"] = tf
             all_rows.append((tf, r))
     size_and_pnl(all_rows, bcfg)

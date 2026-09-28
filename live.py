@@ -7,6 +7,7 @@ Risk limits are enforced only from LiveRunConfig (Live tab), not backtest settin
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import threading
@@ -14,7 +15,7 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import polars as pl
@@ -105,6 +106,8 @@ class LiveRunConfig:
     price_deviation_points: int = 20
     order_comment: str = "HammerDashboard"
     fallback_to_market_on_limit_fail: bool = False
+    # Pending entries not filled within this many bars are cancelled (backtest Max Forward Scan); 0 = never
+    pending_order_max_bars: int = 5000
     # If strategy entry (candle open) is farther than this from bid/ask, use market + re-anchored SL/TP
     max_entry_deviation_points: float = 200.0
     # limit_offset: base limit price on current bid/ask instead of strategy entry (live-friendly)
@@ -306,6 +309,229 @@ def _signal_key(sig: logic.TradeSignal) -> Tuple:
     return (sig.hammer_candle.timestamp, sig.direction.value, sig.timeframe)
 
 
+def live_timeframe_minutes(timeframe_label: str) -> Optional[int]:
+    try:
+        from candle_resample import folder_for_logic_label, minutes_from_folder
+
+        return minutes_from_folder(folder_for_logic_label(timeframe_label))
+    except Exception:
+        return None
+
+
+def history_fetch_count(history_bars: int, timeframe_label: str) -> int:
+    """history_bars plus one day, so the oldest day can be dropped and today's VWAP starts at the day's first bar."""
+    minutes = live_timeframe_minutes(timeframe_label)
+    extra = int(math.ceil(1440 / minutes)) if minutes and minutes < 1440 else 0
+    return int(history_bars) + extra
+
+
+def drop_partial_first_day(closed: List[logic.Candle]) -> List[logic.Candle]:
+    """
+    Session VWAP resets each calendar day; a fetch window that starts mid-day would
+    anchor that day's VWAP at the window start. Drop bars before the first day boundary
+    (the backtest's CSV history always contains whole days).
+    """
+    for i in range(1, len(closed)):
+        prev, cur = closed[i - 1].timestamp, closed[i].timestamp
+        if getattr(prev, "date", None) and prev.date() != cur.date():
+            return closed[i:]
+    return closed
+
+
+def live_order_reference(sig: logic.TradeSignal) -> float:
+    """Market price when the order goes in — backtest entry_order_reference()."""
+    if enters_at_entry_bar_close(sig):
+        return float(sig.entry_candle.close)
+    return float(sig.entry_candle.open)
+
+
+def classify_live_entry(sig: logic.TradeSignal) -> str:
+    """
+    "market" | "limit" | "stop" — the backtest's split: pullbacks are limits; an entry
+    at the reference price is a market entry; BUY below / SELL above it is a limit;
+    BUY above / SELL below it is a stop (breakout).
+    """
+    if getattr(sig, "await_limit_fill", False):
+        return "limit"
+    px, ref = float(sig.entry_price), live_order_reference(sig)
+    if abs(px - ref) <= 1e-9:
+        return "market"
+    below = px < ref
+    is_buy = sig.direction == logic.TradeDirection.BUY
+    return "limit" if (below if is_buy else not below) else "stop"
+
+
+def placement_action(
+    kind: str,
+    direction: logic.TradeDirection,
+    entry: float,
+    sl: float,
+    tp: float,
+    bid: float,
+    ask: float,
+) -> Tuple[str, str]:
+    """
+    ("pending" | "market" | "skip", reason) for a limit/stop entry at order time.
+    Mirrors the backtest fill scan: past the stop or at the target before the fill →
+    no trade; entry already traded through → filled now (market); else rest the order.
+    BUY positions close at bid, SELL at ask; BUY entries fill at ask, SELL at bid.
+    """
+    is_buy = direction == logic.TradeDirection.BUY
+    exit_px = bid if is_buy else ask
+    fill_px = ask if is_buy else bid
+    if (exit_px <= sl) if is_buy else (exit_px >= sl):
+        return "skip", f"price {exit_px:.2f} already at/through SL {sl:.2f} before the entry filled"
+    if (exit_px >= tp) if is_buy else (exit_px <= tp):
+        return "skip", f"price {exit_px:.2f} already at/through TP {tp:.2f} before the entry filled"
+    if kind == "limit":
+        through = (fill_px <= entry) if is_buy else (fill_px >= entry)
+    else:
+        through = (fill_px >= entry) if is_buy else (fill_px <= entry)
+    if through:
+        return "market", f"entry {entry:.2f} already traded (price {fill_px:.2f}) — filling now"
+    return "pending", ""
+
+
+def pending_order_cancel_reason(
+    info: Dict[str, Any],
+    closed: List[logic.Candle],
+    forming: Optional[logic.Candle],
+) -> Optional[str]:
+    """
+    Why a tracked pending entry must go, else None — backtest find_entry_fill /
+    find_limit_fill_index rules on the bars since the order could first fill:
+    - not filled within max_bars bars (Max Forward Scan);
+    - limit: a bar opened past the stop, or the target traded before the fill;
+    - stop: the stop loss traded before the fill, or a bar opened at/through the target;
+    - held (pulled from MT5 while another position is open): its entry traded
+      during that time — the backtest skips a fill that overlaps an open trade.
+    Fills themselves are decided by MT5 for orders resting there.
+    Closed bars are counted cumulatively in info (bars_counted / last_counted) because
+    an order can outlive the fetched history window.
+    """
+    since = info.get("since")
+    bars = [c for c in (closed or []) if since is None or c.timestamp >= since]
+    last = info.get("last_counted")
+    new = [c for c in bars if last is None or c.timestamp > last]
+    if new:
+        info["bars_counted"] = int(info.get("bars_counted") or 0) + len(new)
+        info["last_counted"] = new[-1].timestamp
+    max_bars = int(info.get("max_bars") or 0)
+    if max_bars > 0 and int(info.get("bars_counted") or 0) >= max_bars:
+        return f"not filled within {max_bars} bars (Max Forward Scan)"
+    if forming is not None and (since is None or forming.timestamp >= since):
+        bars = bars + [forming]
+    is_buy = info["direction"] == logic.TradeDirection.BUY
+    px, sl, tp = float(info["entry"]), float(info["sl"]), float(info["target"])
+    held = bool(info.get("held"))
+    held_since = info.get("held_since")
+    overlap = "entry traded while another position was open (backtest skips an overlapping fill)"
+    for c in bars:
+        o, h, l = float(c.open), float(c.high), float(c.low)
+        watch_fill = held and (held_since is None or c.timestamp >= held_since)
+        if info.get("kind") == "stop":
+            if (o >= px) if is_buy else (o <= px):
+                if (o >= tp) if is_buy else (o <= tp):
+                    return f"bar opened at/through TP {tp:.2f} before the stop entry filled"
+                if watch_fill:
+                    return overlap
+                continue
+            if (o <= sl) if is_buy else (o >= sl):
+                return f"SL {sl:.2f} traded before the stop entry filled"
+            if watch_fill and ((h >= px) if is_buy else (l <= px)):
+                return overlap
+            if (l <= sl) if is_buy else (h >= sl):
+                return f"SL {sl:.2f} traded before the stop entry filled"
+            continue
+        if (o <= sl and o < px) if is_buy else (o >= sl and o > px):
+            return f"bar opened past SL {sl:.2f} before the limit filled"
+        if (o >= tp) if is_buy else (o <= tp):
+            return f"TP {tp:.2f} traded before the limit filled"
+        if watch_fill and ((l <= px) if is_buy else (h >= px)):
+            return overlap
+        if (h >= tp) if is_buy else (l <= tp):
+            return f"TP {tp:.2f} traded before the limit filled"
+    return None
+
+
+def parity_warnings(cfg: "LiveRunConfig") -> List[str]:
+    """Live settings that make fills differ from the backtest on the same data."""
+    mode = (cfg.order_mode or "market").strip().lower()
+    notes: List[str] = []
+    if mode == "market":
+        notes.append(
+            "Order type Market: entries fill at ask/bid now with SL/TP re-anchored to the fill; "
+            "the backtest fills limit/stop entries only when price reaches the strategy entry. "
+            "Use 'At strategy entry price' to match the backtest."
+        )
+    elif mode == "limit_offset":
+        notes.append(
+            "Order type Limit ± offset: the order price is moved away from the strategy entry, "
+            "so fills and SL/TP differ from the backtest."
+        )
+    elif float(cfg.max_entry_deviation_points or 0) > 0:
+        notes.append(
+            f"Max entry deviation {float(cfg.max_entry_deviation_points):g} pts: when the strategy "
+            "entry is farther than this from bid/ask the order goes in at MARKET (backtest keeps "
+            "waiting at the entry price). Set it to 0 to match the backtest."
+        )
+    if mode != "market" and cfg.fallback_to_market_on_limit_fail:
+        notes.append(
+            "Fallback to market is on: a rejected pending order is replaced by a market order "
+            "(the backtest has no such fallback)."
+        )
+    max_bars = int(getattr(cfg, "pending_order_max_bars", 0) or 0)
+    if mode != "market":
+        notes.append(
+            f"Pending entries expire after {max_bars} bars (Max Forward Scan)."
+            if max_bars > 0 else "Pending entries never expire (Max Forward Scan is 0)."
+        )
+    return notes
+
+
+def enters_at_entry_bar_close(sig: logic.TradeSignal) -> bool:
+    return getattr(sig, "entry_rule", None) == logic.EntryRule.NEXT_CANDLE_CLOSE.value
+
+
+def signal_due_now(sig: logic.TradeSignal, prev_closed_ts, last_closed_ts, forming_ts) -> bool:
+    """
+    Is this the poll where the order goes in? Next-candle-close entries are priced at
+    the entry bar's close, so (as in the backtest) they act once that bar has closed:
+    signal bar = the bar before the last closed one. Every other rule acts when the
+    signal bar closes, with the forming bar as the entry bar.
+    """
+    if enters_at_entry_bar_close(sig):
+        return (
+            prev_closed_ts is not None
+            and sig.hammer_candle.timestamp == prev_closed_ts
+            and sig.entry_candle.timestamp == last_closed_ts
+        )
+    return sig.hammer_candle.timestamp == last_closed_ts and sig.entry_candle.timestamp == forming_ts
+
+
+def uses_next_candle_close(strategy_config) -> bool:
+    ncc = logic.EntryRule.NEXT_CANDLE_CLOSE.value
+    for attr in ("entry_rule", "inverted_entry_rule"):
+        rule = getattr(strategy_config, attr, None)
+        if getattr(rule, "value", rule) == ncc:
+            return True
+    return False
+
+
+def live_max_sl(strategy_config, timeframe_label: str) -> Optional[float]:
+    """Per-timeframe max SL distance when the strategy's risk limit is on, else None."""
+    if strategy_config is None or not getattr(strategy_config, "enable_risk_limit", False):
+        return None
+    settings = getattr(strategy_config, "timeframe_settings", None)
+    if not settings:
+        return None
+    try:
+        max_sl = float(logic.resolve_timeframe_setting(settings, timeframe_label).max_sl_usd)
+    except Exception:
+        return None
+    return max_sl if math.isfinite(max_sl) else None
+
+
 def find_bar_signal_outcome(
     closed: List[logic.Candle],
     forming: logic.Candle,
@@ -368,14 +594,13 @@ def find_bar_signal_outcome(
         ist_time_end=ist_time_end,
     )
 
-    signal_bar_ts = closed[-1].timestamp
-    entry_bar_ts = forming.timestamp
+    last_closed_ts = closed[-1].timestamp
+    forming_ts = forming.timestamp
+    prev_closed_ts = closed[-2].timestamp if len(closed) >= 2 else None
 
     ignored_match: Optional[logic.TradeSignal] = None
     for sig in reversed(signals):
-        if sig.hammer_candle.timestamp != signal_bar_ts:
-            continue
-        if sig.entry_candle.timestamp != entry_bar_ts:
+        if not signal_due_now(sig, prev_closed_ts, last_closed_ts, forming_ts):
             continue
         if sig.ignored:
             ignored_match = sig
@@ -476,6 +701,14 @@ class LiveTradingEngine:
         self._last_watch_log_mono: float = 0.0
         # ticket -> snapshot used for EXIT Telegram alerts when position disappears
         self._tracked_positions: Dict[int, Dict[str, Any]] = {}
+        # Resting entries (MT5 ticket, or a negative key while held in the app) ->
+        # {direction, kind, entry, sl, target, since, max_bars, max_sl, signal, volume,
+        #  held, held_since, counted}
+        self._pending_limits: Dict[int, Dict[str, Any]] = {}
+        self._pending_adopted = False
+        self._virtual_seq = 0
+        self._auto_close_retry: Dict[int, Tuple[Dict[str, Any], str]] = {}
+        self._resolve_skip_reason = ""
         self._executor: Optional[ThreadPoolExecutor] = None
         self._ray_remote = None
         if live_config.use_thread_pool_signal_cpu:
@@ -738,6 +971,7 @@ class LiveTradingEngine:
         stop_loss: Optional[float] = None,
         target: Optional[float] = None,
         breakdown: Optional[Dict[str, Any]] = None,
+        direction_hint: str = "",
     ) -> None:
         """
         Append one audit row to this account/slot live_trades.csv.
@@ -773,6 +1007,7 @@ class LiveTradingEngine:
             strat_sl = round(float(sig.stop_loss), 5)
             strat_tp = round(float(sig.target), 5)
         elif entry_price is not None:
+            direction = direction_hint
             log_entry = float(entry_price)
             log_sl = float(stop_loss or 0.0)
             log_tp = float(target or 0.0)
@@ -823,14 +1058,14 @@ class LiveTradingEngine:
             if event == "ORDER" and not dry_run and sig is not None:
                 self._refresh_tracked_from_broker(sig, volume=volume)
             return
-        if sig is None:
+        if sig is None and not direction:
             return
         self._telegram.notify_order_event(
             event,
             symbol=self._active_symbol or self.live_config.symbol,
             timeframe=self.live_config.timeframe_label,
             pattern=self.pattern_label,
-            direction=sig.direction.value,
+            direction=direction,
             volume=volume,
             entry_price=log_entry,
             stop_loss=log_sl,
@@ -853,7 +1088,7 @@ class LiveTradingEngine:
             close_reason=close_reason or why,
             preset_name=getattr(self.live_config, "preset_name", "") or "",
         )
-        if event == "ORDER" and not dry_run:
+        if event == "ORDER" and not dry_run and sig is not None:
             self._refresh_tracked_from_broker(sig, volume=volume)
 
     def _signal_breakdown(self, sig: logic.TradeSignal) -> Dict[str, Any]:
@@ -968,6 +1203,287 @@ class LiveTradingEngine:
     def _sync_tracked_positions_from_broker(self) -> None:
         """Seed tracker with any already-open magic positions (restart-safe)."""
         self._refresh_tracked_from_broker(None)
+
+    def _manage_pending_orders(
+        self,
+        sym: str,
+        closed: List[logic.Candle],
+        forming: Optional[logic.Candle],
+    ) -> None:
+        """
+        Resting entries follow the backtest: cancelled when the target / stop trades
+        first or after Max Forward Scan bars; pulled from MT5 and held while a
+        position fills the slot (skipped if their entry trades meanwhile, re-placed
+        when the slot frees); fills that overlap an open position or gap past max SL
+        are closed at once.
+        """
+        cfg = self.live_config
+        if cfg.dry_run:
+            return
+        self._retry_auto_closes()
+        with self._broker_lock:
+            pending = self.broker.list_pending_orders_for_magic(sym, cfg.magic)
+        if pending is None:
+            return
+        at_broker = {int(p["ticket"]): p for p in pending}
+        if not self._pending_adopted:
+            self._pending_adopted = True
+            self._adopt_pending_orders(at_broker)
+        if not self._pending_limits:
+            return
+
+        filled: List[Tuple[int, Dict[str, Any]]] = []
+        for ticket, info in list(self._pending_limits.items()):
+            held = bool(info.get("held"))
+            if not held and ticket not in at_broker:
+                self._pending_limits.pop(ticket, None)
+                filled.append((ticket, info))
+                continue
+            reason = pending_order_cancel_reason(info, closed, forming)
+            if reason is None:
+                continue
+            if held:
+                self._pending_limits.pop(ticket, None)
+                self._pending_dropped(ticket, info, reason)
+                continue
+            with self._broker_lock:
+                ok, msg = self.broker.cancel_pending_order(ticket)
+            if ok:
+                self._pending_limits.pop(ticket, None)
+                self._pending_dropped(ticket, info, reason, mt5_message=msg)
+            else:
+                self.log(f"[WARN] Could not cancel pending #{ticket}: {msg} (will retry)")
+        if filled:
+            self._check_new_fills(sym, filled)
+        self._hold_or_release_pending(sym, forming)
+
+    def _pending_dropped(self, ticket: int, info: Dict[str, Any], reason: str, mt5_message: str = "") -> None:
+        kind = info.get("kind", "limit")
+        where = "held" if info.get("held") else f"#{ticket}"
+        self.log(f"[ORDER] Pending {kind} {where} @ {float(info['entry']):.2f} cancelled — {reason}.")
+        self._record_trade_event(
+            "ORDER_CANCEL", info.get("signal"), volume=float(info.get("volume") or 0.0),
+            dry_run=False, mt5_order_id=ticket if ticket > 0 else None,
+            mt5_message=mt5_message or reason, reason=reason,
+            entry_price=float(info["entry"]), stop_loss=float(info["sl"]), target=float(info["target"]),
+            direction_hint=info["direction"].value,
+        )
+
+    def _check_new_fills(self, sym: str, filled: List[Tuple[int, Dict[str, Any]]]) -> None:
+        cfg = self.live_config
+        fills = []
+        for ticket, info in filled:
+            with self._broker_lock:
+                pos = self.broker.position_for_order(sym, cfg.magic, ticket)
+            if pos is None:
+                self.log(
+                    f"[ORDER] Pending #{ticket} left MT5 without an open position "
+                    "(filled and already closed, or cancelled / expired in MT5)."
+                )
+                continue
+            fills.append((ticket, pos, info))
+        if not fills:
+            return
+        with self._broker_lock:
+            open_count = self.broker.count_open_positions(sym, cfg.magic)
+        allowed = max(0, int(cfg.max_open_positions) - (open_count - len(fills)))
+        fills.sort(key=lambda f: f[1]["time_msc"])
+        for i, (ticket, pos, info) in enumerate(fills):
+            is_buy = info["direction"] == logic.TradeDirection.BUY
+            fill_px, sl = float(pos["price_open"]), float(info["sl"])
+            risk = (fill_px - sl) if is_buy else (sl - fill_px)
+            max_sl = info.get("max_sl")
+            why = None
+            if i >= allowed:
+                why = "filled while another position was open (backtest skips an overlapping fill)"
+            elif max_sl is not None and risk > float(max_sl) + 1e-9:
+                why = (
+                    f"filled at {fill_px:.2f} (gap past the entry) — SL distance {risk:.2f} "
+                    f"exceeds max SL {float(max_sl):g}"
+                )
+            if why is None:
+                self.log(
+                    f"[ORDER] Pending {info.get('kind', 'limit')} #{ticket} filled @ {fill_px:.2f} "
+                    f"→ position #{pos['ticket']}."
+                )
+                sig = info.get("signal")
+                if sig is not None:
+                    self._track_open_position(sig, volume=float(pos["volume"]), ticket=int(pos["ticket"]))
+                continue
+            self._auto_close(int(pos["ticket"]), float(pos["volume"]), fill_px, info, why)
+
+    def _auto_close(self, pos_ticket: int, volume: float, fill_px: float, info: Dict[str, Any], why: str) -> None:
+        cfg = self.live_config
+        with self._broker_lock:
+            ok, msg = self.broker.close_position_ticket(
+                pos_ticket, deviation=int(cfg.price_deviation_points or 30), comment="HammerAuto",
+            )
+        if ok:
+            self._auto_close_retry.pop(pos_ticket, None)
+            self.log(f"[ORDER] Position #{pos_ticket} closed by the app — {why}.")
+        else:
+            self._auto_close_retry[pos_ticket] = (dict(info, _volume=volume, _fill=fill_px), why)
+            self.log(
+                f"[ALERT] Position #{pos_ticket} must be closed ({why}) but MT5 refused: {msg}. "
+                "Retrying every poll — close it in MT5 if this persists."
+            )
+        self._record_trade_event(
+            "AUTO_CLOSE" if ok else "AUTO_CLOSE_FAIL", info.get("signal"), volume=volume,
+            dry_run=False, mt5_order_id=pos_ticket, mt5_message=msg, reason=why,
+            entry_price=fill_px, stop_loss=float(info["sl"]), target=float(info["target"]),
+            direction_hint=info["direction"].value,
+        )
+
+    def _retry_auto_closes(self) -> None:
+        for pos_ticket, (info, why) in list(self._auto_close_retry.items()):
+            cfg = self.live_config
+            with self._broker_lock:
+                ok, msg = self.broker.close_position_ticket(
+                    pos_ticket, deviation=int(cfg.price_deviation_points or 30), comment="HammerAuto",
+                )
+            if ok or "not found" in (msg or "").lower():
+                self._auto_close_retry.pop(pos_ticket, None)
+                self.log(f"[ORDER] Position #{pos_ticket} {'closed by the app' if ok else 'already closed'} — {why}.")
+                if ok:
+                    self._record_trade_event(
+                        "AUTO_CLOSE", info.get("signal"), volume=float(info.get("_volume") or 0.0),
+                        dry_run=False, mt5_order_id=pos_ticket, mt5_message=msg, reason=why,
+                        entry_price=float(info.get("_fill") or info["entry"]),
+                        stop_loss=float(info["sl"]), target=float(info["target"]),
+                        direction_hint=info["direction"].value,
+                    )
+
+    def _hold_or_release_pending(self, sym: str, forming: Optional[logic.Candle]) -> None:
+        cfg = self.live_config
+        if not self._pending_limits:
+            return
+        with self._broker_lock:
+            open_count = self.broker.count_open_positions(sym, cfg.magic)
+        if open_count >= int(cfg.max_open_positions):
+            for ticket, info in list(self._pending_limits.items()):
+                if info.get("held"):
+                    continue
+                with self._broker_lock:
+                    ok, msg = self.broker.cancel_pending_order(ticket)
+                if not ok:
+                    self.log(f"[WARN] Could not pull pending #{ticket} while a position is open: {msg} (will retry)")
+                    continue
+                info["held"] = True
+                info["held_since"] = forming.timestamp if forming is not None else None
+                self.log(
+                    f"[ORDER] Position open — pending {info.get('kind', 'limit')} #{ticket} "
+                    f"@ {float(info['entry']):.2f} pulled from MT5 and held in the app: skipped if its "
+                    "entry trades while the position is open, re-placed when the slot frees (backtest rule)."
+                )
+            return
+        for ticket, info in list(self._pending_limits.items()):
+            if info.get("held"):
+                self._replace_held(sym, ticket, info)
+
+    def _replace_held(self, sym: str, ticket: int, info: Dict[str, Any]) -> None:
+        cfg = self.live_config
+        sig = info.get("signal")
+        if not info.get("counted") and sig is not None:
+            block = self._safety_blocks_order(sig)
+            if block:
+                self._pending_limits.pop(ticket, None)
+                self.log(f"[SAFETY] Held entry dropped: {block}")
+                self._record_trade_event(
+                    "SAFETY_BLOCK", sig, volume=float(info.get("volume") or 0.0), dry_run=False,
+                    mt5_message=block, reason=block,
+                )
+                return
+        with self._broker_lock:
+            ticks = self.broker.get_tick_prices(sym)
+        if not ticks:
+            return
+        bid, ask = ticks
+        is_buy = info["direction"] == logic.TradeDirection.BUY
+        entry, sl, tp = float(info["entry"]), float(info["sl"]), float(info["target"])
+        action, why = placement_action(info.get("kind", "limit"), info["direction"], entry, sl, tp, bid, ask)
+        if action == "skip":
+            self._pending_limits.pop(ticket, None)
+            self._pending_dropped(ticket, info, why)
+            return
+        mode = "market" if action == "market" else ("stop_entry" if info.get("kind") == "stop" else "limit_entry")
+        if mode == "market":
+            fill_px = ask if is_buy else bid
+            risk = (fill_px - sl) if is_buy else (sl - fill_px)
+            max_sl = info.get("max_sl")
+            if max_sl is not None and risk > float(max_sl) + 1e-9:
+                self._pending_limits.pop(ticket, None)
+                self._pending_dropped(
+                    ticket, info, f"price {fill_px:.2f} makes SL distance {risk:.2f} — exceeds max SL {float(max_sl):g}",
+                )
+                return
+        volume = float(info.get("volume") or cfg.volume)
+        with self._broker_lock:
+            ok, msg, order_id = self.broker.send_trade_order(
+                sym, info["direction"], volume, sl, tp, cfg.magic,
+                order_mode=mode, limit_price=entry, limit_offset_points=0.0,
+                comment=cfg.order_comment, deviation=cfg.price_deviation_points,
+            )
+        if not ok:
+            info["replace_failures"] = int(info.get("replace_failures") or 0) + 1
+            if info["replace_failures"] >= 3:
+                self._pending_limits.pop(ticket, None)
+                self._pending_dropped(ticket, info, f"could not re-place after the slot freed: {msg}")
+            else:
+                self.log(f"[WARN] Re-placing held entry failed: {msg} (will retry)")
+            return
+        self._pending_limits.pop(ticket, None)
+        if not info.get("counted"):
+            self._trades_today += 1
+            self._last_order_time = time.monotonic()
+        reason = "Slot freed — held entry re-placed" if mode != "market" else f"Slot freed — {why}"
+        self.log(f"[ORDER] {reason}: {msg}")
+        self._record_trade_event(
+            "ORDER", sig, volume=volume, dry_run=False, mt5_order_id=order_id, mt5_message=msg,
+            order_mode=mode, entry_price=entry if mode != "market" else (ask if is_buy else bid),
+            stop_loss=sl, target=tp, reason=reason, direction_hint=info["direction"].value,
+        )
+        if mode != "market" and order_id:
+            self._pending_limits[int(order_id)] = dict(
+                info, held=False, held_since=None, counted=True, replace_failures=0,
+            )
+
+    def _adopt_pending_orders(self, at_broker: Dict[int, Dict[str, Any]]) -> None:
+        """Pending orders with this magic from an earlier session: manage them, or cancel if unreadable."""
+        cfg = self.live_config
+        tf_min = live_timeframe_minutes(cfg.timeframe_label)
+        with self._strategy_lock:
+            max_sl = live_max_sl(self.strategy_config, cfg.timeframe_label)
+        for ticket, p in at_broker.items():
+            if ticket in self._pending_limits:
+                continue
+            direction = {"BUY": logic.TradeDirection.BUY, "SELL": logic.TradeDirection.SELL}.get(p.get("direction"))
+            setup = p.get("time_setup")
+            if (
+                direction is None or p.get("kind") not in ("limit", "stop")
+                or not p.get("tp") or not p.get("sl") or setup is None or not tf_min
+            ):
+                with self._broker_lock:
+                    ok, msg = self.broker.cancel_pending_order(ticket)
+                self.log(
+                    f"[ORDER] Pending #{ticket} from an earlier session cannot be managed "
+                    f"(no SL/TP or unknown type) — {'cancelled' if ok else 'cancel failed: ' + msg}."
+                )
+                continue
+            step = tf_min * 60
+            epoch = datetime(1970, 1, 1)
+            secs = int((setup - epoch).total_seconds())
+            since = epoch + timedelta(seconds=secs - secs % step)
+            self._pending_limits[ticket] = {
+                "direction": direction, "kind": p["kind"], "entry": float(p["price_open"]),
+                "sl": float(p["sl"]), "target": float(p["tp"]), "since": since,
+                "max_bars": int(getattr(cfg, "pending_order_max_bars", 0) or 0), "max_sl": max_sl,
+                "signal": None, "volume": float(p.get("volume") or cfg.volume),
+                "held": False, "held_since": None, "counted": True,
+            }
+            self.log(
+                f"[ORDER] Resuming pending {p['kind']} #{ticket} from an earlier session "
+                f"(entry {float(p['price_open']):.2f}, SL {float(p['sl']):.2f}, TP {float(p['tp']):.2f})."
+            )
 
     def _check_position_exits(self) -> None:
         """EXIT alerts only for real Live positions — never in Dry-run."""
@@ -1182,6 +1698,8 @@ class LiveTradingEngine:
             f"Indicators: {inds} | {self._active_symbol} {cfg.timeframe_label} | "
             f"lots={cfg.volume} | dry_run={cfg.dry_run} | order={cfg.order_mode}"
         )
+        for note in parity_warnings(cfg):
+            self.log(f"[PARITY] {note}")
         if self.pattern_type == "hammer":
             self.log(
                 f"[LIVE] Direction locked for this session: "
@@ -1397,6 +1915,13 @@ class LiveTradingEngine:
                 return "market", None, sl, tp, market
 
             sl, tp = reanchor_sl_tp_to_fill(sig, strat_entry)
+            action, why = placement_action("limit", sig.direction, strat_entry, sl, tp, bid, ask)
+            if action == "skip":
+                self._resolve_skip_reason = f"Pullback limit not placed — {why} (backtest: no trade)."
+                return "skip", None, sl, tp, strat_entry
+            if action == "market":
+                self.log(f"[LIVE] Pullback limit {strat_entry:.2f}: {why} (MARKET @ {side} {market:.2f}).")
+                return "market", None, sl, tp, market
             self.log(
                 f"[LIVE] Pullback limit @ {strat_entry:.2f} "
                 f"(toward SL {float(sig.stop_loss):.2f}; TP fixed @ {tp:.2f}). "
@@ -1445,9 +1970,30 @@ class LiveTradingEngine:
             sl, tp = reanchor_sl_tp_to_fill(sig, exec_entry)
             effective_mode = "limit_entry"
         else:
-            exec_entry = strat_entry
-            sl, tp = reanchor_sl_tp_to_fill(sig, exec_entry)
-            limit_price = strat_entry
+            # "At strategy entry price": same order the backtest simulates.
+            kind = classify_live_entry(sig)
+            sl, tp = float(sig.stop_loss), float(sig.target)
+            if kind == "market":
+                effective_mode = "market"
+                exec_entry = market
+                sl, tp = reanchor_sl_tp_to_fill(sig, exec_entry)
+                limit_price = None
+            else:
+                action, why = placement_action(kind, sig.direction, strat_entry, sl, tp, bid, ask)
+                if action == "skip":
+                    self._resolve_skip_reason = (
+                        f"{kind.title()} entry {strat_entry:.2f} not placed — {why} (backtest: no trade)."
+                    )
+                    return "skip", None, sl, tp, strat_entry
+                if action == "market":
+                    self.log(f"[LIVE] {kind.title()} entry {strat_entry:.2f}: {why} (MARKET, TP fixed).")
+                    effective_mode = "market"
+                    exec_entry = market
+                    limit_price = None
+                else:
+                    effective_mode = "stop_entry" if kind == "stop" else "limit_entry"
+                    exec_entry = strat_entry
+                    limit_price = strat_entry
 
         side = "ask" if is_buy else "bid"
         hammer = getattr(sig, "hammer_candle", None)
@@ -1547,13 +2093,21 @@ class LiveTradingEngine:
 
         sym = self._active_symbol or cfg.symbol
         closed, forming, err, rate_meta = self._fetch_rates_for_live(
-            sym, cfg.timeframe_label, cfg.history_bars,
+            sym, cfg.timeframe_label, history_fetch_count(cfg.history_bars, cfg.timeframe_label),
         )
         if err:
             self.log(f"[WARN] {sym}: {err}")
             return
         if not closed:
             return
+        tf_min = live_timeframe_minutes(cfg.timeframe_label)
+        if tf_min and tf_min < 1440:
+            closed = drop_partial_first_day(closed)
+
+        try:
+            self._manage_pending_orders(sym, closed, forming)
+        except Exception as e:
+            self.log(f"[WARN] Pending order check failed: {e} (will retry)")
 
         self._poll_ticks += 1
         stale = rate_meta.get("stale_warning")
@@ -1667,6 +2221,13 @@ class LiveTradingEngine:
                     "(Indicators only FILTER pattern signals; SuperTrend/VWAP being bullish "
                     "never opens a trade by itself.)"
                 )
+                with self._strategy_lock:
+                    ncc = uses_next_candle_close(self.strategy_config)
+                if ncc:
+                    self.log(
+                        "[LIVE] Entry rule 'Next candle close': a pattern on this bar is traded "
+                        "when the NEXT bar closes (entry at that close, same as the backtest)."
+                    )
                 if self.pattern_type == "hammer":
                     self.log(
                         f"[LIVE] Hammer probe: "
@@ -1714,14 +2275,21 @@ class LiveTradingEngine:
 
         with self._broker_lock:
             open_count = self.broker.count_open_positions(sym, cfg.magic)
-        if open_count >= cfg.max_open_positions:
+        at_max_positions = open_count >= cfg.max_open_positions
+        # Resting entries are not skipped here: the backtest only skips a fill that
+        # overlaps an open trade, so they are held in the app until the slot frees.
+        if at_max_positions and (cfg.order_mode or "market").strip().lower() == "market":
             why = f"Max open positions ({cfg.max_open_positions}) — skip."
             self.log(f"[LIVE] {why}")
             self._record_skip("SKIP_MAX_POS", why, sig)
             return
 
         # Hard gate (fail-closed): never send an order if indicators reject this bar.
-        signal_bar_index = len(closed) - 1
+        signal_bar_index = next(
+            (i for i in range(len(closed) - 1, -1, -1)
+             if closed[i].timestamp == sig.hammer_candle.timestamp),
+            len(closed) - 1,
+        )
         df_bars = _candles_to_polars(closed, forming)
         ind_ok, ind_reason = verify_signal_passes_indicators_at_bar(
             df_bars,
@@ -1838,6 +2406,7 @@ class LiveTradingEngine:
         if cfg.max_lot_size > 0:
             volume = min(volume, cfg.max_lot_size)
 
+        self._resolve_skip_reason = ""
         resolved = self._resolve_live_order(sig, sym)
         if resolved is None:
             why = "Could not resolve live order (no tick / limit price)."
@@ -1848,6 +2417,65 @@ class LiveTradingEngine:
             )
             return
         order_mode, limit_price, sl, tp, exec_entry = resolved
+        if order_mode == "skip":
+            why = self._resolve_skip_reason or "Entry not placed (backtest: no trade)."
+            self.log(f"[LIVE] {why}")
+            self._record_skip("IGNORED", why, sig)
+            self._traded_keys.add(key)
+            return
+
+        with self._strategy_lock:
+            max_sl = live_max_sl(self.strategy_config, config_timeframe_label)
+        exec_risk = (exec_entry - sl) if sig.direction == logic.TradeDirection.BUY else (sl - exec_entry)
+        if max_sl is not None and exec_risk > max_sl + 1e-9:
+            why = (
+                f"Order price {exec_entry:.2f} makes SL distance {exec_risk:.2f} — "
+                f"exceeds max SL {max_sl:g} (same rule as the backtest fill check)."
+            )
+            self.log(f"[LIVE] {why}")
+            self._record_skip("IGNORED", why, sig)
+            return
+
+        pending_info = None
+        if order_mode in ("limit_entry", "stop_entry"):
+            pending_info = {
+                "direction": sig.direction,
+                "kind": "stop" if order_mode == "stop_entry" else "limit",
+                "entry": float(limit_price if limit_price is not None else exec_entry),
+                "sl": float(sl),
+                "target": float(tp),
+                # First bar the order can fill on (the forming bar at placement).
+                "since": forming.timestamp,
+                "max_bars": int(getattr(cfg, "pending_order_max_bars", 0) or 0),
+                "max_sl": max_sl,
+                "signal": sig,
+                "volume": volume,
+                "held": False,
+                "held_since": None,
+                "counted": True,
+            }
+        if at_max_positions:
+            if pending_info is None:
+                why = (
+                    f"Max open positions ({cfg.max_open_positions}) — entry would fill now "
+                    "while a position is open (backtest skips it)."
+                )
+                self.log(f"[LIVE] {why}")
+                self._record_skip("SKIP_MAX_POS", why, sig)
+                self._traded_keys.add(key)
+                return
+            self._virtual_seq += 1
+            pending_info.update(held=True, held_since=forming.timestamp, counted=False)
+            self._pending_limits[-self._virtual_seq] = pending_info
+            self._traded_keys.add(key)
+            why = (
+                f"Max open positions ({cfg.max_open_positions}) — {pending_info['kind']} entry "
+                f"@ {pending_info['entry']:.2f} held in the app: placed when the slot frees, "
+                "skipped if its entry trades first (backtest overlap rule)."
+            )
+            self.log(f"[LIVE] {why}")
+            self._record_skip("HELD", why, sig)
+            return
 
         self.log(
             f"[ORDER] Sending {sig.direction.value} {volume} lot(s) via {order_mode} on {sym} "
@@ -1875,6 +2503,8 @@ class LiveTradingEngine:
                 entry_price=exec_entry, stop_loss=sl, target=tp,
                 reason="Order accepted by broker",
             )
+            if pending_info is not None and order_id:
+                self._pending_limits[int(order_id)] = pending_info
             self._traded_keys.add(key)
             self._trades_today += 1
             self._last_order_time = time.monotonic()

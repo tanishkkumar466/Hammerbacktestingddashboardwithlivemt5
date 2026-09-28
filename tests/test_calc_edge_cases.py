@@ -138,6 +138,114 @@ def test_limit_never_touched_or_gapped_past_sl_does_not_fill():
                  max_bars=3) is None
 
 
+def _fill_tp(direction, bars, limit, sl, target, start=0, max_bars=10):
+    arr = np.array(bars, dtype=float)
+    return hc.find_limit_fill_index(
+        direction, limit, sl, arr[:, 1], arr[:, 2], arr[:, 0], start, max_bars, target=target,
+    )
+
+
+def test_pullback_limit_is_cancelled_once_target_trades_before_the_fill():
+    # BUY limit 100 / SL 90 / TP 120: bar 0 runs to 121 first, bar 1 dips to the limit.
+    buy = [(105.0, 121.0, 101.0, 119.0), (110.0, 111.0, 99.0, 100.0)]
+    sell = [(95.0, 99.0, 79.0, 81.0), (90.0, 101.0, 89.0, 100.0)]
+    assert _fill(BUY, buy, 100.0, 90.0) == 1
+    assert _fill_tp(BUY, buy, 100.0, 90.0, 120.0) is None
+    assert _fill(SELL, sell, 100.0, 110.0) == 1
+    assert _fill_tp(SELL, sell, 100.0, 110.0, 80.0) is None
+
+
+def test_pullback_limit_fill_before_or_with_target_is_kept():
+    # Same bar trades both the limit and TP → fill (resolver handles that bar).
+    assert _fill_tp(BUY, [(105.0, 121.0, 99.0, 119.0)], 100.0, 90.0, 120.0) == 0
+    assert _fill_tp(SELL, [(95.0, 101.0, 79.0, 81.0)], 100.0, 110.0, 80.0) == 0
+    # Fill first, TP later → unchanged fill bar.
+    assert _fill_tp(BUY, [(105.0, 106.0, 99.0, 104.0), (104.0, 121.0, 103.0, 120.0)],
+                    100.0, 90.0, 120.0) == 0
+    # Target just short of TP never cancels.
+    assert _fill_tp(BUY, [(105.0, 119.9, 101.0, 119.0), (110.0, 111.0, 99.0, 100.0)],
+                    100.0, 90.0, 120.0) == 1
+
+
+@pytest.mark.parametrize("direction", [BUY, SELL])
+def test_mid_bar_limit_fill_closing_past_target_wins_in_every_model(direction):
+    is_buy = direction == BUY
+    # BUY: limit 100 filled mid-bar (open 101), bar closes 121 ≥ TP 120, SL 90 untouched.
+    bar = (101.0, 122.0, 99.5, 121.0) if is_buy else (99.0, 100.5, 78.0, 79.0)
+    sl, tp = (90.0, 120.0) if is_buy else (110.0, 80.0)
+    after = (121.0, 121.5, 85.0, 86.0) if is_buy else (79.0, 115.0, 78.5, 114.0)
+    arr = np.array([bar, after], dtype=float)
+    ts = [T0, T0 + timedelta(hours=1)]
+    res = bt.resolve_all_exit_models_for_trade(
+        direction, sl, tp, arr[:, 1], arr[:, 2], arr[:, 0], arr[:, 3], ts, max_scan=2,
+        prefill_first_bar=True,
+    )
+    for model in bt.ALL_EXIT_MODELS:
+        assert res[model][:2] == (TradeOutcome.WIN, tp) and res[model][3] == 1
+
+
+def test_mid_bar_limit_fill_touching_target_without_closing_past_it_stays_ambiguous():
+    # Worst case: the TP touch may predate the fill → keep scanning; next bar hits SL.
+    arr = np.array([(101.0, 122.0, 99.5, 110.0), (110.0, 111.0, 85.0, 86.0)], dtype=float)
+    ts = [T0, T0 + timedelta(hours=1)]
+    res = bt.resolve_all_exit_models_for_trade(
+        BUY, 90.0, 120.0, arr[:, 1], arr[:, 2], arr[:, 0], arr[:, 3], ts, max_scan=2,
+        prefill_first_bar=True,
+    )
+    assert res[ExitModel.WORST_CASE][:2] == (TradeOutcome.LOSS, 90.0)
+    assert res[ExitModel.BEST_CASE][:2] == (TradeOutcome.WIN, 120.0)
+
+
+def test_hwc35_backtest_skips_pullback_fill_after_target_already_traded():
+    # Signal entry 104, limit 100, SL 90, TP 120. Entry bar runs to 121 before any pullback;
+    # the later dip to 100 then SL at 90 must NOT become a losing trade.
+    bars = [
+        (104.0, 105.0, 103.0, 104.5),
+        (104.5, 121.0, 104.0, 119.0),
+        (110.0, 111.0, 99.0, 100.0),
+        (100.0, 100.5, 89.0, 89.5),
+    ]
+    candles = bt.df_to_candles(_df(bars))
+    sig = logic.TradeSignal(
+        direction=BUY, hammer_candle=candles[0], entry_candle=candles[1],
+        entry_price=100.0, stop_loss=90.0, risk=10.0, rr_multiple=2.0, target=120.0,
+        timeframe="1h", await_limit_fill=True, signal_entry_price=104.0, entry_pullback_pct=35.0,
+    )
+    cfg = BacktestConfig(
+        pattern_type=hc.PATTERN_TYPE_35, strategy_config=hc.HammerContextConfig(entry_pullback_pct=35.0),
+        timeframes_to_test=["1hour"], max_forward_candles=10, allow_overlapping_trades=True,
+    )
+    with patch.object(bt, "load_candles_df", return_value=_df(bars)), \
+         patch.object(bt.hwc35_logic, "run_strategy", return_value=[sig]):
+        ledger, ignored = bt.run_full_backtest(cfg)
+    assert ledger == []
+    assert len(ignored) == 1 and ignored[0].ignore_reason.startswith("Pullback limit not filled")
+
+
+def test_plain_hwc_market_entry_unaffected_by_pullback_cancel_rule():
+    bars = [
+        (104.0, 105.0, 103.0, 104.5),
+        (104.5, 121.0, 104.0, 119.0),
+        (110.0, 111.0, 99.0, 100.0),
+    ]
+    candles = bt.df_to_candles(_df(bars))
+    sig = logic.TradeSignal(
+        direction=BUY, hammer_candle=candles[0], entry_candle=candles[1],
+        entry_price=104.5, stop_loss=90.0, risk=14.5, rr_multiple=1.0, target=119.0,
+        timeframe="1h",
+    )
+    cfg = BacktestConfig(
+        pattern_type=hc.PATTERN_TYPE, strategy_config=hc.HammerContextConfig(),
+        timeframes_to_test=["1hour"], max_forward_candles=10, allow_overlapping_trades=True,
+    )
+    with patch.object(bt, "load_candles_df", return_value=_df(bars)), \
+         patch.object(bt.hwc_logic, "run_strategy", return_value=[sig]):
+        ledger, _ = bt.run_full_backtest(cfg)
+    assert len(ledger) == 1
+    assert ledger[0].signal.entry_price == 104.5
+    assert ledger[0].outcomes[ExitModel.WORST_CASE][0] == TradeOutcome.WIN
+
+
 # ---------------------------------------------------------------- equity floor
 
 def _sig(entry=100.0, sl=90.0):
@@ -206,7 +314,7 @@ def test_pullback_limit_gapped_through_fills_at_the_better_open_with_tp_fixed(di
 
 
 def test_pullback_limit_never_reached_is_ignored_not_traded():
-    # BUY limit 100 (SL 90) while price stays at 103-106: never fills.
+    # BUY limit 100 (SL 90) while price stays at 103-106: never fills; TP 128 then trades.
     bars = [(104.0, 105.0, 103.0, 104.5)] * 3 + [(104.0, 130.0, 103.0, 129.0)]
     candles = bt.df_to_candles(_df(bars))
     sig = logic.TradeSignal(
@@ -222,7 +330,7 @@ def test_pullback_limit_never_reached_is_ignored_not_traded():
          patch.object(bt.hwc35_logic, "run_strategy", return_value=[sig]):
         ledger, ignored = bt.run_full_backtest(cfg)
     assert ledger == []
-    assert [s.ignore_reason for s in ignored] == ["Limit not filled within scan window"]
+    assert len(ignored) == 1 and ignored[0].ignore_reason.startswith("Pullback limit not filled")
 
 
 # ---------------------------------------------------------------- metrics

@@ -156,7 +156,8 @@ def test_live_limit_entry_uses_offset_no_warning():
     _p, cfg = _strategy(HAMMER, entry_offset=0.3)
     eng = _engine("limit_entry", cfg)
     mode, limit_px, *_rest = eng._resolve_live_order(_buy_sig(2652.3), "XAUUSD")
-    assert mode == "limit_entry" and limit_px == pytest.approx(2652.3)
+    # BUY entry above the entry-bar open (2652) rests as a stop, like the backtest.
+    assert mode == "stop_entry" and limit_px == pytest.approx(2652.3)
     assert _warned(eng) == []
 
 

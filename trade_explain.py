@@ -22,9 +22,9 @@ _TOL = 1e-6
 
 ORDER_LABEL = {
     "MARKET": "Market (fills at the reference price)",
-    "LIMIT": "Limit (waits for price to come back to the entry)",
+    "LIMIT": "Limit (waits for price to come back to the entry; cancelled if TP trades first)",
     "STOP": "Stop (waits for price to break through the entry)",
-    "PULLBACK_LIMIT": "Pullback limit (HWC 35%: waits for the pullback toward SL)",
+    "PULLBACK_LIMIT": "Pullback limit (HWC 35%: waits for the pullback toward SL; cancelled if TP trades first)",
 }
 
 
@@ -455,8 +455,10 @@ def _verdict(trade, rows, entry_idx, exit_idx, live_idx, touches, is_buy, model,
         return (
             f"Skipped: under {label} the earlier {blocker.get('direction')} trade entered "
             f"{_ts(blocker.get('entry_time'))} was still open until {_ts(blocker.get('exit_time'))} "
-            f"({blocker.get('outcome')}). A new entry on or before the candle where that trade exits "
-            f"overlaps it, so this setup was not taken."
+            f"({blocker.get('outcome')}). A new entry before the candle where that trade exits "
+            f"overlaps it. On the exit candle itself the entry is only allowed when it provably "
+            f"comes after the exit (entry at that candle's close, or a mid-candle fill whose path "
+            f"from the open passes the exit price first) — here it did not, so this setup was not taken."
         )
     if outcome == "STILL_OPEN":
         start = _ts(rows[live_idx]["datetime"]) if live_idx is not None and live_idx < len(rows) else "the entry"
@@ -471,7 +473,7 @@ def _verdict(trade, rows, entry_idx, exit_idx, live_idx, touches, is_buy, model,
     open_live = not ((limit_mid_fill or stop_mid_fill) and on_fill_bar)
     when = "on the entry candle itself" if on_fill_bar else f"on the candle at {_ts(bar['datetime'])}"
     color = "green" if bar["close"] > bar["open"] else "red" if bar["close"] < bar["open"] else "doji"
-    bias_level = "target" if ((bar["close"] > bar["open"]) if is_buy else not (bar["close"] > bar["open"])) else "stop"
+    bias_level = "target" if ((bar["close"] > bar["open"]) if is_buy else (bar["close"] < bar["open"])) else "stop"
     lines = []
     if open_live and open_sl:
         lines.append(f"LOSS {when}: the candle OPENED at {_px(bar['open'])}, already beyond the stop "
@@ -507,7 +509,12 @@ def _verdict(trade, rows, entry_idx, exit_idx, live_idx, touches, is_buy, model,
                      f"({'high' if is_buy else 'low'} {_px(bar['high'] if is_buy else bar['low'])}) "
                      f"without touching the stop first.")
         if limit_mid_fill and on_fill_bar:
-            lines.append(f"The limit filled mid-candle; {label} assumes price reached the target after the fill.")
+            if (bar["close"] >= tp) if is_buy else (bar["close"] <= tp):
+                lines.append(f"The limit filled mid-candle and the candle closed at {_px(bar['close'])}, beyond "
+                             f"the target — price went from the fill to the close, so it reached the target "
+                             f"after the fill (every exit model).")
+            else:
+                lines.append(f"The limit filled mid-candle; {label} assumes price reached the target after the fill.")
     else:
         lines.append(f"{outcome} recorded {when}, but that candle does not reach the stop or target "
                      f"in the loaded data — see Math checks.")

@@ -414,6 +414,13 @@ def build_api_trade_start(
         name for name in ("Asian", "London", "US") if _bool(sess.get(name), True)
     ]
     use_dry = bool(getattr(binding, "dry_run", True)) if dry_run is None else bool(dry_run)
+    raw_fwd = (data.get("backtest") or {}).get("max_forward_candles")
+    if raw_fwd in (None, ""):
+        raw_fwd = (data.get("fields") or {}).get("max_forward_candles", 5000)
+    try:
+        pending_max_bars = max(0, int(float(str(raw_fwd).strip())))
+    except (TypeError, ValueError):
+        pending_max_bars = 5000
 
     live_cfg = live_trading.LiveRunConfig(
         symbol=(binding.symbol or "XAUUSD").strip() or "XAUUSD",
@@ -435,6 +442,7 @@ def build_api_trade_start(
         journal_dir=(journal_dir or "").strip(),
         order_mode=coerce_order_mode(getattr(binding, "order_mode", "market")),
         limit_offset_points=float(getattr(binding, "limit_offset_points", 0.0) or 0.0),
+        pending_order_max_bars=pending_max_bars,
         order_comment=f"API-{acc.name[:12]}"[:31],
         sessions_enabled=sessions_enabled or None,
         session_clock=str(sess.get("session_clock") or "broker"),

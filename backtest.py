@@ -770,6 +770,11 @@ def resolve_all_exit_models_for_trade(
     )
 
 
+def candle_closes_in_trade_direction(is_buy: bool, o: float, c: float) -> bool:
+    """Candle-bias tiebreak: green favours a BUY target, red a SELL target; a doji favours neither."""
+    return bool(c > o) if is_buy else bool(c < o)
+
+
 def _resolve_after_mid_bar_limit_fill(
     direction: "logic.TradeDirection",
     sl: float,
@@ -786,7 +791,9 @@ def _resolve_after_mid_bar_limit_fill(
     to the limit, so a target touch on that bar may come before the fill (it
     does not count) or after it (a win on the fill bar).
 
-    - worst_case: the target touch predates the fill; only the SL counts.
+    - worst_case: the target touch predates the fill; only the SL counts —
+      unless the bar closed at/through the target without touching the SL:
+      price went fill → close, so the target was certainly reached after the fill.
     - best_case: fill first, then target; the target wins any tie with the SL.
     - candle_bias: a candle closing in the trade's direction favours the target
       (as best_case); otherwise as worst_case.
@@ -802,10 +809,10 @@ def _resolve_after_mid_bar_limit_fill(
     ts = future_timestamps[0]
     loss = (TradeOutcome.LOSS, sl, ts, 1)
     win = (TradeOutcome.WIN, target, ts, 1)
+    closed_past_target = (c >= target) if is_buy else (c <= target)
     target_first = win if hit_target else (loss if hit_sl else None)
-    fill_first = loss if hit_sl else None
-    candle_is_green = bool(c > o)
-    bias_target = candle_is_green if is_buy else not candle_is_green
+    fill_first = loss if hit_sl else (win if closed_past_target else None)
+    bias_target = candle_closes_in_trade_direction(is_buy, o, c)
     first_bar: Dict[ExitModel, Optional[Tuple]] = {
         ExitModel.WORST_CASE: fill_first,
         ExitModel.BEST_CASE: target_first,
@@ -858,8 +865,7 @@ def _decide_exit_bar(
     loss = (TradeOutcome.LOSS, sl, ts, i + 1)
     win = (TradeOutcome.WIN, target, ts, i + 1)
     if hit_sl and hit_target:
-        candle_is_green = bool(c > o)
-        bias_win = candle_is_green if is_buy else not candle_is_green
+        bias_win = candle_closes_in_trade_direction(is_buy, o, c)
         return {
             ExitModel.WORST_CASE: loss,
             ExitModel.BEST_CASE: win,
@@ -1009,6 +1015,9 @@ def calculate_pnl(
     """Computes $ P&L for one trade under one exit outcome."""
     if outcome == TradeOutcome.STILL_OPEN or exit_price is None:
         return 0.0
+    # Size 0 (equity floor halt, zero risk) means no order was placed: no commission.
+    if not position_size or position_size <= 0:
+        return 0.0
 
     direction = trade_signal.direction
     entry = trade_signal.entry_price
@@ -1090,6 +1099,21 @@ ENTRY_FILL_STOP = "stop"
 _ENTRY_PRICE_EPS = 1e-9
 
 
+def _max_sl_for(config: "BacktestConfig", logic_label: str) -> Optional[float]:
+    """Per-timeframe max SL distance when the strategy's risk limit is on, else None."""
+    strat = config.strategy_config
+    if strat is None or not getattr(strat, "enable_risk_limit", False):
+        return None
+    settings = getattr(strat, "timeframe_settings", None)
+    if not settings:
+        return None
+    try:
+        max_sl = float(logic.resolve_timeframe_setting(settings, logic_label).max_sl_usd)
+    except Exception:
+        return None
+    return max_sl if math.isfinite(max_sl) else None
+
+
 def entry_order_reference(sig, entry_idx: int, opens, closes) -> Tuple[float, int]:
     """
     (market price when the entry order goes in, first bar it can fill on).
@@ -1121,7 +1145,8 @@ def find_entry_fill(
 
     - BUY below / SELL above the market is a limit: fills when price trades back
       to it; a bar opening through it fills at that (better) open. Abandoned if a
-      bar opens beyond the stop first.
+      bar opens beyond the stop first, and cancelled once the target trades
+      before the fill (a bar opening at/through it, or touching it unfilled).
     - BUY above / SELL below the market is a stop (breakout): fills when price
       trades up/down to it; a bar opening through it fills at that (worse) open.
       Cancelled if the stop loss trades first, or a bar opens at/through the target.
@@ -1137,10 +1162,14 @@ def find_entry_fill(
         if is_limit:
             if (o <= sl and o < px) if is_buy else (o >= sl and o > px):
                 return None
+            if (o >= tp) if is_buy else (o <= tp):
+                return None
             if (o <= px) if is_buy else (o >= px):
                 return i, o, ENTRY_FILL_LIMIT, False
             if (l <= px) if is_buy else (h >= px):
                 return i, px, ENTRY_FILL_LIMIT, True
+            if (h >= tp) if is_buy else (l <= tp):
+                return None
             continue
         if (o >= px) if is_buy else (o <= px):
             if (o >= tp) if is_buy else (o <= tp):
@@ -1274,10 +1303,14 @@ def simulate_timeframe_outcomes(
                 f"{sig.entry_candle.timestamp} — entry bar not in candle index."
             )
             continue
+        sig.order_time = sig.entry_candle.timestamp
 
         fill_idx = entry_idx
         fill_intrabar = False
         if getattr(sig, "await_limit_fill", False):
+            # The limit is priced off the rule entry; for next-candle-close that price
+            # is only known once the entry bar closes, so the order rests from the bar after.
+            _ref_px, limit_first_idx = entry_order_reference(sig, entry_idx, all_open, all_close)
             found = hammer_context_logic.find_limit_fill_index(
                 sig.direction,
                 float(sig.entry_price),
@@ -1285,13 +1318,17 @@ def simulate_timeframe_outcomes(
                 all_high,
                 all_low,
                 all_open,
-                entry_idx,
+                limit_first_idx,
                 config.max_forward_candles,
+                target=float(sig.target),
             )
             if found is None:
                 # Limit never filled — keep in ignored export (not a silent drop)
                 sig.ignored = True
-                sig.ignore_reason = "Limit not filled within scan window"
+                sig.ignore_reason = (
+                    "Pullback limit not filled (target traded first, stop gapped, "
+                    "or not reached within scan window)"
+                )
                 ignored_signals.append(sig)
                 continue
             fill_idx = found
@@ -1347,6 +1384,17 @@ def simulate_timeframe_outcomes(
                     ignored_signals.append(sig)
                     continue
                 fill_idx, fill_px, resting_fill, fill_intrabar = found_fill
+                gap_risk = (fill_px - float(sig.stop_loss)) if sig.direction == logic.TradeDirection.BUY \
+                    else (float(sig.stop_loss) - fill_px)
+                max_sl = _max_sl_for(config, logic_label)
+                if max_sl is not None and gap_risk > max_sl + 1e-9:
+                    sig.ignored = True
+                    sig.ignore_reason = (
+                        f"Fill {fill_px:.2f} (gap past the entry) makes SL distance "
+                        f"{gap_risk:.2f} — exceeds max SL {max_sl:g}"
+                    )
+                    ignored_signals.append(sig)
+                    continue
                 sig.entry_price = fill_px
                 if sig.direction == logic.TradeDirection.BUY:
                     sig.risk = fill_px - float(sig.stop_loss)
@@ -1394,6 +1442,7 @@ def simulate_timeframe_outcomes(
         # Entry at the entry bar's close (NEXT_CANDLE_CLOSE) comes after anything
         # that happened inside that bar; every other entry is at its open / mid-bar.
         enters_at_bar_close = start > fill_idx
+        sig.enters_at_bar_close = bool(enters_at_bar_close)
         raw_results.append((sig, raw_outcomes, enters_at_bar_close))
 
     # Pullback limits and resting entries fill later than their signal bar: check
@@ -1408,6 +1457,7 @@ def simulate_timeframe_outcomes(
     }
     data_end = all_timestamps[-1] if all_timestamps else None
     open_exit_px: Dict[ExitModel, Optional[float]] = {m: None for m in ALL_EXIT_MODELS}
+    open_unresolved: Dict[ExitModel, bool] = {m: False for m in ALL_EXIT_MODELS}
     for sig, raw_outcomes, enters_at_bar_close in raw_results:
         entry_ts = sig.entry_candle.timestamp
         for exit_model in ALL_EXIT_MODELS:
@@ -1416,12 +1466,18 @@ def simulate_timeframe_outcomes(
                 # The previous trade exits somewhere inside its exit bar, so it is
                 # still open at that bar's open: a new entry on that bar overlaps it,
                 # unless the entry is at the bar's close or provably after that exit.
+                # A trade still open when the data ends never frees the slot.
                 still_open_blocking = busy_until is not None and (
                     entry_ts < busy_until
                     or (
                         entry_ts == busy_until
-                        and not enters_at_bar_close
-                        and not _exit_trades_before_fill(open_exit_px[exit_model], sig)
+                        and (
+                            open_unresolved[exit_model]
+                            or (
+                                not enters_at_bar_close
+                                and not _exit_trades_before_fill(open_exit_px[exit_model], sig)
+                            )
+                        )
                     )
                 )
                 if still_open_blocking:
@@ -1433,11 +1489,13 @@ def simulate_timeframe_outcomes(
 
             if not config.allow_overlapping_trades:
                 open_exit_px[exit_model] = exit_price
+                open_unresolved[exit_model] = False
                 if exit_time is not None:
                     open_until[exit_model] = exit_time
                 elif outcome == TradeOutcome.STILL_OPEN and data_end is not None:
                     # Unresolved trades still occupy the slot until data ends
                     open_until[exit_model] = data_end
+                    open_unresolved[exit_model] = True
 
     return filtered_outcomes, ignored_signals
 
@@ -1466,11 +1524,19 @@ def settle_position_sizing(
 
     for exit_model in ALL_EXIT_MODELS:
         rows = per_model_rows[exit_model]
+        # Same-timestamp order: entries at the bar's open, then exits inside that bar,
+        # then entries reached after the open (mid-bar fills, bar-close entries) so they
+        # are sized on equity that already includes those exits. A late entry's own
+        # exit on the same bar comes after it.
         events = []
         for i, (tf_folder, sig, outcome, exit_price, exit_time, bars_held) in enumerate(rows):
-            events.append((sig.entry_candle.timestamp, 0, i, "entry", tf_folder or ""))
+            entry_ts = sig.entry_candle.timestamp
+            late_entry = bool(getattr(sig, "filled_mid_bar", False)
+                              or getattr(sig, "enters_at_bar_close", False))
+            events.append((entry_ts, 2 if late_entry else 0, i, "entry", tf_folder or ""))
             if outcome in (TradeOutcome.WIN, TradeOutcome.LOSS) and exit_time is not None:
-                events.append((exit_time, 1, i, "exit", tf_folder or ""))
+                own_bar_after_late_entry = late_entry and exit_time == entry_ts
+                events.append((exit_time, 3 if own_bar_after_late_entry else 1, i, "exit", tf_folder or ""))
         events.sort(key=lambda e: (e[0], e[1], e[4], e[2]))
 
         equity = config.starting_capital
@@ -1621,7 +1687,8 @@ def ledger_to_polars(
             "entry_pullback_pct": pl.Float64,
             "stop_loss": pl.Float64, "target": pl.Float64,
             "risk_price_distance": pl.Float64, "rr_multiple_target": pl.Float64,
-            "signal_time": pl.Datetime,
+            "rr_actual": pl.Float64,
+            "signal_time": pl.Datetime, "order_time": pl.Datetime,
             "signal_open": pl.Float64, "signal_high": pl.Float64,
             "signal_low": pl.Float64, "signal_close": pl.Float64,
             "entry_rule": pl.Utf8, "entry_order_type": pl.Utf8, "filled_mid_bar": pl.Boolean,
@@ -1649,6 +1716,14 @@ def ledger_to_polars(
             TradeOutcome.SKIPPED_OVERLAP not in (best[0], worst[0])
             and (best[0] != worst[0] or best[2] != worst[2])
         )
+        # Pullback / resting fills keep the signal's TP, so the reward:risk
+        # actually traded differs from the configured multiple.
+        risk_px = float(sig.risk) if sig.risk is not None else 0.0
+        rr_actual = (
+            abs(float(sig.target) - float(sig.entry_price)) / risk_px
+            if risk_px > 0 else None
+        )
+        order_time = getattr(sig, "order_time", None) or t.entry_time
         base = {
             "timeframe": t.timeframe_folder,
             "direction": sig.direction.value,
@@ -1665,7 +1740,9 @@ def ledger_to_polars(
             "target": sig.target,
             "risk_price_distance": sig.risk,
             "rr_multiple_target": sig.rr_multiple,
+            "rr_actual": rr_actual,
             "signal_time": sig.hammer_candle.timestamp,
+            "order_time": order_time,
             "signal_open": sig.hammer_candle.open,
             "signal_high": sig.hammer_candle.high,
             "signal_low": sig.hammer_candle.low,
@@ -1699,6 +1776,7 @@ def ledger_to_polars(
     df = pl.DataFrame(rows)
     return sessions.add_session_column(
         df,
+        entry_col="order_time",
         clock=session_clock,
         broker_utc_offset_hours=broker_utc_offset_hours,
     )
@@ -2123,13 +2201,17 @@ def run_backtest_and_export(config: BacktestConfig) -> Dict[str, pl.DataFrame]:
     export_ignored_signals(all_ignored, os.path.join(out_dir, "ignored_signals.csv"))
     export_skipped_and_open(df, out_dir)
 
+    # Each market runs its own account from starting_capital (sizing/compounding are
+    # per market), so combined breakdowns start from the capital of all of them.
+    accounts = max(1, len(frames))
+    combined_capital = config.starting_capital * accounts
     tables: Dict[str, pl.DataFrame] = {
-        "overall": compute_metrics_grouped(df, [], config.starting_capital),
-        "by_year": compute_metrics_grouped(df, ["year"], config.starting_capital),
-        "by_month": compute_metrics_grouped(df, ["month_key"], config.starting_capital),
-        "by_timeframe": compute_metrics_grouped(df, ["timeframe"], config.starting_capital),
-        "by_direction": compute_metrics_grouped(df, ["direction"], config.starting_capital),
-        "by_session": compute_metrics_grouped(df, ["session"], config.starting_capital),
+        "overall": compute_metrics_grouped(df, [], combined_capital),
+        "by_year": compute_metrics_grouped(df, ["year"], combined_capital),
+        "by_month": compute_metrics_grouped(df, ["month_key"], combined_capital),
+        "by_timeframe": compute_metrics_grouped(df, ["timeframe"], combined_capital),
+        "by_direction": compute_metrics_grouped(df, ["direction"], combined_capital),
+        "by_session": compute_metrics_grouped(df, ["session"], combined_capital),
     }
     if "market" in df.columns and df.height and df["market"].n_unique() > 1:
         tables["by_market"] = compute_metrics_grouped(

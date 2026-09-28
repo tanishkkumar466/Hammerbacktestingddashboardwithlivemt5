@@ -12584,6 +12584,11 @@ class BacktestDashboard(QMainWindow):
 
         sym = self.live_symbol.text().strip() or "XAUUSD"
         journal_dir = LIVE_JOURNAL_DIR
+        try:
+            _fwd_w = self.field_widgets.get("max_forward_candles")
+            pending_max_bars = max(0, int(float(_fwd_w.text().strip())))
+        except (ValueError, AttributeError):
+            pending_max_bars = 5000
         _notify_acc_id = str(
             getattr(self, "_focused_live_account_id", "") or self._live_desk.active_account_id or ""
         )
@@ -12613,6 +12618,7 @@ class BacktestDashboard(QMainWindow):
             price_deviation_points=_i("live_deviation", 20),
             order_comment=(self.live_order_comment.text().strip() or "HammerDashboard")[:31],
             fallback_to_market_on_limit_fail=self.live_fallback_market.isChecked(),
+            pending_order_max_bars=pending_max_bars,
             max_entry_deviation_points=_f("live_max_entry_deviation", 200.0),
             limit_offset_from_market=self.live_limit_offset_from_market.isChecked(),
             telegram_enabled=self.live_telegram_enabled.isChecked() or bool(

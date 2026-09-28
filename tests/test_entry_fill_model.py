@@ -48,7 +48,7 @@ def test_limit_never_touched_is_not_filled():
 
 def test_sell_limit_mirrors_buy_limit():
     assert _fill(SELL, 104.0, 105.0, 101.0, 102.0, [(102, 104.5, 101.5, 103)]) == (0, 104.0, ENTRY_FILL_LIMIT, True)
-    assert _fill(SELL, 104.0, 105.0, 101.0, 102.0, [(102, 103, 101, 102.5), (104.3, 104.6, 103, 103.5)]) == (
+    assert _fill(SELL, 104.0, 105.0, 101.0, 102.0, [(102, 103, 101.5, 102.5), (104.3, 104.6, 103, 103.5)]) == (
         1, 104.3, ENTRY_FILL_LIMIT, False,
     )
 
@@ -82,8 +82,18 @@ def test_sell_stop_mirrors_buy_stop():
 def test_fill_search_respects_max_bars():
     arr = np.array([(102, 104, 101, 103)] * 5 + [(102, 103, 99, 100)], dtype=float)
     kw = dict(highs=arr[:, 1], lows=arr[:, 2], opens=arr[:, 0], start_idx=0)
-    assert find_entry_fill(BUY, 100.0, 99.0, 103.0, 102.0, max_bars=5, **kw) is None
-    assert find_entry_fill(BUY, 100.0, 99.0, 103.0, 102.0, max_bars=6, **kw) == (5, 100.0, ENTRY_FILL_LIMIT, True)
+    assert find_entry_fill(BUY, 100.0, 99.0, 105.0, 102.0, max_bars=5, **kw) is None
+    assert find_entry_fill(BUY, 100.0, 99.0, 105.0, 102.0, max_bars=6, **kw) == (5, 100.0, ENTRY_FILL_LIMIT, True)
+
+
+def test_limit_cancelled_once_target_trades_before_the_fill():
+    # BUY limit 100 / SL 99 / TP 103 placed at 102: bar 0 reaches TP unfilled → cancelled
+    assert _fill(BUY, 100.0, 99.0, 103.0, 102.0, [(102, 103.5, 101, 102.5), (102, 102.5, 99.5, 100)]) is None
+    # A bar opening at/through TP before the fill → cancelled
+    assert _fill(BUY, 100.0, 99.0, 103.0, 102.0, [(102, 102.5, 101, 101.5), (103.5, 104, 99.5, 100)]) is None
+    assert _fill(SELL, 104.0, 105.0, 101.0, 102.0, [(102, 102.5, 100.5, 101), (102, 104.5, 101.5, 104)]) is None
+    # Fill and TP on the same bar: the fill stands (the resolver handles that bar)
+    assert _fill(BUY, 100.0, 99.0, 103.0, 102.0, [(102, 103.5, 99.5, 103)]) == (0, 100.0, ENTRY_FILL_LIMIT, True)
 
 
 # ---- first bar of a stop fill ---------------------------------------------
