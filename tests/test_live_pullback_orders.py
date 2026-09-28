@@ -86,8 +86,8 @@ def _pullback_engine(broker, order_mode: str, **cfg_extra) -> LiveTradingEngine:
     return engine
 
 
-def test_resolve_live_order_market_mode_uses_market_on_pullback():
-    """Order type Market → instant market even when the signal is a pullback wait."""
+def test_resolve_live_order_market_mode_still_waits_for_the_pullback():
+    """Order type Market does not skip the pullback — the order rests at the pullback price."""
     broker = MagicMock()
     broker.get_tick_prices.return_value = (4009.0, 4010.0)
     broker.symbol_point.return_value = 0.01
@@ -108,11 +108,11 @@ def test_resolve_live_order_market_mode_uses_market_on_pullback():
     resolved = engine._resolve_live_order(sig, "XAUUSD")
     assert resolved is not None
     mode, limit_px, sl, tp, exec_entry = resolved
-    assert mode == "market"
-    assert limit_px is None
+    assert mode == "limit_entry"
+    assert limit_px == 4006.5
     assert sl == 4000.0
     assert tp == 4030.0
-    assert exec_entry == 4010.0
+    assert exec_entry == 4006.5
 
 
 def test_resolve_live_order_limit_mode_keeps_pullback_limit():
@@ -372,6 +372,20 @@ def test_fill_that_overlaps_an_open_position_is_closed_and_first_fill_kept():
     assert [e for e, _ in engine.events] == ["AUTO_CLOSE"]
 
 
+def test_pullback_fill_is_reported_at_the_pullback_price_with_the_spread_difference():
+    broker = MagicMock()
+    broker.list_pending_orders_for_magic.return_value = []
+    broker.position_for_order.return_value = _pos(111, 4006.3, 1000)
+    engine = _manager_engine(broker, open_count=1)
+    engine._pending_limits[11] = _info(signal=object(), pullback=True)
+    engine._manage_pending_orders("XAUUSD", [], None)
+    [(event, kw)] = engine.events
+    assert event == "PULLBACK_FILLED"
+    assert kw["entry_price"] == 4006.5 and kw["reason"] == "Entered at pullback price 4006.50"
+    assert "MT5 fill 4006.30" in kw["mt5_message"] and "better by 0.20" in kw["mt5_message"]
+    assert engine.tracked == [111]
+
+
 def test_fill_that_gaps_past_max_sl_is_closed_and_failed_close_retried():
     broker = MagicMock()
     broker.list_pending_orders_for_magic.return_value = []
@@ -494,8 +508,14 @@ def test_broker_stop_order_rejects_price_on_wrong_side_of_market():
 def test_telegram_sends_pending_cancel_and_auto_close_events():
     from notification import telegram
 
-    for event in ("ORDER_CANCEL", "AUTO_CLOSE", "AUTO_CLOSE_FAIL"):
+    for event in ("ORDER_CANCEL", "AUTO_CLOSE", "AUTO_CLOSE_FAIL", "PULLBACK_FILLED", "ENTRY_FILLED"):
         assert event in telegram.ORDER_EVENTS and event in telegram.EVENT_TITLES
+    card = telegram.format_order_alert(
+        "PULLBACK_FILLED", symbol="XAUUSD", timeframe="3m", pattern="Hammer with candle 35%",
+        direction="SELL", volume=0.1, entry_price=4156.80, stop_loss=4159.01, target=4145.34,
+        mt5_message="MT5 fill 4156.78 (worse by 0.02 — spread / bid-ask)",
+    )
+    assert "ENTERED AT PULLBACK PRICE" in card and "4156.8" in card and "spread" in card
 
 
 def _rule_sig(hammer: logic.Candle, entry: logic.Candle, rule: logic.EntryRule) -> logic.TradeSignal:

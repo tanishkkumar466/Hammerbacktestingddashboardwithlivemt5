@@ -64,12 +64,18 @@ def test_doji_single_row():
 
 # ---------------------------------------------------------------- when the warning fires
 
-@pytest.mark.parametrize("name", [HAMMER, HWC, HWC35])
+@pytest.mark.parametrize("name", [HAMMER, HWC])
 def test_market_ignores_offset_and_warns(name):
     ptype, cfg = _strategy(name, entry_offset=1.5)
     msg = entry_offset_ignored_warning(cfg, ptype, "market")
     assert "Entry Offset" in msg and "$+1.5" in msg
     assert "'Market'" in msg and "Limit — at strategy entry price" in msg
+
+
+def test_hwc35_pullback_uses_offset_even_with_market_order_type():
+    ptype, cfg = _strategy(HWC35, entry_offset=1.5)
+    assert float(cfg.entry_pullback_pct or 0) > 0
+    assert entry_offset_ignored_warning(cfg, ptype, "market") == ""
 
 
 @pytest.mark.parametrize("name", [HAMMER, HWC, HWC35])
@@ -185,11 +191,11 @@ def test_live_zero_offset_never_warns():
         assert _warned(eng) == []
 
 
-def test_live_hwc35_market_logs_offset_not_applied_limit_does_not():
+def test_live_hwc35_waits_at_pullback_price_for_every_order_type():
     ptype, cfg = _strategy(HWC35, entry_offset=0.3)
     eng = _engine("market", cfg, pattern_type=ptype)
-    mode, *_rest = eng._resolve_live_order(_buy_sig(2648.0, await_limit_fill=True), "XAUUSD")
-    assert mode == "market" and len(_warned(eng)) == 1
+    mode, limit_px, *_rest = eng._resolve_live_order(_buy_sig(2648.0, await_limit_fill=True), "XAUUSD")
+    assert mode == "limit_entry" and limit_px == pytest.approx(2648.0) and _warned(eng) == []
     eng = _engine("limit_entry", cfg, pattern_type=ptype)
     mode, *_rest = eng._resolve_live_order(_buy_sig(2648.0, await_limit_fill=True), "XAUUSD")
     assert mode == "limit_entry" and _warned(eng) == []

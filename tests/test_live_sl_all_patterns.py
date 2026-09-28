@@ -243,7 +243,7 @@ def test_hwc35_pullback_keeps_sl_absolute_on_market():
     assert sig.await_limit_fill
     assert abs(sig.stop_loss - (signal.low - flat)) < 1e-9
 
-    # Market order type on a pullback signal — SL must stay absolute.
+    # Market order type on a pullback signal still rests at the pullback — SL stays absolute.
     broker = MagicMock()
     broker.get_tick_prices.return_value = (101.9, 102.0)
     broker.symbol_point.return_value = 0.01
@@ -256,6 +256,6 @@ def test_hwc35_pullback_keeps_sl_absolute_on_market():
             sl_buffer_flat=flat,
         ),
     )
-    mode, _lp, order_sl, _tp, _exec = eng._resolve_live_order(sig, "XAUUSD")
-    assert mode == "market"
+    mode, lp, order_sl, _tp, _exec = eng._resolve_live_order(sig, "XAUUSD")
+    assert mode == "limit_entry" and abs(lp - float(sig.entry_price)) < 1e-9
     assert abs(order_sl - float(sig.stop_loss)) < 1e-9

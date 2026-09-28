@@ -462,7 +462,8 @@ def parity_warnings(cfg: "LiveRunConfig") -> List[str]:
         notes.append(
             "Order type Market: entries fill at ask/bid now with SL/TP re-anchored to the fill; "
             "the backtest fills limit/stop entries only when price reaches the strategy entry. "
-            "Use 'At strategy entry price' to match the backtest."
+            "Use 'At strategy entry price' to match the backtest. "
+            "Pullback entries (Hammer with candle 35%) always wait at the pullback price."
         )
     elif mode == "limit_offset":
         notes.append(
@@ -1302,15 +1303,37 @@ class LiveTradingEngine:
                     f"exceeds max SL {float(max_sl):g}"
                 )
             if why is None:
-                self.log(
-                    f"[ORDER] Pending {info.get('kind', 'limit')} #{ticket} filled @ {fill_px:.2f} "
-                    f"→ position #{pos['ticket']}."
-                )
+                self._announce_fill(ticket, pos, info)
                 sig = info.get("signal")
                 if sig is not None:
                     self._track_open_position(sig, volume=float(pos["volume"]), ticket=int(pos["ticket"]))
                 continue
             self._auto_close(int(pos["ticket"]), float(pos["volume"]), fill_px, info, why)
+
+    def _announce_fill(self, ticket: int, pos: Dict[str, Any], info: Dict[str, Any]) -> None:
+        """Entry is reported at the strategy price; the MT5 fill difference is spread / bid-ask."""
+        entry = float(info["entry"])
+        fill_px = float(pos["price_open"])
+        is_buy = info["direction"] == logic.TradeDirection.BUY
+        # Positive = better than the order price for this side.
+        edge = (entry - fill_px) if is_buy else (fill_px - entry)
+        what = "pullback price" if info.get("pullback") else "entry price"
+        fill_note = (
+            f"MT5 fill {fill_px:.2f} ({'better' if edge > 0 else 'worse'} by {abs(edge):.2f} — spread / bid-ask)"
+            if abs(edge) > 1e-9 else f"MT5 fill {fill_px:.2f}"
+        )
+        self.log(
+            f"[ORDER] ENTERED at {what} {entry:.2f} — pending {info.get('kind', 'limit')} #{ticket} "
+            f"→ position #{pos['ticket']}; {fill_note}. SL {float(info['sl']):.2f} · TP {float(info['target']):.2f}."
+        )
+        self._record_trade_event(
+            "PULLBACK_FILLED" if info.get("pullback") else "ENTRY_FILLED",
+            info.get("signal"), volume=float(pos["volume"]), dry_run=False,
+            mt5_order_id=int(pos["ticket"]), mt5_message=fill_note, reason=f"Entered at {what} {entry:.2f}",
+            order_mode="stop_entry" if info.get("kind") == "stop" else "limit_entry",
+            entry_price=entry, stop_loss=float(info["sl"]), target=float(info["target"]),
+            direction_hint=info["direction"].value,
+        )
 
     def _auto_close(self, pos_ticket: int, volume: float, fill_px: float, info: Dict[str, Any], why: str) -> None:
         cfg = self.live_config
@@ -1866,7 +1889,7 @@ class LiveTradingEngine:
         exec_entry is the price used for the order (market ask/bid or pending price) —
         journal/Telegram must log this, not a mismatched strategy entry.
 
-        Pullback: Order type Market → ask/bid; Limit → pending at pullback entry.
+        Pullback: always a pending limit at the pullback entry, whatever the Order type.
         Flat SL buffer only affects stop_loss in the signal — never entry.
         """
         cfg = self.live_config
@@ -1904,16 +1927,13 @@ class LiveTradingEngine:
                 except (TypeError, ValueError):
                     pass
 
-            if order_mode == "market":
-                sl, tp = reanchor_sl_tp_to_fill(sig, market)
+            # Every Order type waits for the pullback: entering at market would skip the
+            # pullback % entirely and trade a different entry / stop distance than the backtest.
+            if order_mode != "limit_entry":
                 self.log(
-                    f"[LIVE] Pullback signal + Order type Market → MARKET @ {side} "
-                    f"{market:.2f} (pullback level was {strat_entry:.2f}; "
-                    f"SL={sl:.2f} TP={tp:.2f} absolute — candle extreme ± buffer)."
+                    f"[LIVE] Pullback entry: Order type '{order_mode}' does not apply — "
+                    f"the order waits at the pullback price {strat_entry:.2f} (same as the backtest)."
                 )
-                self._log_entry_offset_not_used(entry_offset_abs, "Order type Market fills at ask/bid")
-                return "market", None, sl, tp, market
-
             sl, tp = reanchor_sl_tp_to_fill(sig, strat_entry)
             action, why = placement_action("limit", sig.direction, strat_entry, sl, tp, bid, ask)
             if action == "skip":
@@ -2278,7 +2298,11 @@ class LiveTradingEngine:
         at_max_positions = open_count >= cfg.max_open_positions
         # Resting entries are not skipped here: the backtest only skips a fill that
         # overlaps an open trade, so they are held in the app until the slot frees.
-        if at_max_positions and (cfg.order_mode or "market").strip().lower() == "market":
+        if (
+            at_max_positions
+            and (cfg.order_mode or "market").strip().lower() == "market"
+            and not getattr(sig, "await_limit_fill", False)
+        ):
             why = f"Max open positions ({cfg.max_open_positions}) — skip."
             self.log(f"[LIVE] {why}")
             self._record_skip("SKIP_MAX_POS", why, sig)
@@ -2453,6 +2477,7 @@ class LiveTradingEngine:
                 "held": False,
                 "held_since": None,
                 "counted": True,
+                "pullback": bool(getattr(sig, "await_limit_fill", False)),
             }
         if at_max_positions:
             if pending_info is None:

@@ -39,6 +39,12 @@ EVENT_HELP = {
     "SKIP_DUP": "Already traded this signal candle.",
     "SKIP_MAX_POS": "Max open positions reached for this slot.",
     "INDICATOR_BLOCK": "Pattern found but an indicator filter blocked it.",
+    "PULLBACK_FILLED": "Pending pullback limit filled — entered at the pullback price (MT5 fill shown with the spread difference).",
+    "ENTRY_FILLED": "Pending entry order filled at the strategy entry price.",
+    "ORDER_CANCEL": "Pending order cancelled (target/stop traded first, expired, or entry traded while another position was open).",
+    "AUTO_CLOSE": "Position closed by the app (overlapping fill or gap past max SL — the backtest would not keep it).",
+    "AUTO_CLOSE_FAIL": "App tried to close the position but MT5 refused — check MT5.",
+    "HELD": "Resting entry held in the app while another position is open.",
 }
 
 _RULE_SOURCE = {
@@ -169,6 +175,11 @@ def entry_offset_ignored_warning(
     """
     mode = (order_mode or "market").strip().lower()
     if mode not in _ORDER_MODE_TEXT:
+        return ""
+    # Pullback entries always rest at the pullback price (built from entry + offset).
+    if hammer_context_logic.is_35_pattern_type(pattern_type) and float(
+        getattr(strategy_config, "entry_pullback_pct", 0.0) or 0.0
+    ) > 0:
         return ""
     if mode == "limit_offset":
         if not limit_offset_from_market or hammer_context_logic.is_35_pattern_type(pattern_type):
@@ -633,7 +644,16 @@ _STATUS = {
     "SKIP_DUP": "Skipped (already traded)",
     "SIGNAL": "Signal only",
     "EXIT": "Closed",
+    "AUTO_CLOSE": "Closed by app (backtest rule)",
+    "AUTO_CLOSE_FAIL": "App could not close — check MT5",
+    "ORDER_CANCEL": "Pending order cancelled",
+    "PULLBACK_FILLED": "Open (entered at pullback price)",
+    "ENTRY_FILLED": "Open (entered at entry price)",
+    "HELD": "Held (waiting for a free slot)",
 }
+
+# Later lifecycle rows decide the status over ORDER (a pending order that filled / was cancelled).
+_AFTER_ORDER = ("AUTO_CLOSE", "AUTO_CLOSE_FAIL", "ORDER_CANCEL", "PULLBACK_FILLED", "ENTRY_FILLED", "HELD")
 
 
 def trade_problem_text(rows: List[Dict[str, str]]) -> str:
@@ -679,9 +699,13 @@ def trade_summaries(rows: List[Dict[str, str]]) -> List[Dict[str, Any]]:
         primary = next((by_event[e] for e in _PRIMARY_ORDER if e in by_event), grp[0])
         exit_row = by_event.get("EXIT")
         order_row = by_event.get("ORDER")
-        status = _STATUS["EXIT"] if exit_row else _STATUS.get(
-            (primary.get("event") or "").upper(), primary.get("event", "")
-        )
+        after_order = next((e for e in _AFTER_ORDER if e in by_event), None)
+        if exit_row:
+            status = _STATUS["EXIT"]
+        elif after_order:
+            status = _STATUS[after_order]
+        else:
+            status = _STATUS.get((primary.get("event") or "").upper(), primary.get("event", ""))
         levels = order_row or primary
         out.append({
             "Signal candle": primary.get("signal_bar_time", ""),

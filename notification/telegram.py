@@ -29,6 +29,8 @@ ORDER_EVENTS: FrozenSet[str] = frozenset({
     "ORDER_CANCEL",
     "AUTO_CLOSE",
     "AUTO_CLOSE_FAIL",
+    "PULLBACK_FILLED",
+    "ENTRY_FILLED",
 })
 
 EVENT_TITLES = {
@@ -40,6 +42,8 @@ EVENT_TITLES = {
     "ORDER_CANCEL": "PENDING ORDER CANCELLED",
     "AUTO_CLOSE": "POSITION CLOSED BY APP",
     "AUTO_CLOSE_FAIL": "COULD NOT CLOSE POSITION — CHECK MT5 NOW",
+    "PULLBACK_FILLED": "ENTERED AT PULLBACK PRICE",
+    "ENTRY_FILLED": "ENTERED AT ENTRY PRICE",
 }
 
 DEFAULT_MAX_RETRIES = 3
@@ -298,6 +302,8 @@ def format_order_alert(
         lines.append(f"{e(EVENT_TITLES.get(event, event))} · {lane}")
     if event in ("ORDER_FAIL", "SAFETY_BLOCK", "ORDER_CANCEL", "AUTO_CLOSE", "AUTO_CLOSE_FAIL") and reason:
         lines.append(f"Reason: <b>{e(reason)}</b>")
+    elif event in ("PULLBACK_FILLED", "ENTRY_FILLED") and reason:
+        lines.append(e(reason))
 
     # ---- main levels (bold) ----
     lines.append(_SEPARATOR)

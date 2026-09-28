@@ -121,12 +121,12 @@ def _resolve_with(start, sig_kwargs):
 PULLBACK_SIG = dict(await_limit_fill=True, signal_entry_price=1997.7, entry_pullback_pct=35.0)
 
 
-def test_hwc35_market_order_enters_at_ask_with_candle_sl_kept():
+def test_hwc35_market_order_type_still_waits_at_the_pullback_price():
     acc = _account()
     start = _start(acc, _binding(acc, HWC35))
     mode, limit_price, sl, tp, exec_entry = _resolve_with(start, PULLBACK_SIG)
-    assert mode == "market" and limit_price is None
-    assert exec_entry == pytest.approx(2001.2)  # ask
+    assert mode == "limit_entry" and limit_price == pytest.approx(1995.0)
+    assert exec_entry == pytest.approx(1995.0)
     assert sl == pytest.approx(1990.0)  # candle extreme ± buffer, not slid
 
 
