@@ -632,6 +632,17 @@ def app_rows(bcfg):
     return out
 
 
+def warmup_bars(stack) -> int:
+    n = 1000
+    if stack.rsi.enabled:
+        n = max(n, 60 * int(stack.rsi.period))
+    if stack.supertrend.enabled:
+        n = max(n, 60 * int(stack.supertrend.atr_period))
+    if stack.rolling_vwap.enabled:
+        n = max(n, 1000 + int(stack.rolling_vwap.period))
+    return n
+
+
 def ref_rows(bcfg):
     import backtest as bt  # only for the folder → label map and data root resolution
     pt = bcfg.pattern_type
@@ -642,8 +653,14 @@ def ref_rows(bcfg):
             "15min": "15m", "30min": "30m", "1hour": "1h",
         }.get(tf, tf)
         root, sym = bt.resolve_symbol_data_root(bcfg.data_root, bcfg.symbol, preferred="spot")
-        bars = read_bars(root, sym, tf, bcfg.start_date, bcfg.end_date)
-        if len(bars) < 3:
+        bars = read_bars(root, sym, tf, None, bcfg.end_date)
+        start = bcfg.start_date
+        if start is not None:
+            # Spec: 1000 warm-up bars before start (60x the period for RSI / SuperTrend,
+            # +period for rolling VWAP); signals before start are not trades.
+            first = next((k for k, b in enumerate(bars) if b.t >= start), len(bars))
+            bars = bars[max(0, first - warmup_bars(bcfg.indicator_stack)):]
+        if sum(1 for b in bars if start is None or b.t >= start) < 3:
             continue
         cfg = bcfg.strategy_config
         if pt == "doji":
@@ -656,6 +673,8 @@ def ref_rows(bcfg):
             sigs = hwc_signals(bars, cfg, label, 0.0)
         else:
             sigs = hammer_signals(bars, cfg, label)
+        if start is not None:
+            sigs = [s for s in sigs if bars[s.i].t >= start]
         indicator_filter(bars, sigs, bcfg.indicator_stack)
         _rr, max_sl = rr_and_max(cfg.timeframe_settings, label)
         for r in simulate(bars, sigs, bcfg, max_sl if cfg.enable_risk_limit else None):

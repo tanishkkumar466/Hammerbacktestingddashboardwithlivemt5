@@ -17810,11 +17810,7 @@ class TradeInspectDialog(QDialog):
         if isinstance(entry_time, str):
             entry_time = datetime.fromisoformat(entry_time.replace("Z", ""))
 
-        df = backtest.load_candles_df(
-            cfg.data_root, cfg.symbol, tf_folder,
-            getattr(cfg, "start_date", None), getattr(cfg, "end_date", None),
-            preferred=backtest.market_preferred_for_config(cfg),
-        )
+        df, _ = backtest.load_candles_with_warmup(cfg, tf_folder)
         self._candles_df = df
         if df.height == 0:
             ax.text(0.5, 0.5, f"No candles for {cfg.symbol}/{tf_folder}", ha="center", va="center")

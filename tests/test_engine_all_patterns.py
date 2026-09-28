@@ -327,3 +327,52 @@ def _fingerprint(ledger):
 def test_same_input_twice_gives_identical_output(pattern):
     runs = [_fingerprint(_run(pattern, _SAME_BAR, [(BUY, 1), (BUY, 3), (BUY, 4)])[0]) for _ in range(2)]
     assert runs[0] == runs[1]
+
+
+# --------------------------------------------------------------------------- start date
+
+def _write_random_walk(root, n=2400, seed=7):
+    import random
+    rnd = random.Random(seed)
+    folder = root / "XAUUSD" / "1hour" / "2024"
+    folder.mkdir(parents=True)
+    t, px = datetime(2024, 1, 1), 2000.0
+    lines = ["datetime,open,high,low,close,volume"]
+    for _ in range(n):
+        o = px
+        c = round(o + rnd.gauss(0, 2.0), 2)
+        h = round(max(o, c) + abs(rnd.gauss(0, 1.5)), 2)
+        l = round(min(o, c) - abs(rnd.gauss(0, 1.5)), 2)
+        lines.append(f"{t:%Y-%m-%d %H:%M:%S},{o},{h},{l},{c},{rnd.randint(50, 500)}")
+        t, px = t + timedelta(hours=1), c
+    (folder / "XAUUSD_1hour_2024.csv").write_text("\n".join(lines) + "\n")
+
+
+@pytest.mark.parametrize("indicators", [False, True])
+@pytest.mark.parametrize("pattern", PATTERNS)
+def test_a_days_trades_do_not_depend_on_how_much_earlier_history_the_run_starts_with(
+        tmp_path, pattern, indicators):
+    _write_random_walk(tmp_path)
+    day = datetime(2024, 3, 20)
+    runs = []
+    for start in (day, day - timedelta(days=7), day - timedelta(days=45)):
+        cfg = _cfg(pattern, overlap=True)
+        cfg.data_root = str(tmp_path)
+        cfg.start_date, cfg.end_date = start, day + timedelta(days=5)
+        if indicators:
+            cfg.indicator_stack.rsi.enabled = True
+            cfg.indicator_stack.rsi.period = 7
+            cfg.indicator_stack.rsi.buy_above, cfg.indicator_stack.rsi.sell_below = 47.0, 53.0
+            cfg.indicator_stack.rolling_vwap.enabled = True
+        ledger, ignored = bt.run_full_backtest(cfg)
+        assert all(t.signal.hammer_candle.timestamp >= start for t in ledger)
+        assert all(s.hammer_candle.timestamp >= start for s in ignored)
+        rows = sorted(
+            (t.signal.hammer_candle.timestamp, t.signal.direction.value, float(t.signal.entry_price),
+             float(t.signal.stop_loss), float(t.signal.target), tuple(t.outcomes[m] for m in ExitModel))
+            for t in ledger if t.signal.hammer_candle.timestamp >= day)
+        dropped = sorted((s.hammer_candle.timestamp, s.direction.value, s.ignore_reason)
+                         for s in ignored if s.hammer_candle.timestamp >= day)
+        runs.append((rows, dropped))
+    assert runs[0][0] or runs[0][1], "no signals in the compared window"
+    assert runs[0] == runs[1] == runs[2]

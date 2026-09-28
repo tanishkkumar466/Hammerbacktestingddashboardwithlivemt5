@@ -617,6 +617,44 @@ def load_candles_df(
     return combined
 
 
+WARMUP_MIN_BARS = 1000
+
+
+def warmup_bars_for(config: "BacktestConfig") -> int:
+    """
+    Candles loaded before start_date. Pattern look-back and indicators are then fully
+    formed on the first bar of the range, so a date's signals never depend on how much
+    earlier history the run starts with. Wilder smoothing (RSI, SuperTrend ATR) forgets
+    its seed below float precision after ~40x its period.
+    """
+    stack = getattr(config, "indicator_stack", None)
+    n = WARMUP_MIN_BARS
+    try:
+        if stack.rsi.enabled:
+            n = max(n, 60 * int(stack.rsi.period))
+        if stack.supertrend.enabled:
+            n = max(n, 60 * int(stack.supertrend.atr_period))
+        if stack.rolling_vwap.enabled:
+            n = max(n, WARMUP_MIN_BARS + int(stack.rolling_vwap.period))
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return n
+
+
+def load_candles_with_warmup(config: "BacktestConfig", timeframe_folder: str) -> Tuple[pl.DataFrame, int]:
+    """Run candles plus warmup_bars_for(config) bars before start_date.
+    Returns (df, index of the first bar at/after start_date)."""
+    df = load_candles_df(
+        config.data_root, config.symbol, timeframe_folder, None, config.end_date,
+        preferred=market_preferred_for_config(config),
+    )
+    if config.start_date is None or df.height == 0:
+        return df, 0
+    first = int(df["datetime"].search_sorted(config.start_date, side="left"))
+    cut = max(0, first - warmup_bars_for(config))
+    return df.slice(cut), first - cut
+
+
 def df_to_candles(df: pl.DataFrame) -> List["logic.Candle"]:
     """
     Converts a Polars DataFrame into the list[logic.Candle] that
@@ -1201,17 +1239,13 @@ def simulate_timeframe_outcomes(
             logic_label = logic_label_for_folder(timeframe_folder)
         except Exception:
             logic_label = timeframe_folder
-    preferred = market_preferred_for_config(config)
+    # Warm-up bars before start_date feed pattern look-back and indicators only;
+    # signals whose signal candle is before start_date are dropped below.
+    df, first_idx = load_candles_with_warmup(config, timeframe_folder)
 
-    df = load_candles_df(
-        config.data_root, config.symbol, timeframe_folder,
-        config.start_date, config.end_date,
-        preferred=preferred,
-    )
-
-    if df.height < 3:
+    if df.height - first_idx < 3:
         print(f"[SKIP] {timeframe_folder}: not enough candle data "
-              f"({df.height} candles found).")
+              f"({df.height - first_idx} candles found).")
         empty = {m: [] for m in ALL_EXIT_MODELS}
         return empty, []
 
@@ -1253,6 +1287,8 @@ def simulate_timeframe_outcomes(
         all_signals = logic.run_strategy(
             candles, timeframe=logic_label, config=config.strategy_config,
         )
+    if config.start_date is not None:
+        all_signals = [s for s in all_signals if s.hammer_candle.timestamp >= config.start_date]
 
     if config.indicator_stack.enabled_indicator_ids():
         all_signals = apply_indicator_filters(all_signals, df, config.indicator_stack)
