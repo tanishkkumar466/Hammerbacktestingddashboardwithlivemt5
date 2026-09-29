@@ -115,3 +115,56 @@ def csv_files_for_timeframe(symbol_dir: str, timeframe_folder: str) -> List[str]
 def timeframes_with_data(symbol_dir: str) -> List[str]:
     """Timeframe folders under a symbol folder that contain at least one CSV."""
     return [tf for tf in _subdirs(symbol_dir) if csv_files_for_timeframe(symbol_dir, tf)]
+
+
+def symbols_with_data(root: str) -> List[dict]:
+    """
+    Symbols that hold CSVs in one account folder (or legacy data/), in the order the
+    backtest looks them up: spot/<SYM>, <SYM>, futures/<SYM>. One entry per symbol and
+    market: {"symbol", "market", "symbol_dir", "timeframes", "updated", "server", "also_in"}.
+    also_in lists other folders holding the same symbol and market (a copy the backtest
+    does not read while symbol_dir has that timeframe).
+    """
+    out: List[dict] = []
+    by_key: dict = {}
+    places = (("spot", os.path.join(root, "spot")), ("spot", root), ("futures", os.path.join(root, "futures")))
+    for market, parent in places:
+        for name in _subdirs(parent):
+            if parent == root and name.lower() in MARKET_DIRS:
+                continue
+            symbol_dir = os.path.join(parent, name)
+            tfs = timeframes_with_data(symbol_dir)
+            if not tfs:
+                continue
+            key = (market, symbol_key(name))
+            if key in by_key:
+                by_key[key]["also_in"].append(symbol_dir)
+                continue
+            stamp = read_source_stamp(symbol_dir)
+            entry = {
+                "symbol": name, "market": market, "symbol_dir": symbol_dir, "timeframes": tfs,
+                "updated": str(stamp.get("updated") or ""), "server": str(stamp.get("server") or ""),
+                "also_in": [],
+            }
+            by_key[key] = entry
+            out.append(entry)
+    return out
+
+
+def missing_for_slots(inventory: List[dict], wanted: Iterable[tuple]) -> List[dict]:
+    """
+    wanted: (slot_name, symbol, timeframe_folder) for each Live slot of the account.
+    Returns the ones with no CSVs on disk: {"slot", "symbol", "timeframe", "reason"}
+    where reason is "symbol not fetched" or "timeframe not fetched".
+    """
+    missing = []
+    for slot_name, symbol, tf in wanted:
+        hits = [e for e in inventory if symbol_key(e["symbol"]) == symbol_key(symbol)]
+        if not hits:
+            reason = "symbol not fetched"
+        elif not any(tf in e["timeframes"] for e in hits):
+            reason = "timeframe not fetched"
+        else:
+            continue
+        missing.append({"slot": slot_name, "symbol": symbol, "timeframe": tf, "reason": reason})
+    return missing

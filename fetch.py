@@ -250,14 +250,6 @@ def monthly_csv_path(symbol: str, timeframe_label: str, year: int, month: int,
     return os.path.join(folder, filename)
 
 
-def full_history_csv_path(symbol: str, timeframe_label: str,
-                          output_root: Optional[str] = None) -> str:
-    folder = os.path.join(_root(output_root), symbol, timeframe_label)
-    ensure_dir(folder)
-    filename = f"{symbol}_{timeframe_label}_FULL.csv"
-    return os.path.join(folder, filename)
-
-
 # ============================================================================
 # SECTION 3: DATE-RANGE CHUNKING
 # ============================================================================
@@ -703,16 +695,17 @@ def write_csv(filepath: str, candles: List[dict]) -> None:
     os.replace(tmp, filepath)
 
 
-def append_to_full_history(filepath: str, candles: List[dict]) -> None:
-    file_exists = os.path.exists(filepath)
-    with open(filepath, "a", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
-        if not file_exists:
-            writer.writeheader()
-        for c in candles:
-            row = dict(c)
-            row["datetime"] = c["datetime"].strftime("%Y-%m-%d %H:%M:%S")
-            writer.writerow(row)
+def remove_full_copy(symbol: str, timeframe_label: str, output_root: Optional[str] = None) -> Optional[str]:
+    """
+    Delete <symbol>_<tf>_FULL.csv (all candles again in one file, written by older builds)
+    once monthly CSVs hold the timeframe — the backtest reads the monthly files, so the
+    FULL file is only a second, possibly stale copy. Returns the removed path.
+    """
+    path = os.path.join(_root(output_root), symbol, timeframe_label, f"{symbol}_{timeframe_label}_FULL.csv")
+    if os.path.isfile(path) and list_monthly_csv_files(symbol, timeframe_label, output_root):
+        os.remove(path)
+        return path
+    return None
 
 
 def read_csv_candles(filepath: str) -> List[dict]:
@@ -1085,8 +1078,8 @@ def fetch_and_save(mt5, symbol: str, timeframe_label: str, mt5_timeframe_name: s
     """
     Fetches + saves one symbol+timeframe across the date range.
 
-    update_existing=True: merge into existing monthly CSVs (do not wipe FULL),
-    and only fetch from `start` (typically the last stored bar) through `end`.
+    update_existing=True: merge into existing monthly CSVs and only fetch from
+    `start` (typically the last stored bar) through `end`.
     symbol is the MT5 name; disk_symbol the folder / file name (default: symbol).
     live_tail=True: the range runs up to now, so the bar still forming is not saved.
     """
@@ -1099,13 +1092,6 @@ def fetch_and_save(mt5, symbol: str, timeframe_label: str, mt5_timeframe_name: s
 
     if not use_mock and mt5 is not None and not history_warmed:
         warmup_mt5_history(mt5, mt5_symbol, mt5_timeframe_name, log=_log, api_lock=api_lock)
-
-    full_path = full_history_csv_path(symbol, timeframe_label, output_root=output_root)
-
-    if not update_existing and os.path.exists(full_path):
-        os.remove(full_path)
-
-    full_tip = _last_csv_datetime(full_path) if update_existing else None
 
     if CHUNK_BY == "month":
         chunks = list(iter_month_chunks(start, end))
@@ -1175,16 +1161,6 @@ def fetch_and_save(mt5, symbol: str, timeframe_label: str, mt5_timeframe_name: s
         written = write_or_merge_monthly(out_path, candles, merge=update_existing)
         new_rows = max(0, written - before) if update_existing else len(candles)
 
-        if update_existing and full_tip is not None:
-            to_append = [c for c in candles if c["datetime"] > full_tip]
-        else:
-            to_append = candles
-        if to_append:
-            append_to_full_history(full_path, to_append)
-            tip_candidate = max(c["datetime"] for c in to_append)
-            if full_tip is None or tip_candidate > full_tip:
-                full_tip = tip_candidate
-
         if len(quality_sample) < QUALITY_SAMPLE_MAX:
             room = QUALITY_SAMPLE_MAX - len(quality_sample)
             quality_sample.extend(candles[:room])
@@ -1207,6 +1183,11 @@ def fetch_and_save(mt5, symbol: str, timeframe_label: str, mt5_timeframe_name: s
             f"  [{symbol} | {timeframe_label}] not saved: bar {dropped_forming} is still forming "
             "(the next Fetch picks it up once it has closed)"
         )
+
+    removed = remove_full_copy(symbol, timeframe_label, output_root=output_root)
+    if removed:
+        _log(f"  [{symbol} | {timeframe_label}] removed {os.path.basename(removed)} "
+             "(a second copy of the monthly files; the backtest reads the monthly files)")
 
     quality = check_data_quality(timeframe_label, quality_sample)
 
@@ -1545,12 +1526,8 @@ def run_fetch_job(
                 verify = data_quality.verify_timeframe(symbol_dir, timeframe_label)
                 result["verify"] = data_quality.to_json(verify)
                 _log(f"  [VERIFY] {disk_symbol} " + data_quality.summary_line(verify))
-                warnings = data_quality.warning_lines(verify, since=tf_start.replace(tzinfo=None))
-                for line in warnings:
-                    _log(f"  {line}")
                 if not verify["ok"]:
                     verify_problems += 1
-                result["verify_warnings"] = warnings
                 stamp_tfs[timeframe_label] = {
                     "last_fetch": datetime.now().isoformat(timespec="seconds"),
                     "login": source.get("login", 0),
@@ -1572,8 +1549,8 @@ def run_fetch_job(
     _log(f"DONE. Candles written this run: {grand}")
     if verify_problems:
         _log(
-            f"[WARN] {verify_problems} timeframe(s) failed the file check above "
-            "(duplicates / bad rows / wrong month / impossible OHLC). Run 'Full re-fetch' for them."
+            f"File check: {verify_problems} timeframe(s) above have duplicates / bad rows / wrong month / "
+            "impossible OHLC — 'Full re-fetch' rewrites them."
         )
     if grand == 0 and up_to_date_count > 0:
         _log(

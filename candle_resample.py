@@ -200,7 +200,7 @@ def write_resampled_folder(
     log: Optional[LogFn] = None,
 ) -> Tuple[str, int]:
     """
-    Resample and write monthly + FULL CSVs under <market_root>/<symbol>/<Nmin>/.
+    Resample and write monthly CSVs under <market_root>/<symbol>/<Nmin>/.
     Returns (folder_name, bar_count).
     """
     _log = log or (lambda _m: None)
@@ -222,11 +222,9 @@ def write_resampled_folder(
         data_fetcher.write_csv(path, rows)
         _log(f"Wrote {len(rows)} bars -> {path}")
 
-    full_path = data_fetcher.full_history_csv_path(
-        symbol, folder, output_root=market_root,
-    )
-    data_fetcher.write_csv(full_path, resampled)
-    _log(f"Wrote FULL {len(resampled)} bars -> {full_path}")
+    removed = data_fetcher.remove_full_copy(symbol, folder, output_root=market_root)
+    if removed:
+        _log(f"Removed {os.path.basename(removed)} (second copy of the monthly files)")
     return folder, len(resampled)
 
 

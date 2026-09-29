@@ -94,36 +94,30 @@ def test_hidden_fields_and_data_folder_are_not_differences(window):
     assert w._preset_state_for_run()["differences"] == []
 
 
-def test_run_asks_and_load_restores_the_preset_values(window, monkeypatch):
+def test_run_starts_without_asking_and_records_the_differences(window, monkeypatch):
+    import dashboard
+
     w, _ = window
     w.field_widgets["starting_capital"].setText("10000")
     assert w._write_preset_file("guard_e.json", "guard e")
     _select(w, "guard_e.json")
     w.field_widgets["starting_capital"].setText("777")
 
-    asked = []
-    monkeypatch.setattr(type(w), "_ask_preset_drift", lambda self, st: asked.append(st) or None)
-    w._on_run_clicked()
-    assert len(asked) == 1 and w.run_button.isEnabled()          # cancelled: nothing started
-    assert w.field_widgets["starting_capital"].text() == "777"
-
-    import dashboard
+    popups = []
+    for name in ("information", "warning", "critical", "question"):
+        monkeypatch.setattr(QMessageBox, name, staticmethod(lambda *a, **k: popups.append(a) or 0))
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: popups.append(self.text()) or 0)
     started = []
     monkeypatch.setattr(dashboard.BacktestWorker, "run", lambda self: started.append(self.manifest_extra))
-    monkeypatch.setattr(type(w), "_ask_preset_drift", lambda self, st: "load")
     w._on_run_clicked()
     w._worker_thread.join(5)
-    assert w.field_widgets["starting_capital"].text() == "10000"
-    assert w._preset_state_for_run()["differences"] == []
+    assert popups == []
+    assert w.field_widgets["starting_capital"].text() == "777"       # screen settings are used
     assert len(started) == 1
-    assert started[0]["preset"]["file"] == "guard_e.json" and started[0]["preset"]["differences"] == []
+    preset = started[0]["preset"]
+    assert preset["file"] == "guard_e.json"
+    assert len(preset["differences"]) == 1 and "777" in preset["differences"][0]
     w.run_button.setEnabled(True)
-
-
-def test_drift_dialog_builds_and_cancel_returns_none(window):
-    w, _ = window
-    state = {"file": "x.json", "differences": [f"setting {i}" for i in range(20)], "compared_with": "preset file"}
-    assert w._ask_preset_drift(state) is None
 
 
 def _manifest(tmp: Path, name: str, diffs, ok=True) -> Path:
@@ -147,7 +141,7 @@ def _manifest(tmp: Path, name: str, diffs, ok=True) -> Path:
     return out
 
 
-def test_results_banner_names_the_data_and_flags_preset_drift(window):
+def test_results_banner_names_the_data_without_warnings(window):
     w, tmp = window
     w._show_run_manifest(str(_manifest(tmp, "clean_run", [])))
     text = w.run_data_banner.text()
@@ -159,9 +153,11 @@ def test_results_banner_names_the_data_and_flags_preset_drift(window):
     assert w.run_data_details_btn.isEnabled()
 
     w._show_run_manifest(str(_manifest(tmp, "drift_run", ["Starting Capital: preset '10000' · screen '777'"])))
-    assert "differ from preset" in w.run_data_banner.text()
+    text = w.run_data_banner.text()
+    assert "screen differs from file in 1 setting(s)" in text
+    assert "C5221F" not in text and "FEF7E0" not in w.run_data_banner.styleSheet()
     w._show_run_manifest(str(_manifest(tmp, "bad_data_run", [], ok=False)))
-    assert "Data file check found problems" in w.run_data_banner.text()
+    assert "C5221F" not in w.run_data_banner.text()
 
     empty = tmp / "output" / "old_run"
     empty.mkdir(parents=True, exist_ok=True)

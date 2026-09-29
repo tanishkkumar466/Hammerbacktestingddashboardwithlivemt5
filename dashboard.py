@@ -134,6 +134,7 @@ except ImportError:
     def _qt_widget_valid(_w) -> bool:  # type: ignore[misc]
         return True
 import fetch as data_fetcher
+import data_paths
 from broker import BrokerCredentials, MT5Broker
 from live_journal import (
     append_log_file,
@@ -1551,6 +1552,16 @@ def _folder_for_logic_label(tf: str) -> str:
         return folder_for_logic_label(tf)
     except Exception:
         return tf
+
+
+def _timeframe_sort_key(folder: str) -> Tuple[int, str]:
+    try:
+        from candle_resample import minutes_from_folder
+
+        mins = minutes_from_folder(folder)
+    except Exception:
+        mins = None
+    return (mins if mins is not None else 10 ** 6, folder)
 
 
 def _default_custom_tf_setting(minutes: int) -> logic.TimeframeSetting:
@@ -3224,6 +3235,7 @@ class FetchDataDialog(QDialog):
         browse = QPushButton("Browse…")
         browse.setObjectName("secondaryButton")
         browse.clicked.connect(self._browse_data_root)
+        self._browse_data_btn = browse
         path_row.addWidget(self.data_root_edit, 1)
         path_row.addWidget(browse)
         form.addRow("Data folder", path_row)
@@ -3455,6 +3467,9 @@ class FetchDataDialog(QDialog):
 
     def _on_fetch_account_changed(self) -> None:
         acc = self._selected_fetch_account()
+        self.data_root_edit.setReadOnly(acc is not None)
+        if hasattr(self, "_browse_data_btn"):
+            self._browse_data_btn.setEnabled(acc is None)
         if acc is not None:
             path = self._account_data_root_path(acc)
             self.data_root_edit.setText(path)
@@ -3566,12 +3581,16 @@ class FetchDataDialog(QDialog):
         if not os.path.isdir(root):
             self.detect_label.setText(f"Will create: {root}")
             return
-        inv = data_fetcher.detect_market_inventory(root)
-        lines = [
-            f"spot: {', '.join(inv['spot']) or '—'} · "
-            f"futures: {', '.join(inv['futures']) or '—'} · "
-            f"legacy: {', '.join(inv['legacy_spot']) or '—'}"
-        ]
+        acc = self._selected_fetch_account()
+        if acc is not None and hasattr(self._dash, "_account_data_summary_lines"):
+            lines = self._dash._account_data_summary_lines(acc)
+        else:
+            inv = data_fetcher.detect_market_inventory(root)
+            lines = [
+                f"spot: {', '.join(inv['spot']) or '—'} · "
+                f"futures: {', '.join(inv['futures']) or '—'} · "
+                f"legacy: {', '.join(inv['legacy_spot']) or '—'}"
+            ]
         mt = self._selected_market_type() or data_fetcher.classify_market_type(sym)
         write_root = data_fetcher.resolve_write_root(root, sym, mt)
         latest_bits = []
@@ -3891,6 +3910,7 @@ class FetchDataDialog(QDialog):
         if hasattr(self._dash, "_sync_data_account_combo_from_root"):
             try:
                 self._dash._sync_data_account_combo_from_root(write_root)
+                self._dash._on_data_account_combo_changed()
             except Exception:
                 pass
         if total == 0 and up_to_date > 0:
@@ -3919,7 +3939,7 @@ class FetchDataDialog(QDialog):
         source = result.get("source") or {}
         if source.get("server"):
             detail += f"\n\nCandles from: {source['server']} (login {source.get('login') or '?'})"
-        check_lines, warn_lines = [], []
+        check_lines = []
         for entry in result.get("results") or []:
             try:
                 _sym, tf, res = entry
@@ -3928,29 +3948,23 @@ class FetchDataDialog(QDialog):
             ver = res.get("verify") if isinstance(res, dict) else None
             if not ver:
                 continue
-            state = "OK" if ver.get("ok") else "PROBLEMS"
+            state = "OK" if ver.get("ok") else "needs Full re-fetch"
             check_lines.append(
-                f"{tf}: {ver.get('candles', 0):,} candles {ver.get('first')} → {ver.get('last')} · "
-                f"duplicates {ver.get('duplicates', 0)} · unexpected gaps {ver.get('gaps_unexpected', 0)} · {state}"
+                f"{tf}: {ver.get('candles', 0):,} candles {ver.get('first')} → {ver.get('last')} · {state}"
             )
-            warn_lines += [f"{tf}: {w}" for w in res.get("verify_warnings") or []]
         if check_lines:
-            detail += "\n\nFile check:\n" + "\n".join(check_lines)
-        if warn_lines:
-            detail += "\n\n" + "\n".join(warn_lines[:12])
-            if len(warn_lines) > 12:
-                detail += f"\n… {len(warn_lines) - 12} more in the Fetch log"
-        if result.get("verify_problems"):
-            QMessageBox.warning(self, "Fetch complete — check the data", detail)
-            return
+            detail += "\n\nSaved files:\n" + "\n".join(check_lines)
         QMessageBox.information(self, "Fetch complete", detail)
 
     def _on_fetch_failed(self, detail: str):
         self._append_log(detail)
+        reason = detail.split("\nTraceback", 1)[0].strip()
+        hint = "" if "Nothing was written" in reason or "nothing was written" in reason else (
+            "Could not fetch data. On Windows, open MT5 and log in first.\n\n"
+        )
         QMessageBox.critical(
             self, "Fetch failed",
-            "Could not fetch data. On Windows, open MT5 and log in first.\n\n"
-            f"{detail[:800]}",
+            f"{hint}{reason[:800]}\n\n(Full details are in the Fetch log.)",
         )
 
     def _on_fetch_thread_finished(self):
@@ -6300,6 +6314,7 @@ class BacktestDashboard(QMainWindow):
                 self._apply_preset_snapshot(params)
             except Exception as e:
                 print(f"[session] parameters not restored: {e}")
+            self._on_data_account_combo_changed()
 
         ui = data.get("ui") or {}
         param_tabs = getattr(self, "parameter_tabs", None)
@@ -6341,7 +6356,6 @@ class BacktestDashboard(QMainWindow):
         saved_at = str(data.get("saved_at") or "").replace("T", " ")
         run_note = " and last backtest results" if tables is not None else ""
         self._set_app_status(f"Restored your last session{run_note} (saved {saved_at}).")
-        self._warn_if_screen_differs_from_preset()
 
     def closeEvent(self, event):
         self._save_session_state(force=True)
@@ -8244,17 +8258,36 @@ class BacktestDashboard(QMainWindow):
             "(data/<account_slug>/SYMBOL/timeframe/). "
             "Choose Custom to keep whatever is in the Data Folder field."
         )
-        self.data_account_combo.currentIndexChanged.connect(self._on_data_account_combo_changed)
+        self.data_account_combo.currentIndexChanged.connect(
+            lambda *_: self._on_data_account_combo_changed(pick_symbol=True)
+        )
         data_acc_row.addWidget(self.data_account_combo, 1)
         data_acc_layout.addLayout(data_acc_row)
+        data_sym_row = QHBoxLayout()
+        data_sym_row.addWidget(QLabel("Symbol:"))
+        self.data_symbol_combo = QComboBox()
+        self.data_symbol_combo.setToolTip(
+            "Symbols fetched for the account above (with their timeframes). "
+            "Fetch → same account adds more."
+        )
+        self.data_symbol_combo.activated.connect(self._on_data_symbol_chosen)
+        data_sym_row.addWidget(self.data_symbol_combo, 1)
+        data_acc_layout.addLayout(data_sym_row)
         self.data_account_path_label = QLabel("")
         self.data_account_path_label.setObjectName("sectionHint")
         self.data_account_path_label.setWordWrap(True)
+        self.data_account_path_label.setTextFormat(Qt.RichText)
         data_acc_layout.addWidget(self.data_account_path_label)
         layout.addWidget(data_acc_box)
         QTimer.singleShot(0, self._refresh_data_account_combo)
 
         layout.addWidget(self._make_field_tab(BACKTEST_FIELDS, defaults_backtest), 1)
+        sym_w = self.field_widgets.get("symbol")
+        if isinstance(sym_w, QLineEdit):
+            sym_w.textChanged.connect(self._refresh_data_symbol_combo)
+        mk_w = self.field_widgets.get("market_data")
+        if isinstance(mk_w, QComboBox):
+            mk_w.currentIndexChanged.connect(self._refresh_data_symbol_combo)
         QTimer.singleShot(0, lambda: self._refresh_preset_combo(keep_selection=False))
         QTimer.singleShot(0, self._wire_sizing_mode_highlights)
         return wrap
@@ -8290,46 +8323,146 @@ class BacktestDashboard(QMainWindow):
         combo.blockSignals(False)
         self._on_data_account_combo_changed()
 
-    def _on_data_account_combo_changed(self, *_args) -> None:
+    def _selected_data_account(self):
+        """Live account picked under Run Settings → Use data from (None = Custom / legacy folder)."""
         combo = getattr(self, "data_account_combo", None)
-        if combo is None:
+        desk = getattr(self, "_live_desk", None)
+        if combo is None or desk is None or not combo.currentData():
+            return None
+        return desk.account_by_id(str(combo.currentData()))
+
+    def _account_data_inventory(self, acc) -> Tuple[str, List[dict], List[dict]]:
+        """(folder, symbols with CSVs, Live slots whose symbol/timeframe has none) for acc or the Data Folder."""
+        if acc is not None:
+            root = os.path.normpath(os.path.join(DEFAULT_DATA_DIR, acc.data_slug()))
+            desk = getattr(self, "_live_desk", None)
+            slots = desk.slots_for_account(acc.id) if desk is not None else []
+            wanted = [(s.name, s.symbol, _folder_for_logic_label(s.timeframe)) for s in slots]
+        else:
+            root_w = self.field_widgets.get("data_root")
+            raw = root_w.text().strip() if isinstance(root_w, QLineEdit) else ""
+            root = backtest._data_parent_root(backtest.resolve_data_root(raw or DEFAULT_DATA_DIR, anchor_dir=APP_DIR))
+            wanted = []
+        inventory = data_paths.symbols_with_data(root)
+        return root, inventory, data_paths.missing_for_slots(inventory, wanted)
+
+    def _account_data_summary_lines(self, acc) -> List[str]:
+        """Plain-text lines: what this account's folder holds and what its Live slots still need."""
+        root, inventory, missing = self._account_data_inventory(acc)
+        shown = f"data/{acc.data_slug()}" if acc is not None else root
+        lines = [f"Folder: {shown}"]
+        if inventory:
+            parts = []
+            for e in inventory:
+                label = e["symbol"] if e["market"] == "spot" else f"futures/{e['symbol']}"
+                tfs = ", ".join(sorted(e["timeframes"], key=_timeframe_sort_key))
+                when = f", last fetch {e['updated'].replace('T', ' ')[:16]}" if e["updated"] else ""
+                parts.append(f"{label} ({tfs}{when})")
+            lines.append("Fetched: " + " · ".join(parts))
+        else:
+            lines.append("Fetched: nothing yet — Fetch with this account first.")
+        if missing:
+            lines.append("Not fetched yet (Live slots): " + " · ".join(
+                f"{m['symbol']} {m['timeframe']} (slot '{m['slot']}')" for m in missing
+            ))
+        for e in inventory:
+            for other in e["also_in"]:
+                lines.append(
+                    f"Second copy of {e['symbol']}: {os.path.relpath(other, root)} — "
+                    f"the backtest reads {os.path.relpath(e['symbol_dir'], root)}."
+                )
+        return lines
+
+    def _on_data_account_combo_changed(self, *_args, pick_symbol: bool = False) -> None:
+        """Point Data Folder at the picked account; pick_symbol (user changed account) also
+        switches Symbol to one this account has when the current one was never fetched here."""
+        combo = getattr(self, "data_account_combo", None)
+        if combo is None or combo.count() == 0:
             return
-        acc_id = combo.currentData()
+        acc = self._selected_data_account()
         desk = getattr(self, "_live_desk", None)
         root_w = self.field_widgets.get("data_root")
-        if acc_id and desk is not None:
-            acc = desk.account_by_id(str(acc_id))
-            if acc is not None:
-                path = os.path.normpath(os.path.join(DEFAULT_DATA_DIR, acc.data_slug()))
-                os.makedirs(path, exist_ok=True)
-                if isinstance(root_w, QLineEdit):
-                    root_w.setText(path)
-                try:
-                    self._settings.setValue("backtest/data_account_id", acc.id)
-                except Exception:
-                    pass
-                if hasattr(self, "data_account_path_label"):
-                    conflict = desk.data_folder_conflict(acc.id)
-                    warn = (
-                        f"<br><span style='color:#C5221F'><b>Shared folder:</b> {html_escape(conflict)}</span>"
-                        if conflict else ""
-                    )
-                    self.data_account_path_label.setText(
-                        f"Backtest will load from <code>{path}/&lt;SYMBOL&gt;/&lt;timeframe&gt;/</code>{warn}"
-                    )
-                    self.data_account_path_label.setTextFormat(Qt.RichText)
-                return
+        sym_w = self.field_widgets.get("symbol")
+        for w in (root_w, sym_w):
+            if isinstance(w, QLineEdit):
+                w.setReadOnly(acc is not None)
         try:
-            self._settings.setValue("backtest/data_account_id", "")
+            self._settings.setValue("backtest/data_account_id", acc.id if acc is not None else "")
         except Exception:
             pass
-        if hasattr(self, "data_account_path_label"):
-            cur = root_w.text().strip() if isinstance(root_w, QLineEdit) else DEFAULT_DATA_DIR
-            self.data_account_path_label.setText(
-                f"Using Data Folder field as-is: <code>{cur or DEFAULT_DATA_DIR}</code> "
-                "(legacy data/spot or data/SYMBOL still work)."
-            )
-            self.data_account_path_label.setTextFormat(Qt.RichText)
+        if acc is not None:
+            path = os.path.normpath(os.path.join(DEFAULT_DATA_DIR, acc.data_slug()))
+            os.makedirs(path, exist_ok=True)
+            if isinstance(root_w, QLineEdit):
+                root_w.setText(path)
+            if pick_symbol and isinstance(sym_w, QLineEdit):
+                _root, inventory, _missing = self._account_data_inventory(acc)
+                cur = data_paths.symbol_key(sym_w.text())
+                if inventory and not any(data_paths.symbol_key(e["symbol"]) == cur for e in inventory):
+                    self._set_data_symbol(inventory[0]["symbol"], inventory[0]["market"])
+        self._refresh_data_symbol_combo()
+        if not hasattr(self, "data_account_path_label"):
+            return
+        text = "<br>".join(html_escape(line) for line in self._account_data_summary_lines(acc))
+        if acc is None:
+            text += "<br>Custom folder: the Data Folder and Symbol fields below are used as typed."
+        conflict = desk.data_folder_conflict(acc.id) if (acc is not None and desk is not None) else ""
+        if conflict:
+            text += f"<br><span style='color:#C5221F'><b>Shared folder:</b> {html_escape(conflict)}</span>"
+        self.data_account_path_label.setText(text)
+
+    def _set_data_symbol(self, symbol: str, market: str) -> None:
+        sym_w = self.field_widgets.get("symbol")
+        mk_w = self.field_widgets.get("market_data")
+        self._data_symbol_refreshing = True
+        try:
+            if isinstance(sym_w, QLineEdit):
+                sym_w.setText(symbol)
+            if isinstance(mk_w, QComboBox) and str(mk_w.currentData() or "") != "both":
+                self._set_field_widget_value("market_data", market)
+        finally:
+            self._data_symbol_refreshing = False
+
+    def _on_data_symbol_chosen(self, index: int) -> None:
+        data = self.data_symbol_combo.itemData(index)
+        if not data:
+            return
+        self._set_data_symbol(*data)
+        self._refresh_data_symbol_combo()
+
+    def _refresh_data_symbol_combo(self, *_args) -> None:
+        """Symbol picker = symbols with CSVs in the Run Settings account (or Data Folder)."""
+        combo = getattr(self, "data_symbol_combo", None)
+        if combo is None or not _qt_widget_valid(combo) or getattr(self, "_data_symbol_refreshing", False):
+            return
+        acc = self._selected_data_account()
+        _root, inventory, missing = self._account_data_inventory(acc)
+        sym_w = self.field_widgets.get("symbol")
+        mk_w = self.field_widgets.get("market_data")
+        cur_sym = sym_w.text().strip() if isinstance(sym_w, QLineEdit) else ""
+        cur_mk = str(mk_w.currentData() or "spot") if isinstance(mk_w, QComboBox) else "spot"
+        combo.blockSignals(True)
+        combo.clear()
+        select = -1
+        for e in inventory:
+            label = e["symbol"] if e["market"] == "spot" else f"futures/{e['symbol']}"
+            tfs = ", ".join(sorted(e["timeframes"], key=_timeframe_sort_key))
+            combo.addItem(f"{label} — {tfs}", (e["symbol"], e["market"]))
+            same = data_paths.symbol_key(e["symbol"]) == data_paths.symbol_key(cur_sym)
+            if select < 0 and same and cur_mk in (e["market"], "both"):
+                select = combo.count() - 1
+        not_fetched = sorted({m["symbol"] for m in missing if m["reason"] == "symbol not fetched"})
+        for sym in not_fetched:
+            combo.addItem(f"{sym} — not fetched yet (used by a Live slot)", None)
+            combo.model().item(combo.count() - 1).setEnabled(False)
+        if select < 0 and cur_sym:
+            where = "this account" if acc is not None else "this folder"
+            combo.insertItem(0, f"{cur_sym} — no data in {where}", None)
+            select = 0
+        if combo.count() == 0:
+            combo.addItem("No symbols fetched yet — use Fetch", None)
+        combo.setCurrentIndex(max(select, 0))
+        combo.blockSignals(False)
 
     def _sync_data_account_combo_from_root(self, write_root: str) -> None:
         """After Fetch, select the matching account in Run Settings if possible."""
@@ -15116,15 +15249,8 @@ class BacktestDashboard(QMainWindow):
     # RUN BUTTON HANDLER (threaded, same pattern as dashboard.py)
     # ------------------------------------------------------------------
     def _on_run_clicked(self):
+        self._on_data_account_combo_changed()
         preset_state = self._preset_state_for_run()
-        if preset_state.get("differences"):
-            choice = self._ask_preset_drift(preset_state)
-            if choice is None:
-                return
-            if choice == "load":
-                if not self._load_preset_file(preset_state["file"]):
-                    return
-                preset_state = self._preset_state_for_run()
         try:
             strategy_config = self._build_strategy_config()
             backtest_config = self._build_backtest_config(strategy_config)
@@ -15151,6 +15277,24 @@ class BacktestDashboard(QMainWindow):
             # basic HH:MM sanity — parse will clamp; empty already defaulted
             pass
 
+        market_pref = getattr(backtest_config, "market_data", backtest.MarketDataSource.SPOT)
+        targets = backtest.expand_market_targets(
+            backtest_config.data_root,
+            backtest_config.symbol,
+            market_pref,
+            anchor_dir=APP_DIR,
+        )
+        data_acc = self._selected_data_account()
+        if not targets and data_acc is not None:
+            QMessageBox.critical(
+                self, "Symbol Not Found",
+                f"Account '{data_acc.name}' has no data for '{backtest_config.symbol}'.\n\n"
+                + "\n".join(self._account_data_summary_lines(data_acc))
+                + f"\n\nPick a fetched symbol under Run Settings → Symbol, or Fetch "
+                f"'{backtest_config.symbol}' with account '{data_acc.name}'.",
+            )
+            return
+
         if not os.path.isdir(backtest_config.data_root):
             QMessageBox.critical(
                 self, "Data Folder Not Found",
@@ -15161,13 +15305,6 @@ class BacktestDashboard(QMainWindow):
             )
             return
 
-        market_pref = getattr(backtest_config, "market_data", backtest.MarketDataSource.SPOT)
-        targets = backtest.expand_market_targets(
-            backtest_config.data_root,
-            backtest_config.symbol,
-            market_pref,
-            anchor_dir=APP_DIR,
-        )
         if not targets:
             available = backtest.find_available_symbols(
                 backtest_config.data_root, anchor_dir=APP_DIR,
@@ -15228,8 +15365,7 @@ class BacktestDashboard(QMainWindow):
         self._set_run_data_banner(
             f"<b>Running…</b> {html_escape(backtest_config.symbol)} "
             f"{html_escape(', '.join(backtest_config.timeframes_to_test))} from "
-            f"<code>{html_escape(backtest_config.data_root)}</code> — the data used appears here when it finishes.",
-            warn=False,
+            f"<code>{html_escape(backtest_config.data_root)}</code> — the data used appears here when it finishes."
         )
 
         combo = getattr(self, "data_account_combo", None)
@@ -15271,13 +15407,12 @@ class BacktestDashboard(QMainWindow):
             )
         QTimer.singleShot(0, lambda: self._save_session_state(force=True))
 
-    def _set_run_data_banner(self, text: str, *, warn: bool) -> None:
+    def _set_run_data_banner(self, text: str) -> None:
         label = getattr(self, "run_data_banner", None)
         if label is None or not _qt_widget_valid(label):
             return
-        bg, border = ("#FEF7E0", "#F9AB00") if warn else ("#F1F3F4", "#DADCE0")
         label.setStyleSheet(
-            f"QLabel#runDataBanner {{ background: {bg}; border: 1px solid {border}; "
+            "QLabel#runDataBanner { background: #F1F3F4; border: 1px solid #DADCE0; "
             "border-radius: 6px; padding: 6px 8px; }"
         )
         label.setText(text)
@@ -15296,27 +15431,14 @@ class BacktestDashboard(QMainWindow):
                 if output_dir else
                 "After a run, the exact data files, candle range, account and preset used appear here."
             )
-            self._set_run_data_banner(html_escape(text), warn=bool(output_dir))
+            self._set_run_data_banner(html_escape(text))
             self.run_data_banner.setToolTip("")
             return
         self.run_data_banner.setToolTip("\n".join(
             f"{i['timeframe']}: {i['symbol_dir']}" for i in manifest.get("inputs", [])
         ))
-        diffs = (manifest.get("preset") or {}).get("differences") or []
-        bad_check = [i["timeframe"] for i in manifest.get("inputs", []) if not (i.get("check") or {}).get("ok", True)]
         lines = [html_escape(line) for line in run_manifest.screen_lines(manifest)]
-        if diffs:
-            lines.append(
-                f"<span style='color:#C5221F'><b>This run used settings that differ from preset "
-                f"{html_escape(str(manifest['preset'].get('file')))} in {len(diffs)} place(s)</b> "
-                "— see Data details.</span>"
-            )
-        if bad_check:
-            lines.append(
-                f"<span style='color:#C5221F'><b>Data file check found problems</b> in "
-                f"{html_escape(', '.join(bad_check))} — see Data details.</span>"
-            )
-        self._set_run_data_banner("<b>Data used:</b> " + "<br>".join(lines), warn=bool(diffs or bad_check))
+        self._set_run_data_banner("<b>Data used:</b> " + "<br>".join(lines))
 
     def _show_run_manifest_dialog(self) -> None:
         manifest = getattr(self, "_run_manifest", None) or {}
@@ -17110,45 +17232,6 @@ class BacktestDashboard(QMainWindow):
             return
         self._preset_baseline = (filename, sha, self._collect_preset_snapshot())
 
-    def _ask_preset_drift(self, state: Dict[str, Any]) -> Optional[str]:
-        """'screen' / 'load' / None (cancel) when the form differs from the selected preset."""
-        diffs = state.get("differences") or []
-        shown = "\n".join(f"• {d}" for d in diffs[:15])
-        more = f"\n… and {len(diffs) - 15} more" if len(diffs) > 15 else ""
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Warning)
-        box.setWindowTitle("Settings differ from the preset")
-        box.setText(
-            f"The settings on screen differ from preset '{state['file']}' in {len(diffs)} place(s) "
-            f"(compared with the {state.get('compared_with', 'preset file')}):\n\n{shown}{more}\n\n"
-            "Which settings should this run use? The choice is recorded in the run's data manifest."
-        )
-        load_btn = box.addButton("Load preset and run", QMessageBox.AcceptRole)
-        screen_btn = box.addButton("Run with settings on screen", QMessageBox.DestructiveRole)
-        box.addButton(QMessageBox.Cancel)
-        box.setDefaultButton(load_btn)
-        box.exec()
-        clicked = box.clickedButton()
-        if clicked is load_btn:
-            return "load"
-        if clicked is screen_btn:
-            return "screen"
-        return None
-
-    def _warn_if_screen_differs_from_preset(self) -> None:
-        """After restoring the last session: flag a form that no longer matches its preset."""
-        try:
-            state = self._preset_state_for_run()
-        except Exception:
-            return
-        diffs = state.get("differences") or []
-        if diffs:
-            self._set_app_status(
-                f"Settings on screen differ from preset '{state['file']}' in {len(diffs)} place(s) — "
-                "Load preset to use the saved values (Run will ask).",
-                tooltip="\n".join(diffs[:30]),
-            )
-
     def _save_preset_dialog(self):
         name, ok = QInputDialog.getText(
             self,
@@ -17264,6 +17347,7 @@ class BacktestDashboard(QMainWindow):
             QMessageBox.critical(self, "Load Failed", str(e))
             return False
         self._apply_preset_snapshot(data)
+        self._on_data_account_combo_changed()
         self._active_preset_file = filename
         self._remember_preset_baseline(filename)
         self._set_app_status(f"Loaded saved settings from {filename}.")

@@ -179,7 +179,7 @@ def preset_label(manifest: Dict[str, Any]) -> str:
     if not preset.get("file"):
         return "No preset selected (settings on screen)"
     diffs = preset.get("differences") or []
-    state = "screen matches file" if not diffs else f"SCREEN DIFFERS from file in {len(diffs)} setting(s)"
+    state = "screen matches file" if not diffs else f"screen differs from file in {len(diffs)} setting(s)"
     sha = (preset.get("sha256") or "")[:12]
     return f"Preset {preset['file']} (sha256 {sha}): {state}"
 

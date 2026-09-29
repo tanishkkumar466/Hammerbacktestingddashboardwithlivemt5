@@ -173,6 +173,21 @@ def test_update_replaces_a_half_built_last_bar_without_duplicates(tmp_path):
     assert len(times) == len(set(times)) and times == sorted(times)
 
 
+def test_fetch_keeps_one_copy_and_removes_an_old_full_csv(tmp_path):
+    broker = FakeBroker("BrokerA-Live", 111111)
+    acct = tmp_path / "acct"
+    _fetch(acct, broker)
+    assert not list(acct.rglob("*_FULL.csv"))
+    old_full = acct / "XAUUSD" / "15min" / "XAUUSD_15min_FULL.csv"
+    old_full.write_text("datetime,open,high,low,close,volume\n2026-09-01 00:00:00,1,2,0.5,1.5,1\n")
+    monthly = {k: v for k, v in _hashes(acct).items() if "/2026/" in k}
+    res, logs = _fetch(acct, broker)
+    assert not old_full.exists()
+    assert any("removed XAUUSD_15min_FULL.csv" in line for line in logs)
+    assert {k: v for k, v in _hashes(acct).items() if "/2026/" in k}.keys() == monthly.keys()
+    assert res["results"][0][2]["verify"]["duplicates"] == 0
+
+
 def test_other_timeframe_is_untouched(tmp_path):
     broker = FakeBroker("BrokerA-Live", 111111)
     acct = tmp_path / "acct"
