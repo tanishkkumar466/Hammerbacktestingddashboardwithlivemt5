@@ -376,3 +376,61 @@ def test_a_days_trades_do_not_depend_on_how_much_earlier_history_the_run_starts_
         runs.append((rows, dropped))
     assert runs[0][0] or runs[0][1], "no signals in the compared window"
     assert runs[0] == runs[1] == runs[2]
+
+
+# --------------------------------------------------------------------------- signal accounting
+
+@pytest.mark.parametrize("pattern", PATTERNS)
+def test_signal_whose_entry_bar_is_not_in_the_data_is_ignored_with_a_reason(pattern):
+    bars = [FILLER, SIGNAL, ENTRY, FILLER, FILLER]
+    df = pl.DataFrame({
+        "datetime": [_ts(i) for i in range(len(bars))],
+        "open": [b[0] for b in bars], "high": [b[1] for b in bars],
+        "low": [b[2] for b in bars], "close": [b[3] for b in bars],
+    })
+    sig = _signal(pattern, BUY, 1, bars)
+    sig.entry_candle = logic.Candle(_ts(1) + timedelta(minutes=30), *ENTRY)
+    patches = [patch.object(bt, "load_candles_df", return_value=df)]
+    patches += [patch.object(getattr(bt, attr), "run_strategy", return_value=[sig] if p == pattern else [])
+                for p, attr in _ENGINES.items()]
+    for p in patches:
+        p.start()
+    try:
+        ledger, ignored = bt.run_full_backtest(_cfg(pattern))
+    finally:
+        for p in patches:
+            p.stop()
+    assert ledger == []
+    assert ignored == [sig] and "not found in the 1hour candle data" in sig.ignore_reason
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("pattern", PATTERNS)
+def test_every_detected_signal_is_a_ledger_row_or_ignored_with_a_reason(tmp_path, pattern, overlap):
+    _write_random_walk(tmp_path)
+    cfg = _cfg(pattern, overlap=overlap)
+    cfg.data_root = str(tmp_path)
+    cfg.start_date, cfg.end_date = datetime(2024, 1, 20), datetime(2024, 4, 10)
+    cfg.indicator_stack.rsi.enabled = True
+    cfg.indicator_stack.rsi.period = 7
+    cfg.indicator_stack.rsi.buy_above, cfg.indicator_stack.rsi.sell_below = 47.0, 53.0
+    cfg.indicator_stack.rolling_vwap.enabled = True
+    engine = getattr(bt, _ENGINES[pattern])
+    detected = []
+    real = engine.run_strategy
+
+    def spy(*a, **k):
+        out = real(*a, **k)
+        detected.extend(out)
+        return out
+
+    with patch.object(engine, "run_strategy", side_effect=spy):
+        ledger, ignored = bt.run_full_backtest(cfg)
+    want = sorted((s.hammer_candle.timestamp, s.direction.value) for s in detected
+                  if s.hammer_candle.timestamp >= cfg.start_date)
+    got = sorted([(t.signal.hammer_candle.timestamp, t.signal.direction.value) for t in ledger]
+                 + [(s.hammer_candle.timestamp, s.direction.value) for s in ignored])
+    assert want and got == want
+    assert all(s.ignore_reason for s in ignored)
+    if overlap:
+        assert all(t.outcomes[m][0] != SKIP for t in ledger for m in ExitModel)

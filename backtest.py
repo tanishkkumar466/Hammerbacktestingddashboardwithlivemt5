@@ -1335,10 +1335,12 @@ def simulate_timeframe_outcomes(
     for sig in taken_signals:
         entry_idx = timestamp_to_index.get(sig.entry_candle.timestamp)
         if entry_idx is None:
-            print(
-                f"    [WARN] {timeframe_folder}: dropped signal at "
-                f"{sig.entry_candle.timestamp} — entry bar not in candle index."
+            sig.ignored = True
+            sig.ignore_reason = (
+                f"Entry bar {sig.entry_candle.timestamp} not found in the {timeframe_folder} "
+                f"candle data"
             )
+            ignored_signals.append(sig)
             continue
         sig.order_time = sig.entry_candle.timestamp
 
