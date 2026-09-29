@@ -260,26 +260,32 @@ def convert_1min_to_custom_timeframes(
         mt = mt or data_fetcher.MARKET_SPOT
         market_root = data_fetcher.market_data_root(root, mt)
 
-    _log(f"Looking for 1min data under {market_root}/{symbol} ...")
-    candles = load_1min_candles_from_disk(market_root, symbol)
-    if not candles:
-        # Legacy layout data/SYMBOL/1min
-        legacy_root = root if base not in data_fetcher.MARKET_TYPES else os.path.dirname(root)
-        candles = load_1min_candles_from_disk(legacy_root, symbol)
-        if candles:
-            market_root = legacy_root
-            _log(f"Using legacy layout under {market_root}")
-    if not candles:
+    import backtest as bt
+
+    _log(f"Looking for {mt} 1min data for {symbol} under {os.path.dirname(market_root)} ...")
+    files = bt.find_csv_files(market_root, symbol, "1min", preferred=mt)
+    if not files:
         raise FileNotFoundError(
             f"No 1min CSV data found for {symbol}. "
             f"Fetch 1min first, then convert."
         )
+    # Write next to the 1min data: <root>/<symbol folder>/<tf>/<YYYY>/… or <tf>/<file>
+    tf_dir = os.path.dirname(files[0])
+    if os.path.basename(tf_dir).isdigit():
+        tf_dir = os.path.dirname(tf_dir)
+    symbol_dir = os.path.dirname(tf_dir)
+    market_root, disk_symbol = os.path.dirname(symbol_dir), os.path.basename(symbol_dir)
+    candles: List[dict] = []
+    for path in files:
+        candles.extend(data_fetcher.read_csv_candles(path))
+    candles = data_fetcher.merge_candles([], candles)
+    _log(f"Using 1min data in {symbol_dir}")
 
     _log(f"Loaded {len(candles)} one-minute bars. Building: {mins}")
     results: Dict[str, int] = {}
     for m in mins:
         folder, count = write_resampled_folder(
-            market_root, symbol, m, candles, log=_log,
+            market_root, disk_symbol, m, candles, log=_log,
         )
         results[folder] = count
     return results

@@ -18,6 +18,8 @@ from typing import Any, Dict, List, Optional, Tuple
 MAGIC_BASE = 1100
 MAGIC_SERIES_SIZE = 100
 LEGACY_MAGIC_MIN = 1_000_000
+# data/spot and data/futures are the legacy market folders, not account folders
+RESERVED_DATA_SLUGS = ("spot", "futures")
 
 
 def data_folder_slug(name: str) -> str:
@@ -185,6 +187,28 @@ class LiveDesk:
             if a.id == acc_id:
                 return a
         return None
+
+    def data_folder_conflict(self, acc_id: str) -> str:
+        """
+        Why this account's data/<slug> folder is not its own ('' when it is): another
+        account maps to the same folder, or the name is a reserved market folder.
+        """
+        acc = self.account_by_id(acc_id)
+        if acc is None:
+            return ""
+        slug = acc.data_slug()
+        if slug in RESERVED_DATA_SLUGS:
+            return (
+                f"'{acc.name}' saves into data/{slug}, which is the shared {slug} market folder. "
+                "Set a different Data folder name for this account."
+            )
+        others = [a.name for a in self.accounts if a.id != acc.id and a.data_slug() == slug]
+        if others:
+            return (
+                f"'{acc.name}' and {', '.join(repr(n) for n in others)} both save into data/{slug}, "
+                "so their candles would mix. Give each account its own Data folder name."
+            )
+        return ""
 
     def slot_by_id(self, slot_id: str) -> Optional[LiveSlot]:
         for s in self.slots:

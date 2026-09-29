@@ -177,6 +177,8 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
             "market_type": msg.get("market_type"),
             "auto_detect_market": bool(msg.get("auto_detect_market", True)),
             "flat_under_root": bool(msg.get("flat_under_root", False)),
+            "expected_login": int(msg.get("expected_login") or 0),
+            "account_name": str(msg.get("account_name") or account_name or ""),
         }
         if not job["output_root"]:
             emit("fetch_failed", message="fetch_job missing output_root")
@@ -198,6 +200,8 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
                     market_type=job.get("market_type"),
                     auto_detect_market=job["auto_detect_market"],
                     flat_under_root=job["flat_under_root"],
+                    expected_login=job["expected_login"],
+                    account_name=job["account_name"],
                     mt5_module=broker.raw_mt5,
                     own_connection=False,
                     api_lock=getattr(broker, "api_lock", None),

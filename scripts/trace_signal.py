@@ -23,6 +23,8 @@ place: a trade row, a SKIPPED_OVERLAP row, or ignored with a reason. Anything el
 printed as ABSENT (a silent drop) and the exit code is 1.
 
 --stage-csv PATH writes every signal dropped at the traced signal's stage (whole dataset).
+--table PATH (.md or .csv) writes one row per detected signal with every check and its numbers;
+--table-from DATE limits the rows (the run still starts at --start, so overlap state is real).
 """
 import argparse
 import collections
@@ -555,6 +557,178 @@ def pattern_census(bt, bcfg, candles, start, end, want_cat, limit):
             print(f"    {t:%Y-%m-%d %H:%M} {side} {r}")
 
 
+TABLE_COLUMNS = ["#", "signal (broker)", "entry IST", "dir", "pattern check", "session check",
+                 "indicator check", "max SL check", "entry / SL / TP", "overlap check", "final outcome"]
+
+
+def _pattern_cell(bcfg, candles, i, is_buy):
+    """PASS/FAIL + the numbers of every pattern rule on candle i (rules re-evaluated here)."""
+    import hammer_context_logic
+    from strategy import hammer_context_core as hcc
+    from strategy import hammer_with_candles_35_logic as hwc35_logic
+    from strategy import hammer_with_candles_logic as hwc_logic
+
+    pt = bcfg.pattern_type
+    if not hammer_context_logic.is_context_pattern_type(pt):
+        if pt == "doji":
+            return "PASS (doji)"
+        rows, _ = hammer_rules(candles[i], bcfg.strategy_config)
+        ok = all(r[1] for r in rows)
+        return ("PASS " if ok else "FAIL ") + " · ".join(d for _, _, d in rows if d)
+    mod = hwc35_logic if hwc35_logic.is_pattern_type(pt) else hwc_logic
+    cfg = mod.prepare_config(bcfg.strategy_config)
+    rows = context_rules(candles, i, cfg, is_buy)
+    ok = all(r[1] for r in rows)
+    need_wick = cfg.buy_require_wick if is_buy else cfg.sell_require_wick
+    if need_wick:
+        return ("PASS " if ok else "FAIL ") + " · ".join(d for _, _, d in rows if d)
+    sig, prev = candles[i], candles[i - 1]
+    prev_col = "RED" if prev.is_red else ("GREEN" if prev.is_green else "DOJI")
+    ratios = cfg.buy_hammer_ratios if is_buy else cfg.sell_hammer_ratios
+    body = hcc.body_pct_of_candle(sig, cfg.min_range)
+    cap = hcc.body_only_max_pct(ratios)
+    side = "lower" if is_buy else "upper"
+    wick = hcc.wick_pct_of_candle(sig, side, cfg.min_range)
+    wick_on = cfg.buy_min_lower_wick_enabled if is_buy else cfg.sell_min_upper_wick_enabled
+    need = cfg.buy_min_lower_wick_pct if is_buy else cfg.sell_min_upper_wick_pct
+    level = sig.low if is_buy else sig.high
+    lb = cfg.lookback_candles
+    closes = ", ".join(f"{candles[j].close:.2f}" for j in range(max(0, i - lb), i))
+    parts = [
+        f"prev {prev_col}",
+        f"body {body:.1f}% ≤ {cap:g}%",
+        f"{side} wick {wick:.1f}% ≥ {need:g}%" if wick_on else f"{side} wick {wick:.1f}% (min off)",
+        f"closes {closes} {'≥ low' if is_buy else '≤ high'} {level:.2f}",
+    ]
+    return ("PASS " if ok else "FAIL ") + " · ".join(parts)
+
+
+def signal_table(bt, bcfg, tf, candles, rec, verdicts, rows, since=None):
+    """One row per detected signal (signal candle >= since): every check with its numbers.
+
+    Each check is evaluated with the engine's own functions for every signal, so values are
+    visible even past the stage that stopped it; 'final outcome' names the stage where the
+    engine actually stopped the signal (engine order: max SL → indicators → session → fill →
+    overlap)."""
+    import sessions
+    import logic
+    from indicators import filter as fl
+
+    label = tf_label(bt, bcfg, tf)
+    tfs = logic.resolve_timeframe_setting(getattr(bcfg.strategy_config, "timeframe_settings", None), label)
+    risk_on = bool(getattr(bcfg.strategy_config, "enable_risk_limit", False))
+    stack = bcfg.indicator_stack
+    ind_on = bool(stack.enabled_indicator_ids())
+    if ind_on:
+        _, _, close, _, ts_arr, st_line, st_dir, vwap, rvwap, rsi = fl._compute_indicator_arrays(rec.df, stack)
+        ts_map = fl._build_timestamp_index(ts_arr)
+    names = [n for n, ind in (("SuperTrend", stack.supertrend), ("VWAP", stack.vwap),
+                              ("Rolling VWAP", stack.rolling_vwap), ("RSI", stack.rsi))
+             if ind.enabled and ind.apply_trade_filter]
+    idx = {c.timestamp: i for i, c in enumerate(candles)}
+    W = bt.ExitModel.WORST_CASE
+    table = []
+    for k, ign0, reason0, s0 in sorted(rec.raw, key=lambda r: (r[0][0], r[0][1])):
+        if k not in verdicts or (since and k[0] < since):
+            continue
+        stage, reason, s = verdicts[k]
+        is_buy = k[1] == "BUY"
+        i = idx[k[0]]
+
+        # indicators
+        if not ind_on:
+            ind_cell = "PASS no indicator enabled"
+        else:
+            j = fl._index_for_timestamp(ts_arr, k[0], ts_map)
+            checks = fl._indicator_checks_at_index(s0.direction, j, close, st_line, st_dir,
+                                                   vwap, rvwap, rsi, stack)
+            ok_all, _ = fl._combine_checks(stack, checks)
+            bits = [f"close {close[j]:.2f}"]
+            for name, (ok, _r) in zip(names, checks):
+                if name == "RSI":
+                    need = f"> {stack.rsi.buy_above:g}" if is_buy else f"< {stack.rsi.sell_below:g}"
+                    bits.append(f"RSI{stack.rsi.period} {rsi[j]:.3f} {need} {'ok' if ok else 'FAIL'}")
+                elif name == "Rolling VWAP":
+                    bits.append(f"RVWAP{stack.rolling_vwap.period} {rvwap[j]:.3f} "
+                                f"{'close above' if is_buy else 'close below'} {'ok' if ok else 'FAIL'}")
+                elif name == "VWAP":
+                    bits.append(f"VWAP {vwap[j]:.2f} {'ok' if ok else 'FAIL'}")
+                else:
+                    bits.append(f"SuperTrend {st_line[j]:.2f} dir {int(st_dir[j])} {'ok' if ok else 'FAIL'}")
+            ind_cell = ("PASS " if ok_all else "FAIL ") + " · ".join(bits)
+
+        # session (engine function on a copy of this one signal)
+        probe = copy.copy(s0)
+        probe.ignored, probe.ignore_reason = False, None
+        sessions.apply_session_and_time_filters(
+            [probe],
+            sessions_enabled=list(bcfg.sessions_enabled),
+            session_clock=getattr(bcfg, "session_clock", sessions.CLOCK_BROKER),
+            broker_utc_offset_hours=getattr(bcfg, "broker_utc_offset_hours", None),
+            ist_time_filter_enabled=bool(getattr(bcfg, "ist_time_filter_enabled", False)),
+            ist_time_start=getattr(bcfg, "ist_time_start", "00:00"),
+            ist_time_end=getattr(bcfg, "ist_time_end", "23:59"),
+        )
+        ets = s0.entry_candle.timestamp
+        sess_name = sessions.classify_session(ets, clock=getattr(bcfg, "session_clock", "broker"),
+                                              broker_utc_offset_hours=getattr(bcfg, "broker_utc_offset_hours", None))
+        sess_cell = (f"FAIL {probe.ignore_reason}" if probe.ignored
+                     else f"PASS {sess_name} (on: {'/'.join(bcfg.sessions_enabled)})")
+
+        # max SL (price distance entry → SL, as the pattern builder checks it)
+        if ign0 and stage == "risk / max SL" and "zero or negative" in reason0:
+            risk_cell = f"FAIL risk {s0.risk:.2f} ≤ 0"
+        elif risk_on:
+            risk_cell = (f"{'FAIL' if ign0 and stage == 'risk / max SL' else 'PASS'} "
+                         f"{s0.risk:.2f} {'>' if s0.risk > tfs.max_sl_usd else '≤'} {tfs.max_sl_usd:g}")
+        else:
+            risk_cell = f"PASS limit off (risk {s0.risk:.2f})"
+        levels = f"{s0.entry_price:.2f} / {s0.stop_loss:.2f} / {s0.target:.2f}"
+
+        # overlap + outcome (what the engine actually did)
+        overlap_cell = "not reached"
+        if stage == "ledger":
+            sig, oc, px, t, bars = rows[W][id(s)]
+            overlap_cell = "PASS no open trade" if not bcfg.allow_overlapping_trades else "PASS overlap on"
+            levels = f"{s.entry_price:.2f} / {s.stop_loss:.2f} / {s.target:.2f}"
+            fill = getattr(s, "entry_order_type", "") or "MARKET"
+            outcome = f"TRADE {oc.value} ({fill}) exit {px:.2f} at {t:%m-%d %H:%M}"
+        elif stage == "overlap":
+            b = blocking_trade(bt, rows[W], s)
+            overlap_cell = ("FAIL blocked by " + (f"{b[0].direction.value} entry {b[0].entry_candle.timestamp:%m-%d %H:%M} "
+                                                  f"exit {b[3]:%m-%d %H:%M}" if b and b[3] else "open trade"))
+            outcome = "SKIPPED_OVERLAP"
+        else:
+            outcome = f"IGNORED at {stage}: {reason}"
+        table.append([
+            f"{k[0]:%Y-%m-%d %H:%M}",
+            f"{sessions.broker_to_ist(ets, None):%m-%d %H:%M}",
+            k[1],
+            _pattern_cell(bcfg, candles, i, is_buy),
+            sess_cell,
+            ind_cell,
+            risk_cell,
+            levels,
+            overlap_cell,
+            outcome,
+        ])
+    return [[str(n)] + r for n, r in enumerate(table, 1)]
+
+
+def write_table(path, table):
+    if path.lower().endswith(".md"):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("| " + " | ".join(TABLE_COLUMNS) + " |\n")
+            f.write("|" + "---|" * len(TABLE_COLUMNS) + "\n")
+            for r in table:
+                f.write("| " + " | ".join(c.replace("|", "/") for c in r) + " |\n")
+    else:
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            wr = csv.writer(f)
+            wr.writerow(TABLE_COLUMNS)
+            wr.writerows(table)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--preset", help="dashboard preset JSON (Run Settings → Save preset)")
@@ -575,6 +749,9 @@ def main() -> int:
     ap.add_argument("--no-indicators", action="store_true")
     ap.add_argument("--stage-csv", help="write every signal dropped at the traced signal's stage")
     ap.add_argument("--limit", type=int, default=40, help="rows printed per list (0 = all)")
+    ap.add_argument("--table", help="write one row per detected signal with every check (.md or .csv)")
+    ap.add_argument("--table-from", help="only signals on/after this date YYYY-MM-DD in --table "
+                                         "(the run itself still starts at --start)")
     args = ap.parse_args()
 
     with contextlib.redirect_stdout(io.StringIO()):
@@ -629,6 +806,22 @@ def main() -> int:
     print(f"  duplicate signal keys (same candle + direction): {len(dup)} | ABSENT (silent drops): {len(absent)}")
     for k, v in absent[:args.limit or None]:
         print(f"    ABSENT {k[0]} {k[1]}")
+
+    if args.table:
+        since = datetime.strptime(args.table_from, "%Y-%m-%d") if args.table_from else None
+        table = signal_table(bt, bcfg, args.tf, candles, rec, verdicts, rows, since)
+        write_table(args.table, table)
+        part = {k: v for k, v in verdicts.items() if since is None or k[0] >= since}
+        n_trade = sum(1 for v in part.values() if v[0] == "ledger")
+        n_skip = sum(1 for v in part.values() if v[0] == "overlap")
+        n_ign = sum(1 for v in part.values() if v[0] not in ("ledger", "overlap", "ABSENT"))
+        n_abs = sum(1 for v in part.values() if v[0] == "ABSENT")
+        n_dup = sum(1 for k in dup if since is None or k[0] >= since)
+        print(f"\n== TABLE {len(table)} signal rows → {args.table}"
+              + (f" (signals from {since:%Y-%m-%d})" if since else ""))
+        print(f"  signals {len(part)} = trades {n_trade} + skipped overlap {n_skip} + ignored {n_ign}"
+              f" | ABSENT {n_abs} | duplicates {n_dup} | "
+              f"{'balanced' if len(part) == n_trade + n_skip + n_ign and not n_abs else 'NOT BALANCED'}")
 
     if args.stage_csv and stage and not isinstance(stage, tuple) and stage not in ("ledger", "data"):
         sel = sorted((k, v) for k, v in verdicts.items() if v[0] == stage)

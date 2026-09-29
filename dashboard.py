@@ -63,6 +63,7 @@ import threading
 import traceback
 from datetime import datetime, timezone
 from enum import Enum
+from html import escape as html_escape
 from typing import Any, Dict, List, Optional, Tuple, Set
 
 from PySide6.QtCore import Qt, Signal, QObject, QTimer, QDir, QPointF, QSettings, QRectF, QUrl, QThread, QTime
@@ -147,6 +148,7 @@ import live_accounts
 from live_account_ipc import AccountWorkerHandle, apply_worker_event
 import live_history
 from live_history_view import LiveHistoryDialog
+import run_manifest
 import session_state
 
 
@@ -1320,6 +1322,50 @@ INVERTED_ENTRY_EXIT_FIELD_NAMES = {
 HAMMER_ONLY_FIELD_NAMES = {
     f[0] for f in HAMMER_SHAPE_FIELDS + DIRECTION_FIELDS
 } | INVERTED_ENTRY_EXIT_FIELD_NAMES
+PATTERN_SPECIFIC_FIELD_NAMES = (
+    HAMMER_ONLY_FIELD_NAMES | DOJI_ONLY_FIELD_NAMES
+    | HAMMER_WITH_CANDLES_SHAPE_FIELD_NAMES | CONTEXT_PATTERN_FIELD_NAMES
+)
+
+
+# Machine-specific; the data a run actually used is shown by its data manifest instead.
+PRESET_COMPARE_SKIP_FIELDS = {"data_root"}
+
+
+def _same_setting(a: Any, b: Any) -> bool:
+    """Preset vs screen value: booleans and numbers by value ('1.50' == 1.5), text trimmed."""
+    def norm(v: Any) -> Any:
+        if isinstance(v, bool):
+            return v
+        s = "" if v is None else str(v).strip()
+        if s.lower() in ("true", "false"):
+            return s.lower() == "true"
+        try:
+            return float(s)
+        except ValueError:
+            return s
+    x, y = norm(a), norm(b)
+    if isinstance(x, float) and isinstance(y, float):
+        return abs(x - y) <= 1e-9 * max(1.0, abs(x), abs(y))
+    return x == y
+
+
+def _field_visible_for_pattern(name: str, pattern: str) -> bool:
+    """Whether a Parameters field is shown (and used) for this pattern label."""
+    is_hwc = hammer_context_logic.is_context_pattern_label(pattern)
+    if name in CONTEXT_PATTERN_FIELD_NAMES:
+        if name in ENTRY_PULLBACK_FIELD_NAMES:
+            return pattern == hammer_context_logic.PATTERN_LABEL_35
+        return is_hwc
+    if name in HAMMER_WITH_CANDLES_SHAPE_FIELD_NAMES:
+        return is_hwc
+    if name in DOJI_ONLY_FIELD_NAMES:
+        return pattern == "Doji"
+    if name in HAMMER_ONLY_FIELD_NAMES:
+        if name in DIRECTION_FIELD_NAMES or name in HAMMER_RATIO_FIELD_NAMES:
+            return pattern == "Hammer"
+        return pattern == "Hammer" or is_hwc
+    return True
 
 CLASSIC_ENTRY_EXIT_FIELDS = [
     ("entry_rule", "Entry Rule", FIELD_TYPE_DROPDOWN, enum_choices(logic.EntryRule)),
@@ -3006,15 +3052,17 @@ class BacktestWorker(QObject):
     finished = Signal(dict, str, str)   # tables, output_dir, plots_dir
     failed = Signal(str, str)            # error_msg, traceback_str
 
-    def __init__(self, backtest_config: backtest.BacktestConfig):
+    def __init__(self, backtest_config: backtest.BacktestConfig,
+                 manifest_extra: Optional[Dict[str, Any]] = None):
         super().__init__()
         self.backtest_config = backtest_config
+        self.manifest_extra = manifest_extra
 
     def run(self):
         try:
             import plotting
 
-            tables = backtest.run_backtest_and_export(self.backtest_config)
+            tables = backtest.run_backtest_and_export(self.backtest_config, self.manifest_extra)
 
             plots_dir = os.path.join(DEFAULT_PLOTS_DIR, self.backtest_config.run_name)
             plot_config = plotting.PlottingConfig(
@@ -3078,6 +3126,8 @@ class FetchDataWorker(QThread):
                 api_lock=self._job.get("api_lock"),
                 log=lambda msg: self.log_line.emit(str(msg)),
                 should_stop=lambda: self._stop,
+                expected_login=int(self._job.get("expected_login") or 0),
+                account_name=str(self._job.get("account_name") or ""),
             )
             self.finished_ok.emit(result)
         except Exception as e:
@@ -3619,6 +3669,14 @@ class FetchDataDialog(QDialog):
 
         # Per-account history: data/<slug>/<symbol>/<tf>/…
         flat_under_root = False
+        desk = getattr(d, "_live_desk", None)
+        conflict = desk.data_folder_conflict(acc.id) if (acc is not None and desk is not None) else ""
+        if conflict:
+            QMessageBox.warning(
+                self, "Fetch",
+                f"{conflict}\n\nLive → edit the account → Data folder name. Nothing was fetched.",
+            )
+            return
         if acc is not None:
             account_root = self._account_data_root_path(acc)
             os.makedirs(account_root, exist_ok=True)
@@ -3636,7 +3694,6 @@ class FetchDataDialog(QDialog):
 
         acc_id = acc.id if acc is not None else ""
         acc_name = acc.name if acc is not None else "Live Settings"
-        desk = getattr(d, "_live_desk", None)
         active_id = str(getattr(desk, "active_account_id", "") or "") if desk else ""
 
         # Prefer Live's MT5 connection for THIS account — never second initialize/shutdown.
@@ -3711,6 +3768,8 @@ class FetchDataDialog(QDialog):
             "mt5_module": shared_mt5,
             "own_connection": own_connection,
             "api_lock": api_lock,
+            "expected_login": int(creds.login or 0),
+            "account_name": acc_name,
         }
         self.log_view.clear()
         mt_label = market or "auto-detect"
@@ -3747,6 +3806,8 @@ class FetchDataDialog(QDialog):
                     market_type=market,
                     auto_detect_market=True,
                     flat_under_root=flat_under_root,
+                    expected_login=int(creds.login or 0),
+                    account_name=acc_name,
                 )
             except Exception as exc:
                 self._fetch_via_worker = False
@@ -3855,6 +3916,33 @@ class FetchDataDialog(QDialog):
                 f"Done.\n\nMarket: {market}\nCandles written: {total}\n\n"
                 f"Backtest data folder set to:\n{write_root}"
             )
+        source = result.get("source") or {}
+        if source.get("server"):
+            detail += f"\n\nCandles from: {source['server']} (login {source.get('login') or '?'})"
+        check_lines, warn_lines = [], []
+        for entry in result.get("results") or []:
+            try:
+                _sym, tf, res = entry
+            except (TypeError, ValueError):
+                continue
+            ver = res.get("verify") if isinstance(res, dict) else None
+            if not ver:
+                continue
+            state = "OK" if ver.get("ok") else "PROBLEMS"
+            check_lines.append(
+                f"{tf}: {ver.get('candles', 0):,} candles {ver.get('first')} → {ver.get('last')} · "
+                f"duplicates {ver.get('duplicates', 0)} · unexpected gaps {ver.get('gaps_unexpected', 0)} · {state}"
+            )
+            warn_lines += [f"{tf}: {w}" for w in res.get("verify_warnings") or []]
+        if check_lines:
+            detail += "\n\nFile check:\n" + "\n".join(check_lines)
+        if warn_lines:
+            detail += "\n\n" + "\n".join(warn_lines[:12])
+            if len(warn_lines) > 12:
+                detail += f"\n… {len(warn_lines) - 12} more in the Fetch log"
+        if result.get("verify_problems"):
+            QMessageBox.warning(self, "Fetch complete — check the data", detail)
+            return
         QMessageBox.information(self, "Fetch complete", detail)
 
     def _on_fetch_failed(self, detail: str):
@@ -6233,6 +6321,7 @@ class BacktestDashboard(QMainWindow):
             self.last_backtest_config = session_state.load_run_config(
                 session_state.run_config_path(DEFAULT_OUTPUT_DIR)
             )
+            self._show_run_manifest(output_dir)
             self._display_metrics(tables)
             self._display_charts(plots_dir)
 
@@ -6252,6 +6341,7 @@ class BacktestDashboard(QMainWindow):
         saved_at = str(data.get("saved_at") or "").replace("T", " ")
         run_note = " and last backtest results" if tables is not None else ""
         self._set_app_status(f"Restored your last session{run_note} (saved {saved_at}).")
+        self._warn_if_screen_differs_from_preset()
 
     def closeEvent(self, event):
         self._save_session_state(force=True)
@@ -7394,37 +7484,8 @@ class BacktestDashboard(QMainWindow):
         is_hammer_with_candles = hammer_context_logic.is_context_pattern_label(pattern)
         is_plain_hammer = pattern == "Hammer"
 
-        for name in HAMMER_ONLY_FIELD_NAMES:
-            if name in DIRECTION_FIELD_NAMES:
-                visible = is_plain_hammer
-            elif name in HAMMER_RATIO_FIELD_NAMES:
-                visible = is_plain_hammer
-            else:
-                visible = is_plain_hammer or is_hammer_with_candles
-            if name in self.field_widgets:
-                self.field_widgets[name].setVisible(visible)
-            if name in self.field_labels:
-                self.field_labels[name].setVisible(visible)
-
-        for name in DOJI_ONLY_FIELD_NAMES:
-            visible = is_doji
-            if name in self.field_widgets:
-                self.field_widgets[name].setVisible(visible)
-            if name in self.field_labels:
-                self.field_labels[name].setVisible(visible)
-
-        for name in HAMMER_WITH_CANDLES_SHAPE_FIELD_NAMES:
-            visible = is_hammer_with_candles
-            if name in self.field_widgets:
-                self.field_widgets[name].setVisible(visible)
-            if name in self.field_labels:
-                self.field_labels[name].setVisible(visible)
-
-        for name in CONTEXT_PATTERN_FIELD_NAMES:
-            if name in ENTRY_PULLBACK_FIELD_NAMES:
-                visible = pattern == hammer_context_logic.PATTERN_LABEL_35
-            else:
-                visible = is_hammer_with_candles
+        for name in PATTERN_SPECIFIC_FIELD_NAMES:
+            visible = _field_visible_for_pattern(name, pattern)
             if name in self.field_widgets:
                 self.field_widgets[name].setVisible(visible)
             if name in self.field_labels:
@@ -8248,8 +8309,13 @@ class BacktestDashboard(QMainWindow):
                 except Exception:
                     pass
                 if hasattr(self, "data_account_path_label"):
+                    conflict = desk.data_folder_conflict(acc.id)
+                    warn = (
+                        f"<br><span style='color:#C5221F'><b>Shared folder:</b> {html_escape(conflict)}</span>"
+                        if conflict else ""
+                    )
                     self.data_account_path_label.setText(
-                        f"Backtest will load from <code>{path}/&lt;SYMBOL&gt;/&lt;timeframe&gt;/</code>"
+                        f"Backtest will load from <code>{path}/&lt;SYMBOL&gt;/&lt;timeframe&gt;/</code>{warn}"
                     )
                     self.data_account_path_label.setTextFormat(Qt.RichText)
                 return
@@ -14196,6 +14262,28 @@ class BacktestDashboard(QMainWindow):
         layout = QVBoxLayout(wrap)
         layout.setContentsMargins(8, 14, 14, 14)
 
+        # Above every Results tab, so a screenshot of any of them names the data it came from.
+        banner_row = QHBoxLayout()
+        self.run_data_banner = QLabel()
+        self.run_data_banner.setObjectName("runDataBanner")
+        self.run_data_banner.setWordWrap(True)
+        self.run_data_banner.setTextFormat(Qt.RichText)
+        self.run_data_banner.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.run_data_banner.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.run_data_banner.setMinimumWidth(200)
+        banner_row.addWidget(self.run_data_banner, 1)
+        self.run_data_details_btn = QPushButton("Data details…")
+        self.run_data_details_btn.setObjectName("secondaryButton")
+        self.run_data_details_btn.setToolTip(
+            "Full data manifest of this run: every file with SHA-256, candle counts, "
+            "date range, account/server, preset and build."
+        )
+        self.run_data_details_btn.clicked.connect(self._show_run_manifest_dialog)
+        banner_row.addWidget(self.run_data_details_btn, 0, Qt.AlignTop)
+        layout.addLayout(banner_row)
+        self._run_manifest: Dict[str, Any] = {}
+        self._show_run_manifest("")
+
         self.results_tabs = QTabWidget()
         self.results_tabs.setObjectName("resultsMainTabs")
         layout.addWidget(self.results_tabs, 1)
@@ -15028,6 +15116,15 @@ class BacktestDashboard(QMainWindow):
     # RUN BUTTON HANDLER (threaded, same pattern as dashboard.py)
     # ------------------------------------------------------------------
     def _on_run_clicked(self):
+        preset_state = self._preset_state_for_run()
+        if preset_state.get("differences"):
+            choice = self._ask_preset_drift(preset_state)
+            if choice is None:
+                return
+            if choice == "load":
+                if not self._load_preset_file(preset_state["file"]):
+                    return
+                preset_state = self._preset_state_for_run()
         try:
             strategy_config = self._build_strategy_config()
             backtest_config = self._build_backtest_config(strategy_config)
@@ -15104,25 +15201,43 @@ class BacktestDashboard(QMainWindow):
             if not found_any:
                 missing_csv.append(tf_folder)
         if missing_csv:
-            roots = ", ".join(f"{lbl}:{root}" for lbl, root, _s in targets)
             market_label = (
                 market_pref.value if hasattr(market_pref, "value") else str(market_pref)
             )
+            details = []
+            for tf_folder in missing_csv:
+                for label, eff_root, eff_sym in targets:
+                    why = backtest.describe_missing_timeframe(
+                        backtest_config.data_root, eff_sym, tf_folder, label, anchor_dir=APP_DIR,
+                    )
+                    details.append(f"  • {tf_folder} ({label}):\n      {why}")
             QMessageBox.critical(
                 self, "CSV data not found",
-                "No price CSV files found for:\n  • "
-                + "\n  • ".join(missing_csv)
-                + f"\n\nMarket data setting: {market_label}\n"
-                f"Looking under:\n{roots}\n\n"
-                "Use Run Settings → Market data: Spot / Futures / Both."
+                f"No price CSV files for symbol '{backtest_config.symbol}' "
+                f"(Market data = {market_label}):\n\n"
+                + "\n".join(details)
+                + "\n\nFetch that timeframe (Fetch → tick it → Start), or for custom "
+                "minutes use Fetch → Convert 1min. If the data is in another folder, "
+                "pick it under Run Settings → Use data from."
             )
             return
 
         self.run_button.setEnabled(False)
         self._set_app_status("Running backtest... this may take a moment.")
         self.progress_bar.setVisible(True)
+        self._set_run_data_banner(
+            f"<b>Running…</b> {html_escape(backtest_config.symbol)} "
+            f"{html_escape(', '.join(backtest_config.timeframes_to_test))} from "
+            f"<code>{html_escape(backtest_config.data_root)}</code> — the data used appears here when it finishes.",
+            warn=False,
+        )
 
-        self._worker = BacktestWorker(backtest_config)
+        combo = getattr(self, "data_account_combo", None)
+        manifest_extra = {
+            "preset": preset_state,
+            "data_account_choice": combo.currentText() if combo is not None else "",
+        }
+        self._worker = BacktestWorker(backtest_config, manifest_extra)
         self._worker.finished.connect(self._on_run_complete)
         self._worker.failed.connect(self._on_run_failed)
 
@@ -15138,6 +15253,7 @@ class BacktestDashboard(QMainWindow):
         self.last_trade_ledger_path = os.path.join(output_dir, "trade_ledger.csv")
         self.last_backtest_config = getattr(self._worker, "backtest_config", None)
 
+        self._show_run_manifest(output_dir)
         self._display_metrics(tables)
         self._display_charts(plots_dir)
 
@@ -15154,6 +15270,79 @@ class BacktestDashboard(QMainWindow):
                 session_state.run_config_path(DEFAULT_OUTPUT_DIR), self.last_backtest_config,
             )
         QTimer.singleShot(0, lambda: self._save_session_state(force=True))
+
+    def _set_run_data_banner(self, text: str, *, warn: bool) -> None:
+        label = getattr(self, "run_data_banner", None)
+        if label is None or not _qt_widget_valid(label):
+            return
+        bg, border = ("#FEF7E0", "#F9AB00") if warn else ("#F1F3F4", "#DADCE0")
+        label.setStyleSheet(
+            f"QLabel#runDataBanner {{ background: {bg}; border: 1px solid {border}; "
+            "border-radius: 6px; padding: 6px 8px; }"
+        )
+        label.setText(text)
+
+    def _show_run_manifest(self, output_dir: str) -> None:
+        """Banner above Results from output_dir/data_manifest.json (what the run was fed)."""
+        manifest = run_manifest.load(output_dir) if output_dir else {}
+        self._run_manifest = manifest
+        btn = getattr(self, "run_data_details_btn", None)
+        if btn is not None and _qt_widget_valid(btn):
+            btn.setEnabled(bool(manifest))
+        if not manifest:
+            text = (
+                "No data manifest for these results (made by an older version) — run the backtest again "
+                "to record the exact data files used."
+                if output_dir else
+                "After a run, the exact data files, candle range, account and preset used appear here."
+            )
+            self._set_run_data_banner(html_escape(text), warn=bool(output_dir))
+            self.run_data_banner.setToolTip("")
+            return
+        self.run_data_banner.setToolTip("\n".join(
+            f"{i['timeframe']}: {i['symbol_dir']}" for i in manifest.get("inputs", [])
+        ))
+        diffs = (manifest.get("preset") or {}).get("differences") or []
+        bad_check = [i["timeframe"] for i in manifest.get("inputs", []) if not (i.get("check") or {}).get("ok", True)]
+        lines = [html_escape(line) for line in run_manifest.screen_lines(manifest)]
+        if diffs:
+            lines.append(
+                f"<span style='color:#C5221F'><b>This run used settings that differ from preset "
+                f"{html_escape(str(manifest['preset'].get('file')))} in {len(diffs)} place(s)</b> "
+                "— see Data details.</span>"
+            )
+        if bad_check:
+            lines.append(
+                f"<span style='color:#C5221F'><b>Data file check found problems</b> in "
+                f"{html_escape(', '.join(bad_check))} — see Data details.</span>"
+            )
+        self._set_run_data_banner("<b>Data used:</b> " + "<br>".join(lines), warn=bool(diffs or bad_check))
+
+    def _show_run_manifest_dialog(self) -> None:
+        manifest = getattr(self, "_run_manifest", None) or {}
+        if not manifest:
+            QMessageBox.information(self, "Data details", "Run a backtest first.")
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Data manifest — {manifest.get('run_name', '')}")
+        dlg.resize(980, 620)
+        lay = QVBoxLayout(dlg)
+        view = QPlainTextEdit(run_manifest.to_text(manifest))
+        view.setReadOnly(True)
+        view.setLineWrapMode(QPlainTextEdit.NoWrap)
+        lay.addWidget(view, 1)
+        row = QHBoxLayout()
+        open_btn = QPushButton("Open output folder")
+        open_btn.setObjectName("secondaryButton")
+        open_btn.clicked.connect(lambda: self._open_folder(manifest.get("output_dir")))
+        close_btn = QPushButton("Close")
+        close_btn.setObjectName("secondaryButton")
+        close_btn.clicked.connect(dlg.accept)
+        row.addWidget(open_btn)
+        row.addStretch()
+        row.addWidget(close_btn)
+        lay.addLayout(row)
+        dlg.exec()
 
     def _show_results_metrics(self) -> None:
         """Results panel in front, Metrics tab selected (numbers before charts)."""
@@ -15461,6 +15650,7 @@ class BacktestDashboard(QMainWindow):
         self.progress_bar.setVisible(False)
         self.run_button.setEnabled(True)
         self._set_app_status("Backtest failed. See error details.")
+        self._show_run_manifest(self.last_output_dir or "")
         print(traceback_str)
         QMessageBox.critical(self, "Backtest Failed",
                               f"{error_msg}\n\n(Full details printed to console.)")
@@ -15625,7 +15815,13 @@ class BacktestDashboard(QMainWindow):
                 )
             else:
                 clock_note = " Entry Time Ist / Exit Time Ist are Indian clock."
-            self.trade_ledger_note.setText(note + clock_note)
+            manifest = getattr(self, "_run_manifest", None) or {}
+            data_note = (
+                f" Data fingerprint {str(manifest.get('data_fingerprint', ''))[:12]} "
+                f"(run {manifest.get('run_name', '')})."
+                if manifest else ""
+            )
+            self.trade_ledger_note.setText(note + clock_note + data_note)
 
         self._trade_ledger_display_df = view
         prefer = [
@@ -16827,6 +17023,132 @@ class BacktestDashboard(QMainWindow):
         self._refresh_sizing_field_highlights()
         self._refresh_live_strategy_summary()
 
+    def _setting_label(self, name: str) -> str:
+        label = self.field_labels.get(name) if hasattr(self, "field_labels") else None
+        text = label.text().strip().rstrip(":") if label is not None else ""
+        return f"{text} ({name})" if text else name
+
+    def _preset_snapshot_differences(self, saved: dict, now: dict) -> List[str]:
+        """Settings that differ between a saved preset snapshot and the form, in words."""
+        pattern = str(now.get("pattern") or "")
+        out: List[str] = []
+        if str(saved.get("pattern") or "") != pattern:
+            out.append(f"Pattern: preset {saved.get('pattern')!r} · screen {pattern!r}")
+        sf, nf = saved.get("fields") or {}, now.get("fields") or {}
+        for name in sorted(set(sf) & set(nf)):
+            if name in PRESET_COMPARE_SKIP_FIELDS or not _field_visible_for_pattern(name, pattern):
+                continue
+            if not _same_setting(sf[name], nf[name]):
+                out.append(f"{self._setting_label(name)}: preset {sf[name]!r} · screen {nf[name]!r}")
+        for section, title in (("timeframes", "Timeframe"), ("custom_timeframes", "Custom timeframe")):
+            st, nt = saved.get(section) or {}, now.get(section) or {}
+            for tf in sorted(set(st) & set(nt)):
+                a, b = st[tf] or {}, nt[tf] or {}
+                if "enabled" in a and "enabled" in b and bool(a["enabled"]) != bool(b["enabled"]):
+                    out.append(f"{title} {tf}: preset {'on' if a['enabled'] else 'off'} · "
+                               f"screen {'on' if b['enabled'] else 'off'}")
+                if not (a.get("enabled", True) or b.get("enabled", True)):
+                    continue
+                for key in ("rr", "sl"):
+                    if key in a and key in b and not _same_setting(a[key], b[key]):
+                        out.append(f"{title} {tf} {key.upper()}: preset {a[key]!r} · screen {b[key]!r}")
+            for tf in sorted(set(st) - set(nt)):
+                if (st[tf] or {}).get("enabled"):
+                    out.append(f"{title} {tf}: on in preset, missing on screen")
+        ss, ns = saved.get("sessions") or {}, now.get("sessions") or {}
+        for key in sorted(set(ss) & set(ns)):
+            if not _same_setting(ss[key], ns[key]):
+                out.append(f"Session / time filter {key}: preset {ss[key]!r} · screen {ns[key]!r}")
+        si, ni = sorted(saved.get("indicators_added") or []), sorted(now.get("indicators_added") or [])
+        if "indicators_added" in saved and si != ni:
+            out.append(f"Indicators: preset {', '.join(si) or 'none'} · screen {', '.join(ni) or 'none'}")
+        return out
+
+    def _preset_state_for_run(self) -> Dict[str, Any]:
+        """
+        Selected preset vs the settings on screen. Compared with the form as it was right
+        after that file was loaded/saved here; otherwise (e.g. restored from last session)
+        with the file itself.
+        """
+        combo = getattr(self, "preset_combo", None)
+        filename = str(combo.currentData() or "") if combo is not None else ""
+        if not filename:
+            return {"file": ""}
+        path = self._preset_path(filename)
+        try:
+            with open(path, "rb") as f:
+                blob = f.read()
+            saved = json.loads(blob.decode("utf-8"))
+        except (OSError, ValueError) as e:
+            return {"file": filename, "path": path, "sha256": "",
+                    "differences": [f"Preset file could not be read: {e}"]}
+        sha = hashlib.sha256(blob).hexdigest()
+        now = self._collect_preset_snapshot()
+        base = getattr(self, "_preset_baseline", None)
+        if base and base[0] == filename and base[1] == sha:
+            diffs = self._preset_snapshot_differences(base[2], now)
+            compared = "form right after this preset was loaded/saved"
+        else:
+            diffs = self._preset_snapshot_differences(saved if isinstance(saved, dict) else {}, now)
+            compared = ("preset file (it changed on disk after it was loaded)" if base and base[0] == filename
+                        else "preset file (not loaded in this session — settings came from the last session)")
+        return {
+            "file": filename,
+            "path": path,
+            "sha256": sha,
+            "saved_at": str((saved or {}).get("saved_at", "")) if isinstance(saved, dict) else "",
+            "compared_with": compared,
+            "differences": diffs,
+        }
+
+    def _remember_preset_baseline(self, filename: str) -> None:
+        try:
+            with open(self._preset_path(filename), "rb") as f:
+                sha = hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            self._preset_baseline = None
+            return
+        self._preset_baseline = (filename, sha, self._collect_preset_snapshot())
+
+    def _ask_preset_drift(self, state: Dict[str, Any]) -> Optional[str]:
+        """'screen' / 'load' / None (cancel) when the form differs from the selected preset."""
+        diffs = state.get("differences") or []
+        shown = "\n".join(f"• {d}" for d in diffs[:15])
+        more = f"\n… and {len(diffs) - 15} more" if len(diffs) > 15 else ""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("Settings differ from the preset")
+        box.setText(
+            f"The settings on screen differ from preset '{state['file']}' in {len(diffs)} place(s) "
+            f"(compared with the {state.get('compared_with', 'preset file')}):\n\n{shown}{more}\n\n"
+            "Which settings should this run use? The choice is recorded in the run's data manifest."
+        )
+        load_btn = box.addButton("Load preset and run", QMessageBox.AcceptRole)
+        screen_btn = box.addButton("Run with settings on screen", QMessageBox.DestructiveRole)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(load_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is load_btn:
+            return "load"
+        if clicked is screen_btn:
+            return "screen"
+        return None
+
+    def _warn_if_screen_differs_from_preset(self) -> None:
+        """After restoring the last session: flag a form that no longer matches its preset."""
+        try:
+            state = self._preset_state_for_run()
+        except Exception:
+            return
+        diffs = state.get("differences") or []
+        if diffs:
+            self._set_app_status(
+                f"Settings on screen differ from preset '{state['file']}' in {len(diffs)} place(s) — "
+                "Load preset to use the saved values (Run will ask).",
+                tooltip="\n".join(diffs[:30]),
+            )
+
     def _save_preset_dialog(self):
         name, ok = QInputDialog.getText(
             self,
@@ -16886,6 +17208,11 @@ class BacktestDashboard(QMainWindow):
         os.makedirs(PRESETS_DIR, exist_ok=True)
         path = self._preset_path(filename)
         payload = self._collect_preset_snapshot()
+        if not hammer_context_logic.is_35_pattern_label(payload.get("pattern", "")):
+            # The pullback box is hidden and forced to 0 outside Hammer with candle 35%;
+            # its leftover text must not be saved next to trade_rules' real value.
+            for name in ENTRY_PULLBACK_FIELD_NAMES:
+                payload.get("fields", {}).pop(name, None)
         payload["display_name"] = display_name
         try:
             from API.preset_meta import stamp_preset_meta
@@ -16900,6 +17227,7 @@ class BacktestDashboard(QMainWindow):
             QMessageBox.critical(self, "Save Failed", str(e))
             return False
         self._active_preset_file = filename
+        self._remember_preset_baseline(filename)
         self._refresh_preset_combo(keep_selection=True)
         idx = self.preset_combo.findData(filename)
         if idx >= 0:
@@ -16921,21 +17249,26 @@ class BacktestDashboard(QMainWindow):
                 "and run backtests without any preset.",
             )
             return
+        self._load_preset_file(str(filename))
+
+    def _load_preset_file(self, filename: str) -> bool:
         path = self._preset_path(filename)
         if not os.path.isfile(path):
             QMessageBox.warning(self, "Missing File", f"Could not find:\n{path}")
             self._refresh_preset_combo()
-            return
+            return False
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
         except (OSError, json.JSONDecodeError) as e:
             QMessageBox.critical(self, "Load Failed", str(e))
-            return
+            return False
         self._apply_preset_snapshot(data)
         self._active_preset_file = filename
+        self._remember_preset_baseline(filename)
         self._set_app_status(f"Loaded saved settings from {filename}.")
         self._refresh_live_strategy_summary()
+        return True
 
     def _delete_selected_preset(self):
         filename = self.preset_combo.currentData()

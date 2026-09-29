@@ -13,6 +13,10 @@ from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Optional, Tuple
 
 import csv
+import json
+
+import data_paths
+import data_quality
 
 try:
     from broker import ensure_mt5_symbol_visible
@@ -187,36 +191,49 @@ def resolve_write_root(
     *,
     prefer_legacy_spot: bool = True,
     flat_under_root: bool = False,
+    aliases: Tuple[str, ...] = (),
 ) -> str:
     """
     Folder that should contain <symbol>/<timeframe>/ for this fetch.
 
-    flat_under_root=True (per Live account): write directly under output_root
+    flat_under_root=True (per Live account): spot writes directly under output_root
         data/<account_slug>/<symbol>/…
-    without nesting spot/futures.
+    and futures (market_type="futures") under data/<account_slug>/futures/<symbol>/…,
+    which is where the backtest looks for Market data = Futures.
 
     Spot + prefer_legacy_spot: if legacy data/<symbol> exists and
     data/spot/<symbol> does not, keep writing into the legacy folder so
     existing client data updates in place. New installs use data/spot/.
+    aliases: other names of the same symbol (broker name, e.g. XAUUSD.r).
     """
+    names = (symbol,) + tuple(aliases)
     if flat_under_root:
         root = os.path.normpath(_root(output_root))
         # Peel accidental …/spot or …/futures so account roots stay flat
         base = os.path.basename(root).lower()
         if base in MARKET_TYPES:
             root = os.path.dirname(root) or root
+        if market_type and normalize_market_type(market_type) == MARKET_FUTURES:
+            root = os.path.join(root, MARKET_FUTURES)
         ensure_dir(root)
         return root
 
     mt = normalize_market_type(market_type)
     preferred = market_data_root(output_root, mt)
-    preferred_sym = os.path.join(preferred, symbol)
     if mt == MARKET_SPOT and prefer_legacy_spot:
-        legacy = os.path.join(_root(output_root), symbol)
-        if os.path.isdir(legacy) and not os.path.isdir(preferred_sym):
+        if (data_paths.find_symbol_folder(_root(output_root), names)
+                and not data_paths.find_symbol_folder(preferred, names)):
             return _root(output_root)
     ensure_dir(preferred)
     return preferred
+
+
+def disk_symbol_folder(write_root: str, symbol: str, mt5_symbol: str = "") -> str:
+    """
+    Symbol folder to write under write_root: the folder already holding this symbol
+    (typed name or broker name, any suffix), else the typed name.
+    """
+    return data_paths.find_symbol_folder(write_root, [symbol, mt5_symbol]) or symbol
 
 
 def month_folder(symbol: str, timeframe_label: str, year: int,
@@ -587,6 +604,32 @@ def fetch_from_mt5(mt5, symbol: str, mt5_timeframe_name: str, start: datetime, e
     return None  # explicit failure, distinct from [] (genuinely empty period)
 
 
+def forming_bar_open(mt5, symbol: str, mt5_timeframe_name: str, api_lock=None) -> Optional[datetime]:
+    """
+    Open time of the bar MT5 is still building (position 0), in the same broker-time
+    base as copy_rates_range. None when MT5 does not answer.
+    """
+    try:
+        with _hold_mt5_lock(api_lock):
+            rates = mt5.copy_rates_from_pos(symbol, getattr(mt5, mt5_timeframe_name), 0, 1)
+    except Exception:
+        return None
+    bars = _rates_to_candles(rates)
+    return bars[-1]["datetime"] if bars else None
+
+
+def drop_forming_bar(candles: List[dict], cutoff: Optional[datetime]) -> List[dict]:
+    """
+    Keep only closed bars. With no cutoff from MT5 the newest bar is dropped as a
+    precaution — the next update re-reads it from the last stored bar anyway.
+    """
+    if not candles:
+        return candles
+    if cutoff is None:
+        return candles[:-1]
+    return [c for c in candles if c["datetime"] < cutoff]
+
+
 # ============================================================================
 # SECTION 5: DATA SOURCE -- MOCK FETCH
 # ============================================================================
@@ -599,7 +642,8 @@ def fetch_from_mock(symbol: str, timeframe_label: str, start: datetime, end: dat
 
     step = timedelta(minutes=minutes_per_candle)
     candles = []
-    t = start
+    t = _as_utc(start).replace(tzinfo=None)
+    end = min(_as_utc(end), datetime.now(timezone.utc)).replace(tzinfo=None)
     price = seed_price
     rng = random.Random(f"{symbol}-{timeframe_label}")
 
@@ -647,13 +691,16 @@ CSV_COLUMNS = ["datetime", "open", "high", "low", "close", "volume"]
 
 
 def write_csv(filepath: str, candles: List[dict]) -> None:
-    with open(filepath, "w", newline="") as f:
+    # Written beside the target and swapped in, so a crash mid-write never leaves half a month.
+    tmp = filepath + ".tmp"
+    with open(tmp, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
         writer.writeheader()
         for c in candles:
             row = dict(c)
             row["datetime"] = c["datetime"].strftime("%Y-%m-%d %H:%M:%S")
             writer.writerow(row)
+    os.replace(tmp, filepath)
 
 
 def append_to_full_history(filepath: str, candles: List[dict]) -> None:
@@ -761,7 +808,8 @@ def detect_latest_bar(
     if latest is not None:
         return latest
 
-    full_path = full_history_csv_path(symbol, timeframe_label, output_root=output_root)
+    full_path = os.path.join(_root(output_root), symbol, timeframe_label,
+                             f"{symbol}_{timeframe_label}_FULL.csv")
     return _last_csv_datetime(full_path)
 
 
@@ -924,6 +972,104 @@ def print_quality_report(symbol: str, report: dict) -> None:
 
 
 # ============================================================================
+# SECTION 6C: WHERE THE CANDLES CAME FROM
+# ============================================================================
+#
+# Every symbol folder Fetch writes gets a _source.json naming the MT5 server (the
+# broker price feed) and the logins that filled it. A folder only ever takes candles
+# from one server: prices and bar times differ between brokers, so a second feed
+# mixed into the same files would silently change every backtest on them.
+
+SOURCE_FILE = data_paths.SOURCE_FILE
+MOCK_SERVER = "MOCK (test data)"
+read_source_stamp = data_paths.read_source_stamp
+
+
+def connected_source(mt5, *, use_mock: bool, expected_login: int = 0, api_lock=None) -> dict:
+    """
+    Login / server of the MT5 session Fetch is about to read. Raises when the terminal
+    is offline (its history would be stale) or logged into another login than asked.
+    """
+    if use_mock:
+        return {"login": 0, "server": MOCK_SERVER, "company": "", "name": ""}
+    with _hold_mt5_lock(api_lock):
+        try:
+            term = mt5.terminal_info()
+        except Exception:
+            term = None
+        try:
+            info = mt5.account_info()
+        except Exception:
+            info = None
+    if term is not None and getattr(term, "connected", True) is False:
+        raise RuntimeError(
+            "MT5 terminal is open but not connected to the broker server — its history "
+            "would be stale. Reconnect MT5 (bottom-right status must show a ping), then Fetch again."
+        )
+    source = {
+        "login": int(getattr(info, "login", 0) or 0),
+        "server": str(getattr(info, "server", "") or ""),
+        "company": str(getattr(info, "company", "") or ""),
+        "name": str(getattr(info, "name", "") or ""),
+    }
+    if expected_login and source["login"] and int(expected_login) != source["login"]:
+        raise RuntimeError(
+            f"MT5 is logged into {source['login']} @ {source['server'] or '?'}, but this Fetch is "
+            f"for login {int(expected_login)}. Nothing was written. Log that terminal into "
+            f"{int(expected_login)} (or pick the matching account in Fetch) and try again."
+        )
+    return source
+
+
+def _same_server(a: str, b: str) -> bool:
+    return (a or "").strip().lower() == (b or "").strip().lower()
+
+
+def check_source_stamp(symbol_dir: str, source: dict) -> None:
+    """Refuse to add candles from another server to a folder already stamped with one."""
+    stamped = read_source_stamp(symbol_dir).get("server", "")
+    current = source.get("server", "")
+    if stamped and current and not _same_server(stamped, current):
+        raise RuntimeError(
+            f"{symbol_dir} holds candles from server '{stamped}', but this MT5 session is on "
+            f"'{current}'. Candles from two feeds must not be mixed, so nothing was written.\n"
+            "Give this account its own data folder (Live → account → Data folder name) "
+            "or fetch with the account that filled this folder."
+        )
+
+
+def write_source_stamp(symbol_dir: str, source: dict, mt5_symbol: str,
+                       timeframes: Dict[str, dict], account_name: str = "") -> dict:
+    """Merge this fetch into the folder's _source.json (atomic write). Returns the new stamp."""
+    stamp = read_source_stamp(symbol_dir)
+    now = datetime.now().isoformat(timespec="seconds")
+    stamp.setdefault("first_stamped", now)
+    stamp["updated"] = now
+    if source.get("server"):
+        stamp["server"] = source["server"]
+    if source.get("company"):
+        stamp["company"] = source["company"]
+    logins = [int(x) for x in stamp.get("logins", []) if str(x).isdigit()]
+    if source.get("login") and int(source["login"]) not in logins:
+        logins.append(int(source["login"]))
+    stamp["logins"] = logins
+    names = list(stamp.get("account_names", []))
+    if account_name and account_name not in names:
+        names.append(account_name)
+    stamp["account_names"] = names
+    stamp["mt5_symbol"] = mt5_symbol or stamp.get("mt5_symbol", "")
+    tfs = dict(stamp.get("timeframes", {}))
+    tfs.update(timeframes)
+    stamp["timeframes"] = tfs
+    ensure_dir(symbol_dir)
+    path = os.path.join(symbol_dir, SOURCE_FILE)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(stamp, f, indent=2, sort_keys=True)
+    os.replace(path + ".tmp", path)
+    return stamp
+
+
+# ============================================================================
 # SECTION 7: MAIN FETCH PIPELINE
 # ============================================================================
 
@@ -933,21 +1079,26 @@ def fetch_and_save(mt5, symbol: str, timeframe_label: str, mt5_timeframe_name: s
                     update_existing: bool = False,
                     log=None,
                     history_warmed: bool = False,
-                    api_lock=None) -> dict:
+                    api_lock=None,
+                    disk_symbol: Optional[str] = None,
+                    live_tail: bool = False) -> dict:
     """
     Fetches + saves one symbol+timeframe across the date range.
 
     update_existing=True: merge into existing monthly CSVs (do not wipe FULL),
-    and only fetch from `start` (typically last bar + 1 step) through `end`.
+    and only fetch from `start` (typically the last stored bar) through `end`.
+    symbol is the MT5 name; disk_symbol the folder / file name (default: symbol).
+    live_tail=True: the range runs up to now, so the bar still forming is not saved.
     """
     _log = log or (lambda msg: print(msg))
+    mt5_symbol, symbol = symbol, (disk_symbol or symbol)
     total_saved = 0
     failed_chunks = []
     quality_sample: List[dict] = []
     QUALITY_SAMPLE_MAX = 8000
 
     if not use_mock and mt5 is not None and not history_warmed:
-        warmup_mt5_history(mt5, symbol, mt5_timeframe_name, log=_log, api_lock=api_lock)
+        warmup_mt5_history(mt5, mt5_symbol, mt5_timeframe_name, log=_log, api_lock=api_lock)
 
     full_path = full_history_csv_path(symbol, timeframe_label, output_root=output_root)
 
@@ -961,6 +1112,7 @@ def fetch_and_save(mt5, symbol: str, timeframe_label: str, mt5_timeframe_name: s
     else:
         chunks = [(s, e, y, None) for (s, e, y) in iter_year_chunks(start, end)]
 
+    dropped_forming = None
     for chunk in chunks:
         if CHUNK_BY == "month":
             chunk_start, chunk_end, year, month = chunk
@@ -973,19 +1125,34 @@ def fetch_and_save(mt5, symbol: str, timeframe_label: str, mt5_timeframe_name: s
         candles: List[dict] = []
         sub_failed = False
         if use_mock:
-            candles = fetch_from_mock(symbol, timeframe_label, chunk_start, chunk_end)
+            candles = fetch_from_mock(mt5_symbol, timeframe_label, chunk_start, chunk_end)
             if candles is None:
                 sub_failed = True
         else:
             for sub_start, sub_end in iter_fetch_subchunks(
                 chunk_start, chunk_end, timeframe_label,
             ):
-                part = fetch_from_mt5(mt5, symbol, mt5_timeframe_name, sub_start, sub_end, api_lock=api_lock)
+                part = fetch_from_mt5(mt5, mt5_symbol, mt5_timeframe_name, sub_start, sub_end, api_lock=api_lock)
                 if part is None:
                     sub_failed = True
                     continue
                 if part:
                     candles.extend(part)
+
+        # `end` runs a day past now, so the forming bar can sit in the last two chunks.
+        if live_tail and candles and chunk_end >= end - timedelta(days=2):
+            if use_mock:
+                step = timedelta(minutes=TIMEFRAME_MINUTES.get(timeframe_label, 60))
+                now = datetime.now(timezone.utc).replace(tzinfo=None)
+                cutoff = max(c["datetime"] for c in candles) if candles[-1]["datetime"] + step > now else None
+                kept = [c for c in candles if cutoff is None or c["datetime"] < cutoff]
+            else:
+                # Asked after the copy, so it is at or past any bar that copy saw forming.
+                cutoff = forming_bar_open(mt5, mt5_symbol, mt5_timeframe_name, api_lock=api_lock)
+                kept = drop_forming_bar(candles, cutoff)
+            if len(kept) < len(candles):
+                dropped_forming = candles[-1]["datetime"]
+            candles = kept
 
         if sub_failed and not candles:
             failed_chunks.append(period_label)
@@ -1035,12 +1202,19 @@ def fetch_and_save(mt5, symbol: str, timeframe_label: str, mt5_timeframe_name: s
             f"{len(failed_chunks)} period(s) FAILED after retries: {failed_chunks}"
         )
 
+    if dropped_forming is not None:
+        _log(
+            f"  [{symbol} | {timeframe_label}] not saved: bar {dropped_forming} is still forming "
+            "(the next Fetch picks it up once it has closed)"
+        )
+
     quality = check_data_quality(timeframe_label, quality_sample)
 
     return {
         "total_saved": total_saved,
         "failed_chunks": failed_chunks,
         "quality": quality,
+        "dropped_forming_bar": dropped_forming.strftime("%Y-%m-%d %H:%M:%S") if dropped_forming else None,
     }
 
 
@@ -1082,6 +1256,7 @@ def run_fetcher(use_mock: bool) -> None:
                     use_mock=use_mock,
                     output_root=OUTPUT_ROOT,
                     update_existing=False,
+                    disk_symbol=disk_symbol_folder(OUTPUT_ROOT, symbol, mt5_symbol),
                 )
                 all_results.append((symbol, timeframe_label, result))
                 print(f"  -> Total candles saved for {symbol} [{timeframe_label}]: "
@@ -1134,9 +1309,14 @@ def run_fetch_job(
     api_lock=None,
     log=None,
     should_stop=None,
+    expected_login: int = 0,
+    account_name: str = "",
 ) -> dict:
     """
     Programmatic fetch used by the dashboard Fetch menu.
+
+    expected_login: abort before writing when the MT5 session is on another login.
+    account_name: Live account label recorded in each symbol folder's _source.json.
 
     Spot and futures are stored separately:
         <output_root>/spot/<symbol>/…
@@ -1173,7 +1353,10 @@ def run_fetch_job(
         if tf not in TIMEFRAMES:
             raise ValueError(f"Unknown timeframe folder label: {tf}")
 
-    end = end_date or datetime.now(timezone.utc)
+    # MT5 bar times are broker time (UTC+2/+3), so "now" in UTC would cut the newest
+    # hours off; ask a day ahead and drop the bar that is still forming instead.
+    live_tail = end_date is None
+    end = end_date or (datetime.now(timezone.utc) + timedelta(days=1))
     if end.tzinfo is None:
         end = end.replace(tzinfo=timezone.utc)
     default_start = start_date or START_DATE
@@ -1225,7 +1408,16 @@ def run_fetch_job(
     all_results = []
     write_roots_used = set()
     up_to_date_count = 0
+    verify_problems = 0
     try:
+        source = connected_source(
+            mt5, use_mock=use_mock, expected_login=int(expected_login or 0), api_lock=api_lock,
+        )
+        _log(
+            f"Candles come from: server {source['server'] or '?'} | login {source['login'] or '?'}"
+            + (f" | {source['company']}" if source.get("company") else "")
+            + (f" | Live account '{account_name}'" if account_name else "")
+        )
         for symbol in syms:
             if stop():
                 _log("[STOP] Fetch cancelled.")
@@ -1254,16 +1446,23 @@ def run_fetch_job(
                     if mt5 else classify_market_type(symbol)
                 )
 
+            # Account folders: only an explicit Futures choice goes to <account>/futures/
+            # (Market data = Futures in the backtest); auto-detect keeps the flat folder.
             write_root = resolve_write_root(
-                root, symbol, sym_market, flat_under_root=flat_under_root,
+                root, symbol, forced_market if flat_under_root else sym_market,
+                flat_under_root=flat_under_root, aliases=(mt5_symbol,),
             )
+            disk_symbol = disk_symbol_folder(write_root, symbol, mt5_symbol)
             write_roots_used.add(write_root)
             if flat_under_root:
-                _log(f"\n=== {symbol} → account folder @ {write_root} ===")
+                _log(f"\n=== {symbol} → account folder @ {os.path.join(write_root, disk_symbol)} ===")
             else:
-                _log(f"\n=== {symbol} → {sym_market.upper()} @ {write_root} ===")
+                _log(f"\n=== {symbol} → {sym_market.upper()} @ {os.path.join(write_root, disk_symbol)} ===")
             if mt5_symbol != symbol:
                 _log(f"MT5 symbol: {mt5_symbol}")
+            symbol_dir = os.path.join(write_root, disk_symbol)
+            check_source_stamp(symbol_dir, source)
+            stamp_tfs: Dict[str, dict] = {}
 
             history_warmed = False
             for timeframe_label in tfs:
@@ -1274,15 +1473,15 @@ def run_fetch_job(
                 tf_start = default_start
                 updating = False
                 if update_existing:
-                    latest = detect_latest_bar(symbol, timeframe_label, output_root=write_root)
+                    latest = detect_latest_bar(disk_symbol, timeframe_label, output_root=write_root)
                     if latest is not None:
-                        minutes = TIMEFRAME_MINUTES.get(timeframe_label, 60)
-                        naive_start = latest + timedelta(minutes=minutes)
-                        tf_start = naive_start.replace(tzinfo=timezone.utc)
+                        # Re-read the last stored bar too: an older Fetch may have saved it
+                        # before it closed; the merge replaces it with the final candle.
+                        tf_start = latest.replace(tzinfo=timezone.utc)
                         updating = True
                         _log(
                             f"\n{symbol} [{timeframe_label}]: existing {sym_market} data through "
-                            f"{latest} — updating from {naive_start} …"
+                            f"{latest} — updating from {latest} (re-checking that bar) …"
                         )
                     else:
                         _log(
@@ -1328,6 +1527,8 @@ def run_fetch_job(
                     log=_log,
                     history_warmed=history_warmed,
                     api_lock=api_lock,
+                    disk_symbol=disk_symbol,
+                    live_tail=live_tail,
                 )
                 history_warmed = True
                 result["market_type"] = sym_market
@@ -1337,7 +1538,31 @@ def run_fetch_job(
                     f"  -> {symbol} [{timeframe_label}] ({sym_market}): "
                     f"{result['total_saved']} candle(s) written"
                 )
-                print_quality_report(symbol, result["quality"])
+                if result["total_saved"] == 0 and not result["failed_chunks"]:
+                    up_to_date_count += 1
+
+                # Check the files as the backtest will read them, not just what came down.
+                verify = data_quality.verify_timeframe(symbol_dir, timeframe_label)
+                result["verify"] = data_quality.to_json(verify)
+                _log(f"  [VERIFY] {disk_symbol} " + data_quality.summary_line(verify))
+                warnings = data_quality.warning_lines(verify, since=tf_start.replace(tzinfo=None))
+                for line in warnings:
+                    _log(f"  {line}")
+                if not verify["ok"]:
+                    verify_problems += 1
+                result["verify_warnings"] = warnings
+                stamp_tfs[timeframe_label] = {
+                    "last_fetch": datetime.now().isoformat(timespec="seconds"),
+                    "login": source.get("login", 0),
+                    "candles": verify["candles"],
+                    "files": verify["files"],
+                    "first_bar": result["verify"]["first"],
+                    "last_bar": result["verify"]["last"],
+                    "ok": verify["ok"],
+                    "unexpected_gaps": verify["gaps_unexpected"],
+                }
+            if stamp_tfs:
+                write_source_stamp(symbol_dir, source, mt5_symbol, stamp_tfs, account_name=account_name)
     finally:
         if mt5 is not None:
             disconnect_from_mt5(mt5, owned=owns_mt5, log=_log)
@@ -1345,6 +1570,11 @@ def run_fetch_job(
     grand = sum(r["total_saved"] for _, _, r in all_results)
     _log("-" * 60)
     _log(f"DONE. Candles written this run: {grand}")
+    if verify_problems:
+        _log(
+            f"[WARN] {verify_problems} timeframe(s) failed the file check above "
+            "(duplicates / bad rows / wrong month / impossible OHLC). Run 'Full re-fetch' for them."
+        )
     if grand == 0 and up_to_date_count > 0:
         _log(
             f"[INFO] {up_to_date_count} timeframe(s) already up to date — "
@@ -1372,6 +1602,8 @@ def run_fetch_job(
         ),
         "total_saved": grand,
         "up_to_date_count": up_to_date_count,
+        "verify_problems": verify_problems,
+        "source": source,
         "results": all_results,
     }
 

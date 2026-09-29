@@ -72,6 +72,8 @@ OUTPUT FILES (all CSV, ready for Excel/Numbers import)
 """
 
 import collections
+import contextvars
+import hashlib
 import os
 import sys
 import math
@@ -88,6 +90,8 @@ import doji_logic
 import hammer_context_logic
 from strategy import hammer_with_candles_35_logic as hwc35_logic
 from strategy import hammer_with_candles_logic as hwc_logic
+import data_paths
+import run_manifest
 import sessions
 import version
 from indicators.config import IndicatorStackConfig
@@ -274,25 +278,15 @@ def resolve_data_root(data_root: str, anchor_dir: Optional[str] = None) -> str:
 
 
 def resolve_symbol_folder(data_root: str, symbol: str) -> str:
-    """Return the on-disk symbol folder name (case-insensitive match)."""
+    """
+    Return the on-disk symbol folder name: exact name in any case, else the same
+    symbol with a broker suffix (XAUUSD ↔ XAUUSD.r / XAUUSDm). The real directory
+    name from listdir is returned, so path joins work on case-sensitive disks too.
+    """
     sym = (symbol or "").strip()
     if not sym:
         return sym
-    if not os.path.isdir(data_root):
-        return sym
-    # Always prefer the real directory name from listdir. On case-insensitive
-    # filesystems (common on macOS), os.path.isdir("…/xauusd") can be True even
-    # when the folder is stored as "XAUUSD" — returning the typed case would
-    # break later path joins on case-sensitive machines / zip tools.
-    lower = sym.lower()
-    try:
-        for name in os.listdir(data_root):
-            path = os.path.join(data_root, name)
-            if os.path.isdir(path) and name.lower() == lower:
-                return name
-    except OSError:
-        pass
-    return sym
+    return data_paths.find_symbol_folder(data_root, [sym]) or sym
 
 
 def _data_parent_root(data_root: str) -> str:
@@ -468,49 +462,74 @@ def find_csv_files(
         data_root/<symbol>/<timeframe_folder>/<year>/<symbol>_<tf>_<year>-<month>.csv
     Also accepts data_root/spot|futures/<symbol>/… and loose *_FULL.csv
     files in the timeframe folder. Returns paths sorted chronologically.
+
+    Spot looks in data/spot/<symbol> first, then legacy data/<symbol>, per
+    timeframe — a spot folder holding only some timeframes does not hide the
+    others kept in the legacy folder.
     """
-    data_root, symbol = resolve_symbol_data_root(
-        data_root, symbol, preferred=preferred,
-    )
-    base = os.path.join(data_root, symbol, timeframe_folder)
-    if not os.path.isdir(base):
-        return []
-
-    monthly_files = []
-    try:
-        entries = sorted(os.listdir(base))
-    except OSError as e:
-        print(f"    [WARN] Cannot list {base}: {e}")
-        return []
-
-    for entry in entries:
-        year_dir = os.path.join(base, entry)
-        if os.path.isdir(year_dir) and entry.isdigit():
-            try:
-                year_files = sorted(os.listdir(year_dir))
-            except OSError as e:
-                print(f"    [WARN] Cannot list {year_dir}: {e}")
-                continue
-            for fname in year_files:
-                if fname.endswith(".csv"):
-                    monthly_files.append(os.path.join(year_dir, fname))
-
-    if monthly_files:
-        return sorted(monthly_files)
-
-    # fallback: any CSV directly in the timeframe folder (FULL or loose files)
-    loose = []
-    try:
-        loose_names = sorted(os.listdir(base))
-    except OSError:
-        loose_names = []
-    for fname in loose_names:
-        if fname.endswith(".csv") and os.path.isfile(os.path.join(base, fname)):
-            loose.append(os.path.join(base, fname))
-    if loose:
-        return loose
-
+    for symbol_dir in market_symbol_dirs(data_root, symbol, preferred):
+        files = data_paths.csv_files_for_timeframe(symbol_dir, timeframe_folder)
+        if files:
+            return files
     return []
+
+
+def market_symbol_dirs(
+    data_root: str,
+    symbol: str,
+    preferred: Optional[Any] = None,
+    *,
+    anchor_dir: Optional[str] = None,
+) -> List[str]:
+    """Existing symbol folders for one market, in lookup order (futures: futures/; spot: spot/, legacy)."""
+    if isinstance(preferred, MarketDataSource):
+        pref = preferred.value
+    else:
+        pref = (str(preferred or MarketDataSource.SPOT.value)).strip().lower()
+    parent = _data_parent_root(resolve_data_root(data_root, anchor_dir=anchor_dir))
+    roots = ([os.path.join(parent, "futures")] if pref == MarketDataSource.FUTURES.value
+             else [os.path.join(parent, "spot"), parent])
+    out = []
+    for root in roots:
+        name = data_paths.find_symbol_folder(root, [symbol])
+        if name:
+            out.append(os.path.join(root, name))
+    return out
+
+
+def describe_missing_timeframe(
+    data_root: str,
+    symbol: str,
+    timeframe_folder: str,
+    preferred: Optional[Any] = None,
+    *,
+    anchor_dir: Optional[str] = None,
+) -> str:
+    """Why no CSV was found for one timeframe: folders checked, timeframes they do have,
+    and other data folders (Live accounts, other market) that hold this timeframe."""
+    dirs = market_symbol_dirs(data_root, symbol, preferred, anchor_dir=anchor_dir)
+    lines = []
+    if not dirs:
+        lines.append(f"no '{symbol}' folder for this market under {data_root}")
+    for d in dirs:
+        have = data_paths.timeframes_with_data(d)
+        lines.append(f"{d} has: {', '.join(have) or 'no CSV files'}")
+    parent = _data_parent_root(resolve_data_root(data_root, anchor_dir=anchor_dir))
+    elsewhere = []
+    for top in dict.fromkeys([parent, os.path.dirname(parent)]):
+        for child in [""] + data_paths._subdirs(top):
+            for market in ("", "spot", "futures"):
+                root = os.path.normpath(os.path.join(top, child, market))
+                name = data_paths.find_symbol_folder(root, [symbol])
+                if not name:
+                    continue
+                d = os.path.join(root, name)
+                if d not in dirs and d not in elsewhere and \
+                        data_paths.csv_files_for_timeframe(d, timeframe_folder):
+                    elsewhere.append(d)
+    if elsewhere:
+        lines.append(f"{timeframe_folder} data exists in: " + "; ".join(elsewhere[:5]))
+    return "\n      ".join(lines)
 
 
 def parse_date_range_bound(text: Optional[str], *, is_end: bool) -> Optional[datetime]:
@@ -649,10 +668,45 @@ def load_candles_with_warmup(config: "BacktestConfig", timeframe_folder: str) ->
         preferred=market_preferred_for_config(config),
     )
     if config.start_date is None or df.height == 0:
+        _record_load(config, timeframe_folder, df, 0)
         return df, 0
     first = int(df["datetime"].search_sorted(config.start_date, side="left"))
     cut = max(0, first - warmup_bars_for(config))
-    return df.slice(cut), first - cut
+    df = df.slice(cut)
+    _record_load(config, timeframe_folder, df, first - cut)
+    return df, first - cut
+
+
+# Set by run_backtest_and_export: every candle load of the run is recorded for the manifest.
+_LOAD_LOG: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar("backtest_load_log", default=None)
+
+
+def candles_sha256(df: pl.DataFrame) -> str:
+    """Hash of exactly the candles a run used (time + OHLC as text), independent of file layout."""
+    cols = [c for c in ("datetime", "open", "high", "low", "close") if c in df.columns]
+    return hashlib.sha256(df.select(cols).write_csv().encode("utf-8")).hexdigest()
+
+
+def _record_load(config: "BacktestConfig", timeframe_folder: str, df: pl.DataFrame, first_idx: int) -> None:
+    log = _LOAD_LOG.get()
+    if log is None:
+        return
+    pref = market_preferred_for_config(config)
+    root, sym = resolve_symbol_data_root(config.data_root, config.symbol, preferred=pref)
+    times = df["datetime"] if df.height else None
+    log.append({
+        "market": pref,
+        "timeframe": timeframe_folder,
+        "files": find_csv_files(root, sym, timeframe_folder, preferred=pref),
+        "candles_loaded": df.height,
+        "warmup_candles": first_idx,
+        "first_loaded": times[0] if times is not None else None,
+        "first_in_range": times[first_idx] if times is not None and first_idx < df.height else None,
+        "last": times[-1] if times is not None else None,
+        "candles_sha256": candles_sha256(df),
+        "requested_start": config.start_date,
+        "requested_end": config.end_date,
+    })
 
 
 def df_to_candles(df: pl.DataFrame) -> List["logic.Candle"]:
@@ -2267,11 +2321,14 @@ def export_skipped_and_open(df: pl.DataFrame, out_dir: str) -> None:
 # SECTION 10: TOP-LEVEL RUNNER
 # ============================================================================
 
-def run_backtest_and_export(config: BacktestConfig) -> Dict[str, pl.DataFrame]:
+def run_backtest_and_export(
+    config: BacktestConfig, manifest_extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, pl.DataFrame]:
     """
     Full pipeline: run_full_backtest() -> ledger_to_polars() ->
     compute_metrics_grouped() for every breakdown -> export everything
-    to CSV under output/<run_name>/.
+    to CSV under output/<run_name>/, plus data_manifest.json/.txt naming
+    the exact candles used (manifest_extra: preset / UI facts to add).
     Returns the metrics tables as Polars DataFrames.
 
     When market_data is BOTH, runs spot and futures separately (whichever
@@ -2321,6 +2378,7 @@ def run_backtest_and_export(config: BacktestConfig) -> Dict[str, pl.DataFrame]:
 
     frames: List[pl.DataFrame] = []
     all_ignored: List = []
+    load_log: List[dict] = []
     for label, eff_root, eff_sym in targets:
         print(f"\n--- Market: {label} → {eff_root}/{eff_sym} ---")
         sub = replace(
@@ -2332,7 +2390,11 @@ def run_backtest_and_export(config: BacktestConfig) -> Dict[str, pl.DataFrame]:
                 else MarketDataSource.SPOT
             ),
         )
-        ledger, ignored = run_full_backtest(sub)
+        token = _LOAD_LOG.set(load_log)
+        try:
+            ledger, ignored = run_full_backtest(sub)
+        finally:
+            _LOAD_LOG.reset(token)
         all_ignored.extend(ignored)
         part = ledger_to_polars(
             ledger,
@@ -2366,6 +2428,8 @@ def run_backtest_and_export(config: BacktestConfig) -> Dict[str, pl.DataFrame]:
     export_trade_ledger(df, os.path.join(out_dir, "trade_ledger.csv"))
     export_ignored_signals(all_ignored, os.path.join(out_dir, "ignored_signals.csv"))
     export_skipped_and_open(df, out_dir)
+    manifest = run_manifest.write(out_dir, config, load_log, extra=manifest_extra)
+    print("\n" + run_manifest.to_text(manifest))
 
     # Each market runs its own account from starting_capital (sizing/compounding are
     # per market), so combined breakdowns start from the capital of all of them.
@@ -2390,7 +2454,8 @@ def run_backtest_and_export(config: BacktestConfig) -> Dict[str, pl.DataFrame]:
     print(f"\n[OK] Exported to: {out_dir}/")
     print("    trade_ledger.csv, ignored_signals.csv, skipped_overlap.csv, still_open.csv,")
     print("    summary_overall.csv, summary_by_year.csv, summary_by_month.csv,")
-    print("    summary_by_timeframe.csv, summary_by_direction.csv, summary_by_session.csv")
+    print("    summary_by_timeframe.csv, summary_by_direction.csv, summary_by_session.csv,")
+    print("    data_manifest.json, data_manifest.txt")
     if "by_market" in tables:
         print("    summary_by_market.csv")
 
