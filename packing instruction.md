@@ -79,6 +79,101 @@ Also good to smoke:
 
 ---
 
+## Undo / get changes back (git safety guide)
+
+Every commit is a saved snapshot of the code. Anything that was committed can be brought
+back. Run these in Terminal from the project folder:
+
+```
+cd ~/Desktop/Hammer
+```
+
+Replace `<id>` with a commit id from `git log --oneline` (the short code at the start of
+each line, e.g. `b534182`).
+
+**Known good points**
+- `b534182`: Release v1.0.46, the last commit before the Results / Parameters UI changes.
+- The UI change itself is the commit whose message starts with `UI:` (find it with
+  `git log --oneline -5`).
+
+**Git does NOT track these, so it cannot give them back.** Copy them somewhere safe yourself
+before risky work: `data/` (price CSVs), `output/`, `plots/`, `presets/`, `run_history.db`.
+
+### 1. See what changed
+```
+git status                 # which files changed and are not committed yet
+git diff                   # the exact lines changed (press q to quit)
+git log --oneline -15      # the last 15 commits
+git show <id> --stat       # which files a commit changed
+```
+
+### 2. Undo changes you have NOT committed yet
+```
+git restore dashboard.py   # put one file back to the last commit
+git restore .              # put every tracked file back to the last commit
+git clean -n               # list new files git would delete (preview only)
+git clean -f               # delete those new, never-committed files
+```
+Not sure yet? Park the changes instead of deleting them:
+```
+git stash push -u -m "trying something"   # saves them and cleans the folder
+git stash list                             # see what is parked
+git stash pop                              # bring the last parked changes back
+```
+
+### 3. Undo a commit: the safe way (recommended)
+```
+git revert <id>
+```
+This adds a new commit that undoes `<id>`. History is kept, and it is safe even after
+pushing. Example (undo the UI change): `git log --oneline -5`, find the `UI:` line, then
+`git revert <that id>`. Changed your mind? Revert the revert commit the same way.
+
+### 4. Get one file back from an older commit
+```
+git restore --source <id> dashboard.py    # the file as it was in <id>
+git restore --source b534182 dashboard.py # dashboard.py as in v1.0.46
+```
+Then run the app. If it is right, commit it; if not, `git restore dashboard.py` puts it back.
+
+### 5. Try an old version without changing anything
+```
+git switch --detach b534182    # the whole folder becomes v1.0.46
+python3.11 main.py             # try it
+git switch main                # back to the latest code
+```
+Commit or stash your work first; git refuses to switch if files are modified.
+
+### 6. Go back completely to an older commit (careful)
+Only when the commits were **not pushed** yet. This deletes uncommitted work.
+```
+git branch backup-before-reset     # safety copy of where you are now
+git reset --hard <id>
+```
+If you already pushed, use `git revert` (step 3) instead. Never force-push `main`, because
+the release builds and the client's updater come from it.
+
+### 7. "I lost a commit" / a reset went wrong
+```
+git reflog                         # every place the branch has been, newest first
+git branch rescue <id-from-reflog> # keep that commit safe on a branch
+git reset --hard <id-from-reflog>  # or move main back to it
+```
+Commits stay in the reflog for about 90 days, even after a hard reset.
+
+### 8. Before a risky change: mark a save point
+```
+git tag safe-2026-09-30            # local label, not pushed
+git diff safe-2026-09-30           # later: what changed since then
+git reset --hard safe-2026-09-30   # later: go back to it (not pushed yet)
+```
+
+### Pushing is a separate step
+`git commit` only saves on this Mac. Nothing reaches GitHub (or the client) until
+`git push`. A tag like `v1.0.47` starts a client release build only when you push the tag.
+
+---
+
 ## The one thing that matters most
 PyInstaller does **not** cross-compile. Building on macOS produces a Mac
 app; building on Windows produces a `.exe`. Since your client needs

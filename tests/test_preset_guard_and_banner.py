@@ -144,10 +144,16 @@ def _manifest(tmp: Path, name: str, diffs, ok=True) -> Path:
 def test_results_banner_names_the_data_without_warnings(window):
     w, tmp = window
     w._show_run_manifest(str(_manifest(tmp, "clean_run", [])))
+    text = w.run_data_banner.text()          # collapsed: one summary line
+    for part in ("XAUUSD (spot)", "15min 1,844", "2026-09-01 01:00", "2026-09-29 04:15",
+                 "CapitalNine-Live", "f00dfeedbeef", "screen matches file", "show details"):
+        assert part in text, part
+    assert "XAUUSD_15min_2026-09.csv" not in text
+    w._toggle_run_data_banner("toggle")        # expanded: every line, remembered
     text = w.run_data_banner.text()
     for part in ("XAUUSD 15min", "1,844 candles", "2026-09-01 01:00", "2026-09-29 04:15",
                  "XAUUSD_15min_2026-09.csv", "CapitalNine-Live", "f00dfeedbeef", "abcdef123456-dirty",
-                 "screen matches file"):
+                 "screen matches file", "hide details"):
         assert part in text, part
     assert "differ" not in text
     assert w.run_data_details_btn.isEnabled()

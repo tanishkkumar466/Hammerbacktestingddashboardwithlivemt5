@@ -215,6 +215,24 @@ def screen_lines(manifest: Dict[str, Any]) -> List[str]:
     return out
 
 
+def summary_line(manifest: Dict[str, Any]) -> str:
+    """One line for the collapsed Results banner: symbol, candles per timeframe, range, source, preset."""
+    if not manifest:
+        return ""
+    inputs = manifest.get("inputs", [])
+    markets = sorted({str(i.get("market", "")) for i in inputs if i.get("market")})
+    counts = ", ".join(f"{i['timeframe']} {i['candles_in_range']:,}" for i in inputs)
+    firsts = [i["first_in_range"] for i in inputs if i.get("first_in_range")]
+    lasts = [i["last"] for i in inputs if i.get("last")]
+    span = f"{min(firsts)} → {max(lasts)}" if firsts and lasts else "no candles in range"
+    sources = list(dict.fromkeys(account_label(i.get("account", {})) for i in inputs))
+    source = sources[0] if len(sources) == 1 else f"{len(sources)} different sources"
+    return (
+        f"{manifest.get('symbol')} ({', '.join(markets) or '?'}) · candles {counts or 'none'} · {span} · "
+        f"{source} · fingerprint {manifest.get('data_fingerprint', '')[:12]} · {preset_label(manifest)}"
+    )
+
+
 def to_text(manifest: Dict[str, Any]) -> str:
     lines = [
         f"DATA MANIFEST — Hammer v{manifest.get('app_version')} · commit {manifest.get('git_commit')}",

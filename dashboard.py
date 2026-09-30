@@ -56,6 +56,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import sqlite3
 import sys
 import tempfile
@@ -66,7 +67,7 @@ from enum import Enum
 from html import escape as html_escape
 from typing import Any, Dict, List, Optional, Tuple, Set
 
-from PySide6.QtCore import Qt, Signal, QObject, QTimer, QDir, QPointF, QSettings, QRectF, QUrl, QThread, QTime
+from PySide6.QtCore import Qt, Signal, QObject, QTimer, QDir, QPoint, QPointF, QSettings, QRectF, QUrl, QThread, QTime
 from PySide6.QtGui import (
     QPainter, QColor, QPen, QBrush, QPixmap, QPolygonF, QImage, QAction, QKeySequence,
     QLinearGradient, QRadialGradient, QPainterPath, QFontMetrics, QIcon, QDesktopServices,
@@ -79,7 +80,7 @@ from PySide6.QtWidgets import (
     QDockWidget, QInputDialog, QPlainTextEdit, QFormLayout,
     QAbstractItemView, QDialogButtonBox, QButtonGroup, QColorDialog, QRadioButton,
     QFileDialog, QTimeEdit, QTextBrowser, QToolButton, QToolTip,
-    QStackedWidget, QSpinBox, QListWidget, QListWidgetItem, QTabBar,
+    QStackedWidget, QSpinBox, QListWidget, QListWidgetItem, QTabBar, QSplitter,
 )
 
 import logic
@@ -151,6 +152,9 @@ import live_history
 from live_history_view import LiveHistoryDialog
 import run_manifest
 import session_state
+import field_checks
+import results_views
+from arrange_dialog import ArrangeDialog, ArrangeList
 
 
 # ============================================================================
@@ -565,6 +569,8 @@ class RunDatabase:
                 # Custom / multi-TF backtests: full RR-SL map + which list was used
                 "TimeframeSettingsJson": "TEXT",
                 "TfListMode": "TEXT",
+                # Results -> Metrics parameter snapshot (run_parameters.json rows)
+                "ParamsJson": "TEXT",
             })
             _migrate_table_columns(conn, "Backtest_Results", {
                 col: "REAL" if col not in ("Verdict",) else "TEXT"
@@ -626,12 +632,15 @@ class RunDatabase:
                 "INSERT INTO Lookup_Lists VALUES (?,?,?,?,?,?,?,?,?,?,?)", extras
             )
 
-    def save_run(self, backtest_config, tables: dict, output_dir: str, plots_dir: str):
+    def save_run(self, backtest_config, tables: dict, output_dir: str, plots_dir: str,
+                 params_rows: Optional[List[dict]] = None):
         """
         Saves this run unless an identical parameter set (ParamHash) has
         already been saved. Returns (strategy_id, was_duplicate, existing_run_info).
         existing_run_info is only set when was_duplicate is True.
+        params_rows (the Results parameter table) fill ParamsJson when it is still empty.
         """
+        params_json = json.dumps(params_rows, ensure_ascii=False) if params_rows else None
         param_hash = _compute_param_hash(backtest_config)
         config_dict = _config_to_dict(backtest_config)
         now = datetime.now().isoformat(timespec="seconds")
@@ -770,6 +779,7 @@ class RunDatabase:
 
             if existing is not None:
                 strategy_id = existing[0]
+                self._fill_params_json(cur, strategy_id, params_json)
                 cur.execute(
                     "SELECT TestDate FROM Backtest_Results WHERE StrategyID = ? ORDER BY rowid DESC LIMIT 1",
                     (strategy_id,),
@@ -818,6 +828,7 @@ class RunDatabase:
                     ),
                 )
                 strategy_id = cur.lastrowid
+                self._fill_params_json(cur, strategy_id, params_json)
 
                 cur.execute(
                     """INSERT INTO Tester_Config (
@@ -848,6 +859,29 @@ class RunDatabase:
 
             conn.commit()
             return strategy_id, False, None
+
+    @staticmethod
+    def _fill_params_json(cur, strategy_id, params_json) -> None:
+        if not params_json:
+            return
+        cur.execute(
+            "UPDATE Strategies_Master SET ParamsJson = ? "
+            "WHERE StrategyID = ? AND (ParamsJson IS NULL OR ParamsJson = '')",
+            (params_json, strategy_id),
+        )
+
+    HISTORY_EDITABLE_COLUMNS = ("Notes", "StrategyName")
+
+    def update_strategy_text(self, strategy_id: int, column: str, text: str) -> None:
+        """History edits: only the free-text columns (Notes, name) — never parameters or results."""
+        if column not in self.HISTORY_EDITABLE_COLUMNS:
+            raise ValueError(f"{column} cannot be edited")
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE Strategies_Master SET {column} = ? WHERE StrategyID = ?",
+                (text, int(strategy_id)),
+            )
+            conn.commit()
 
     def _insert_backtest_result(self, cur, strategy_id, test_date, exit_model,
                                 output_dir, plots_dir, row_dict):
@@ -883,21 +917,34 @@ class RunDatabase:
                 )
 
     def fetch_run_history(self):
+        metric_selects = ",\n".join(
+            f"{alias}.{col} AS {col}_{suffix}"
+            for suffix, _model, _tag in results_views.HISTORY_EXIT_MODELS
+            for alias in (suffix.lower(),)
+            for col in BACKTEST_RESULT_METRIC_COLUMNS
+        )
+        model_joins = "\n".join(
+            f"""LEFT JOIN Backtest_Results {suffix.lower()} ON {suffix.lower()}.rowid = (
+                    SELECT rowid FROM Backtest_Results
+                    WHERE StrategyID = s.StrategyID AND ExitModel = '{model}'
+                    ORDER BY TestDate DESC LIMIT 1
+                )"""
+            for suffix, model, _tag in results_views.HISTORY_EXIT_MODELS
+            if suffix != "WC"
+        )
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
-            cur = conn.execute("""
-                SELECT s.StrategyID, s.CreatedAt, s.PatternType, s.Symbol, s.TimeframesTested,
-                       s.MarketData,
-                       s.BodyPct, s.DominantWickPct, s.PositionSizingMethod, s.SlMode,
-                       s.LookbackCandles, s.AllowOverlappingTrades, s.FixedRiskUsd,
+            cur = conn.execute(f"""
+                SELECT s.*,
                        t.InitialDeposit,
+                       {metric_selects},
                        wc.NetProfit AS NetProfitWC,
                        wc.WinRatePercent AS WinRateWC,
                        wc.ProfitFactor AS ProfitFactorWC,
                        wc.TotalTrades AS TotalTradesWC,
                        wc.MaxDrawdownPercent AS MaxDrawdownWC,
                        wc.TotalReturnPct AS TotalReturnWC,
-                       wc.OutputDir AS OutputDir,
+                       COALESCE(wc.OutputDir, cb.OutputDir, bc.OutputDir) AS OutputDir,
                        (SELECT GroupName FROM Backtest_Metrics_Breakdown b
                         WHERE b.StrategyID = s.StrategyID AND b.BreakdownType = 'session'
                               AND b.ExitModel = 'worst_case' AND b.ProfitFactor IS NOT NULL
@@ -910,6 +957,7 @@ class RunDatabase:
                     ORDER BY TestDate DESC
                     LIMIT 1
                 )
+                {model_joins}
                 ORDER BY s.StrategyID DESC
             """)
             return [dict(r) for r in cur.fetchall()]
@@ -919,12 +967,8 @@ class RunDatabase:
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cur = conn.execute(
-                """
-                SELECT ExitModel, NetProfit, ProfitFactor, WinRatePercent,
-                       MaxDrawdownPercent, TotalTrades, AvgWin, AvgLoss, ExpectedPayoff,
-                       GrossProfit, GrossLoss, SkippedOverlap, StillOpen, TotalSignals,
-                       PayoffRatio, SortinoRatio, SharpeRatio, TotalReturnPct, MaxDrawdownUsd,
-                       RecoveryFactor, Verdict
+                f"""
+                SELECT ExitModel, {", ".join(BACKTEST_RESULT_METRIC_COLUMNS)}
                 FROM Backtest_Results
                 WHERE StrategyID = ?
                 ORDER BY ExitModel
@@ -939,9 +983,8 @@ class RunDatabase:
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cur = conn.execute(
-                """
-                SELECT BreakdownType, GroupName, ExitModel, TotalTrades, WinRatePercent,
-                       NetProfit, ProfitFactor, MaxDrawdownPercent, ExpectedPayoff, Verdict
+                f"""
+                SELECT BreakdownType, GroupName, ExitModel, {", ".join(BACKTEST_RESULT_METRIC_COLUMNS)}
                 FROM Backtest_Metrics_Breakdown
                 WHERE StrategyID = ? AND BreakdownType = ? AND ExitModel = ?
                 ORDER BY GroupName
@@ -1437,11 +1480,46 @@ HISTORY_COLUMN_DEFS = [
     ("FixedRiskUsd", "Fixed Risk $", False),
     ("InitialDeposit", "Initial Deposit", True),
     ("OutputDir", "Output Folder", True),
+    ("Notes", "Notes", True),
+    ("StrategyName", "Name", False),
+    ("DateRangeStart", "Start Date", False),
+    ("DateRangeEnd", "End Date", False),
+    ("TradeDirection", "Direction Rules", False),
+    ("EntryTriggerCondition", "Entry Rule", False),
+    ("StopLossMode", "Stop Loss Mode", False),
+    ("StopLossValue", "SL Buffer", False),
+    ("SlFixedDistance", "Fixed SL $", False),
+    ("RiskRewardRatio", "RR (first TF)", False),
+    ("TimeframeSettingsJson", "RR / Max SL per TF", False),
+    ("SmallWickPct", "Small Wick %", False),
+    ("WickSide", "Wick Side", False),
+    ("BodyTolerance", "Body Tol", False),
+    ("DominantWickTolerance", "Dominant Wick Tol", False),
+    ("SmallWickTolerance", "Small Wick Tol", False),
+    ("RiskPercentPerTrade", "Risk % / Trade", False),
+    ("FixedLotSize", "Position Size", False),
+    ("TfListMode", "TF List", False),
+    ("Status", "Status", False),
 ]
 
 HISTORY_COLUMN_KEYS = [k for k, _h, _d in HISTORY_COLUMN_DEFS]
 HISTORY_DEFAULT_VISIBLE = [k for k, _h, _d in HISTORY_COLUMN_DEFS if _d]
 HISTORY_HEADER_BY_KEY = {k: h for k, h, _d in HISTORY_COLUMN_DEFS}
+
+
+class _HistoryItem(QTableWidgetItem):
+    """History cell: shows formatted text, sorts numerically when a number is stored."""
+    SORT_ROLE = int(Qt.UserRole) + 2
+    SID_ROLE = int(Qt.UserRole) + 3
+    KEY_ROLE = int(Qt.UserRole) + 4
+
+    def __lt__(self, other):
+        a, b = self.data(self.SORT_ROLE), other.data(self.SORT_ROLE)
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+            return a < b
+        if isinstance(a, (int, float)) != isinstance(b, (int, float)):
+            return isinstance(a, (int, float))
+        return self.text().lower() < other.text().lower()
 
 # Results → Charts gallery: (filename, title, default_visible)
 # Order here is the default display order (equity first).
@@ -2300,6 +2378,15 @@ QMainWindow::separator:hover {
    the main parameter tabs. ---- */
 QTabWidget#contextTimeframeTabs QTabBar::tab {
     min-width: 40px; padding: 7px 10px; font-size: 11.5px;
+}
+
+/* ---- Parameter typed wrong (comma, letter, empty…): red until fixed ---- */
+QLineEdit[invalidInput="true"], QLineEdit[invalidInput="true"]:hover,
+QLineEdit[invalidInput="true"]:focus,
+QLineEdit#tableNumberInput[invalidInput="true"],
+QLineEdit#tableNumberInput[invalidInput="true"]:hover,
+QLineEdit#tableNumberInput[invalidInput="true"]:focus {
+    border: 2px solid #C5221F; background: #FCE8E6;
 }
 """
 STYLESHEET = STYLESHEET.replace("@@APP_FONT@@", _stylesheet_font_family())
@@ -6337,6 +6424,8 @@ class BacktestDashboard(QMainWindow):
                 session_state.run_config_path(DEFAULT_OUTPUT_DIR)
             )
             self._show_run_manifest(output_dir)
+            self._show_run_parameters(results_views.load_run_parameters(output_dir),
+                                      results_views.load_run_summary(output_dir))
             self._display_metrics(tables)
             self._display_charts(plots_dir)
 
@@ -6357,7 +6446,32 @@ class BacktestDashboard(QMainWindow):
         run_note = " and last backtest results" if tables is not None else ""
         self._set_app_status(f"Restored your last session{run_note} (saved {saved_at}).")
 
+    def _confirm_exit(self) -> bool:
+        """Ask before the whole app closes (clients have closed it by accident)."""
+        text = "Are you sure you want to exit Hammer?"
+        notes = []
+        if self._live_worker_running():
+            notes.append("Live trading is running — exiting stops it on every account.")
+        worker_thread = getattr(self, "_worker_thread", None)
+        if worker_thread is not None and worker_thread.is_alive():
+            notes.append("A backtest is still running — its results will be lost.")
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning if notes else QMessageBox.Question)
+        box.setWindowTitle("Exit Hammer")
+        box.setText(text)
+        if notes:
+            box.setInformativeText("\n".join(notes))
+        exit_btn = box.addButton("Exit", QMessageBox.DestructiveRole)
+        stay_btn = box.addButton("Stay", QMessageBox.RejectRole)
+        box.setDefaultButton(stay_btn)
+        box.setEscapeButton(stay_btn)
+        box.exec()
+        return box.clickedButton() is exit_btn
+
     def closeEvent(self, event):
+        if not self._confirm_exit():
+            event.ignore()
+            return
         self._save_session_state(force=True)
         self._stop_live_trading()
         try:
@@ -7442,6 +7556,7 @@ class BacktestDashboard(QMainWindow):
         tabs.addTab(self._make_run_settings_tab(defaults_backtest), "Run Settings")
 
         QTimer.singleShot(0, self._apply_pattern_field_visibility)
+        QTimer.singleShot(0, self._wire_field_checks)
         QTimer.singleShot(0, self._wire_symmetric_tolerance_fields)
         QTimer.singleShot(0, self._wire_wick_requirement_fields)
         QTimer.singleShot(0, self._wire_sl_mode_fields)
@@ -8745,6 +8860,7 @@ class BacktestDashboard(QMainWindow):
             table.setCellWidget(i, 2, rr_edit)
             table.setCellWidget(i, 3, sl_edit)
             self.timeframe_widgets[tf] = {"rr": rr_edit, "sl": sl_edit}
+            self._attach_timeframe_checks(tf, folder, rr_edit, sl_edit)
 
         table.setMinimumHeight(340)
         return table
@@ -8821,6 +8937,12 @@ class BacktestDashboard(QMainWindow):
         table.setCellWidget(row, 2, rr_edit)
         table.setCellWidget(row, 3, sl_edit)
         self.custom_timeframe_widgets[label] = {"rr": rr_edit, "sl": sl_edit}
+        self._attach_timeframe_checks(label, folder, rr_edit, sl_edit)
+
+    def _attach_timeframe_checks(self, tf: str, folder: str, rr_edit: QLineEdit, sl_edit: QLineEdit) -> None:
+        check = lambda text: field_checks.number_problem(text, positive=True)  # noqa: E731
+        self._attach_field_check(rr_edit, check, label=f"{tf} RR Multiple", folder=folder)
+        self._attach_field_check(sl_edit, check, label=f"{tf} Max SL ($)", folder=folder)
 
     def _add_custom_timeframe_row(self):
         mins = int(self.custom_tf_add_spin.value()) if hasattr(self, "custom_tf_add_spin") else 0
@@ -14401,7 +14523,11 @@ class BacktestDashboard(QMainWindow):
         self.run_data_banner.setObjectName("runDataBanner")
         self.run_data_banner.setWordWrap(True)
         self.run_data_banner.setTextFormat(Qt.RichText)
-        self.run_data_banner.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.run_data_banner.setTextInteractionFlags(
+            Qt.TextSelectableByMouse | Qt.LinksAccessibleByMouse
+        )
+        self.run_data_banner.setOpenExternalLinks(False)
+        self.run_data_banner.linkActivated.connect(self._toggle_run_data_banner)
         self.run_data_banner.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.run_data_banner.setMinimumWidth(200)
         banner_row.addWidget(self.run_data_banner, 1)
@@ -14422,7 +14548,53 @@ class BacktestDashboard(QMainWindow):
         layout.addWidget(self.results_tabs, 1)
 
         metrics_tab = QWidget()
-        metrics_layout = QVBoxLayout(metrics_tab)
+        metrics_outer = QVBoxLayout(metrics_tab)
+        metrics_toolbar = QHBoxLayout()
+        arrange_metrics_btn = QPushButton("Arrange metrics…")
+        arrange_metrics_btn.setObjectName("secondaryButton")
+        arrange_metrics_btn.setToolTip(
+            "Choose which metrics and tabs appear, in what order, and which panels show "
+            "above the tables. Saved for next launches."
+        )
+        arrange_metrics_btn.clicked.connect(self._on_arrange_metrics_clicked)
+        metrics_toolbar.addWidget(arrange_metrics_btn)
+        self.run_params_all_btn = QPushButton("All parameters\u2026")
+        self.run_params_all_btn.setObjectName("secondaryButton")
+        self.run_params_all_btn.setToolTip("Every parameter this run used, tab by tab.")
+        self.run_params_all_btn.clicked.connect(self._show_all_run_parameters_dialog)
+        metrics_toolbar.addWidget(self.run_params_all_btn)
+        metrics_toolbar.addStretch(1)
+        metrics_outer.addLayout(metrics_toolbar)
+
+        self.run_params_box = QGroupBox("Parameters tested")
+        params_lay = QVBoxLayout(self.run_params_box)
+        params_lay.setContentsMargins(8, 6, 8, 6)
+        params_lay.setSpacing(4)
+        self.run_params_summary = QLabel()
+        self.run_params_summary.setWordWrap(True)
+        self.run_params_summary.setTextFormat(Qt.RichText)
+        self.run_params_summary.setObjectName("liveSummaryCard")
+        self.run_params_summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.run_params_summary.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        summary_scroll = QScrollArea()
+        summary_scroll.setWidgetResizable(True)
+        summary_scroll.setFrameShape(QFrame.NoFrame)
+        summary_scroll.setWidget(self.run_params_summary)
+        params_lay.addWidget(summary_scroll, 1)
+
+        metrics_lower = QWidget()
+        metrics_layout = QVBoxLayout(metrics_lower)
+        metrics_layout.setContentsMargins(0, 0, 0, 0)
+        self.metrics_splitter = QSplitter(Qt.Vertical)
+        self.metrics_splitter.setChildrenCollapsible(False)
+        self.metrics_splitter.addWidget(self.run_params_box)
+        self.metrics_splitter.addWidget(metrics_lower)
+        self.metrics_splitter.setStretchFactor(0, 0)
+        self.metrics_splitter.setStretchFactor(1, 1)
+        self.metrics_splitter.setSizes([190, 560])
+        metrics_outer.addWidget(self.metrics_splitter, 1)
+        self._show_run_parameters(None)
+
         self.results_color_legend = QLabel(
             'Color key: '
             '<span style="background-color:#D7F5DD; padding:2px 10px; border-radius:4px;">BUY</span> '
@@ -14484,6 +14656,11 @@ class BacktestDashboard(QMainWindow):
 
         self.by_month_table = self._make_metrics_table()
         self.metrics_sub_tabs.addTab(self._wrap_table(self.by_month_table), "By Month")
+        self._metric_tab_pages = {
+            self.metrics_sub_tabs.tabText(i): self.metrics_sub_tabs.widget(i)
+            for i in range(self.metrics_sub_tabs.count())
+        }
+        self._apply_metrics_layout_widgets()
 
         self.results_tabs.addTab(metrics_tab, "Metrics")
 
@@ -14656,7 +14833,10 @@ class BacktestDashboard(QMainWindow):
             "Every backtest is saved here automatically.\n"
             "Identical parameters + data are not duplicated.\n"
             "Use Search / Pattern / Columns to narrow the list.\n"
-            "Double-click a row to open that run’s output folder.",
+            "Columns… lists every setting, every metric (worst / bias / best) and every\n"
+            "strategy parameter; tick, untick and reorder them (or drag a header).\n"
+            "Notes and Name are editable: double-click the cell, type, press Enter.\n"
+            "Double-click any other cell to open that run’s output folder.",
             label="How History works",
         )
         history_layout.addWidget(history_hint)
@@ -14686,7 +14866,10 @@ class BacktestDashboard(QMainWindow):
 
         columns_btn = QPushButton("Columns…")
         columns_btn.setObjectName("secondaryButton")
-        columns_btn.setToolTip("Choose which columns appear in the History table.")
+        columns_btn.setToolTip(
+            "Choose and reorder History columns: settings, every metric per exit model, "
+            "every strategy parameter."
+        )
         columns_btn.clicked.connect(self._on_history_columns_clicked)
         filter_row.addWidget(columns_btn)
 
@@ -14699,11 +14882,16 @@ class BacktestDashboard(QMainWindow):
         self.history_table.setAlternatingRowColors(True)
         self.history_table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self.history_table.verticalHeader().setVisible(False)
-        self.history_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.history_table.setEditTriggers(
+            QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed
+        )
         self.history_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.history_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.history_table.setSortingEnabled(True)
+        self.history_table.horizontalHeader().setSectionsMovable(True)
+        self.history_table.horizontalHeader().sectionMoved.connect(self._on_history_section_moved)
         self.history_table.itemDoubleClicked.connect(self._open_history_run_folder)
+        self.history_table.itemChanged.connect(self._on_history_item_changed)
         _configure_table_widget_mac(self.history_table)
         history_layout.addWidget(self.history_table, 1)
 
@@ -14725,8 +14913,10 @@ class BacktestDashboard(QMainWindow):
         compare_tab = QWidget()
         compare_layout = QVBoxLayout(compare_tab)
         compare_hint = QLabel(
-            "Pick two saved runs from history. <b>Overall</b> compares each exit model; "
-            "<b>By Session</b> compares Asian / London / US (worst case) side-by-side."
+            "Pick two saved runs from history and press Compare. <b>Metrics…</b> chooses which "
+            "values are compared and in what order; <b>Exit model</b> picks worst / bias / best (or all). "
+            "B − A shows how much Run B differs from Run A. <b>Parameters</b> lists every setting "
+            "of both runs; differences are highlighted."
         )
         compare_hint.setObjectName("sectionHint")
         compare_hint.setWordWrap(True)
@@ -14742,15 +14932,48 @@ class BacktestDashboard(QMainWindow):
         pick_row.addWidget(self.compare_combo_b, 1)
         compare_btn = QPushButton("Compare")
         compare_btn.setObjectName("secondaryButton")
-        compare_btn.clicked.connect(self._run_history_compare)
+        compare_btn.clicked.connect(lambda: self._run_history_compare())
         pick_row.addWidget(compare_btn)
         compare_layout.addLayout(pick_row)
-        compare_layout.addWidget(QLabel("<b>Overall — by exit model</b>"))
-        self.compare_results_table = self._make_metrics_table()
-        compare_layout.addWidget(self.compare_results_table, 1)
-        compare_layout.addWidget(QLabel("<b>By session — worst case</b>"))
-        self.compare_session_table = self._make_metrics_table()
-        compare_layout.addWidget(self.compare_session_table, 1)
+
+        opts_row = QHBoxLayout()
+        opts_row.addWidget(QLabel("Exit model:"))
+        self.compare_model_combo = QComboBox()
+        for label, model in (("Worst case", "worst_case"), ("Candle bias", "candle_bias"),
+                             ("Best case", "best_case"), ("All three", "all")):
+            self.compare_model_combo.addItem(label, model)
+        saved_model = str(self._settings.value("compare/exit_model", "worst_case") or "worst_case")
+        idx = self.compare_model_combo.findData(saved_model)
+        self.compare_model_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.compare_model_combo.currentIndexChanged.connect(self._on_compare_options_changed)
+        opts_row.addWidget(self.compare_model_combo)
+        compare_metrics_btn = QPushButton("Metrics…")
+        compare_metrics_btn.setObjectName("secondaryButton")
+        compare_metrics_btn.setToolTip("Choose and reorder the values compared (saved).")
+        compare_metrics_btn.clicked.connect(self._on_compare_metrics_clicked)
+        opts_row.addWidget(compare_metrics_btn)
+        self.compare_only_diff_check = QCheckBox("Parameters: only differences")
+        self.compare_only_diff_check.toggled.connect(self._on_compare_options_changed)
+        opts_row.addWidget(self.compare_only_diff_check)
+        opts_row.addStretch(1)
+        compare_layout.addLayout(opts_row)
+
+        compare_split = QSplitter(Qt.Vertical)
+        compare_split.setChildrenCollapsible(False)
+        for title, attr in (("Overall", "compare_results_table"),
+                            ("By session", "compare_session_table"),
+                            ("Parameters", "compare_params_table")):
+            box = QGroupBox(title)
+            box_lay = QVBoxLayout(box)
+            box_lay.setContentsMargins(6, 6, 6, 6)
+            table = self._make_metrics_table()
+            setattr(self, attr, table)
+            box_lay.addWidget(table)
+            setattr(self, attr.replace("_table", "_box"), box)
+            compare_split.addWidget(box)
+        compare_split.setSizes([320, 200, 300])
+        compare_layout.addWidget(compare_split, 1)
+        self._compare_last_ids = None
         self.results_tabs.addTab(compare_tab, "Compare")
 
         button_row = QHBoxLayout()
@@ -14859,6 +15082,180 @@ class BacktestDashboard(QMainWindow):
         except (ValueError, TypeError):
             return default_val
 
+    # ------------------------------------------------------------------
+    # TYPED VALUE CHECKS: a wrong value (comma, letter, empty…) turns the field
+    # red with a hover warning while typing; Run and Live refuse to start with it.
+    # ------------------------------------------------------------------
+    _FREE_TEXT_FIELDS = ("data_root", "symbol")
+    _POSITIVE_FIELDS = (
+        "max_forward_candles", "starting_capital", "indicators_rsi_period",
+        "indicators_st_atr_period", "indicators_st_multiplier", "indicators_rolling_vwap_period",
+    )
+
+    def _field_value_check(self, name: str, sources: List[Any]):
+        if name in ("start_date", "end_date"):
+            return field_checks.date_problem
+        if name in self._FREE_TEXT_FIELDS:
+            return None
+        default = default_value_for_field(name, sources)
+        integer = isinstance(default, int) and not isinstance(default, bool)
+        allow_negative = "offset" in name
+        positive = name in self._POSITIVE_FIELDS
+        return lambda text: field_checks.number_problem(
+            text, integer=integer, allow_negative=allow_negative, positive=positive,
+        )
+
+    def _attach_field_check(self, widget: QLineEdit, check, *, name: str = "", label: str = "",
+                            folder: str = "", mode: str = "") -> None:
+        if check is None or widget.property("valueCheckWired"):
+            return
+        widget._value_check = check
+        widget.setProperty("valueCheckWired", True)
+        widget.setProperty("baseToolTip", widget.toolTip())
+        widget.setProperty("checkName", name)
+        widget.setProperty("checkLabel", label)
+        widget.setProperty("checkFolder", folder)
+        widget.setProperty("checkMode", mode)
+        widget.textChanged.connect(lambda _t, w=widget: self._show_field_check(w, live=True))
+        self._show_field_check(widget)
+
+    def _wire_field_checks(self) -> None:
+        sources = [
+            logic.HammerRatioConfig(), doji_logic.DojiRatioConfig(), logic.StrategyConfig(),
+            doji_logic.DojiStrategyConfig(), hammer_context_logic.HammerContextConfig(),
+            backtest.BacktestConfig(),
+        ]
+        for name, widget in self.field_widgets.items():
+            if isinstance(widget, QLineEdit) and _qt_widget_valid(widget):
+                self._attach_field_check(widget, self._field_value_check(name, sources), name=name)
+        for attr, label in (("ist_time_start_edit", "IST start"), ("ist_time_end_edit", "IST end")):
+            widget = getattr(self, attr, None)
+            if isinstance(widget, QLineEdit):
+                self._attach_field_check(widget, field_checks.hhmm_problem, label=label, mode="ist")
+
+    def _value_checked_widgets(self) -> List[QLineEdit]:
+        out = [w for w in self.field_widgets.values() if isinstance(w, QLineEdit)]
+        for store in (getattr(self, "timeframe_widgets", {}), getattr(self, "custom_timeframe_widgets", {})):
+            for tw in store.values():
+                out += [tw[k] for k in ("rr", "sl") if isinstance(tw.get(k), QLineEdit)]
+        out += [getattr(self, a) for a in ("ist_time_start_edit", "ist_time_end_edit")
+                if isinstance(getattr(self, a, None), QLineEdit)]
+        return [w for w in out if _qt_widget_valid(w) and getattr(w, "_value_check", None)]
+
+    def _show_field_check(self, widget: QLineEdit, live: bool = False) -> str:
+        check = getattr(widget, "_value_check", None)
+        problem = check(widget.text()) if check is not None else ""
+        was_bad = bool(widget.property("invalidInput"))
+        if bool(problem) != was_bad:
+            widget.setProperty("invalidInput", bool(problem))
+            widget.style().unpolish(widget)
+            widget.style().polish(widget)
+        base = str(widget.property("baseToolTip") or "")
+        if problem:
+            widget.setToolTip(f"\u26a0 {problem}" + (f"\n\n{base}" if base else ""))
+            if live and widget.hasFocus():
+                QToolTip.showText(widget.mapToGlobal(QPoint(0, widget.height())), f"\u26a0 {problem}", widget)
+        elif was_bad:
+            widget.setToolTip(base)
+            if live:
+                QToolTip.hideText()
+        return problem
+
+    def _parameter_tab_index_of(self, widget: QWidget) -> int:
+        tabs = getattr(self, "parameter_tabs", None)
+        if tabs is None:
+            return -1
+        for i in range(tabs.count()):
+            page = tabs.widget(i)
+            if page is widget or page.isAncestorOf(widget):
+                return i
+        return -1
+
+    def _field_is_relevant(self, widget: QLineEdit, *, all_timeframes: bool = False) -> bool:
+        if not widget.isEnabled():
+            return False
+        folder = str(widget.property("checkFolder") or "")
+        if folder:
+            return all_timeframes or folder in self._selected_timeframe_folders()
+        if str(widget.property("checkMode") or "") == "ist":
+            return self._time_filter_mode() == "ist"
+        tabs = getattr(self, "parameter_tabs", None)
+        pages = {id(tabs.widget(i)): i for i in range(tabs.count())} if tabs is not None else {}
+        w = widget
+        while w is not None:
+            if id(w) in pages:
+                return tabs.isTabVisible(pages[id(w)])
+            if w.isHidden() and w.parentWidget() is not None:
+                return False
+            w = w.parentWidget()
+        return True
+
+    def _field_location(self, widget: QLineEdit) -> str:
+        name = str(widget.property("checkName") or "")
+        label = str(widget.property("checkLabel") or "")
+        if not label and name in self.field_labels:
+            label = self.field_labels[name].text()
+        label = label or name
+        idx = self._parameter_tab_index_of(widget)
+        tab = self.parameter_tabs.tabText(idx) if idx >= 0 else ""
+        box = widget.parentWidget()
+        while box is not None and not isinstance(box, QGroupBox):
+            box = box.parentWidget()
+        parts = [p for p in (tab, box.title() if isinstance(box, QGroupBox) else "", label) if p]
+        return " › ".join(parts)
+
+    def _invalid_parameter_fields(self, *, for_live: bool = False) -> List[dict]:
+        """Every relevant field whose text the run would not read as typed."""
+        self._wire_field_checks()
+        bad = []
+        for widget in self._value_checked_widgets():
+            problem = self._show_field_check(widget)
+            if not problem or not self._field_is_relevant(widget, all_timeframes=for_live):
+                continue
+            where = self._field_location(widget)
+            if for_live and where.startswith("Run Settings"):
+                continue
+            bad.append({"widget": widget, "where": where, "text": widget.text(), "problem": problem})
+        start_w, end_w = self.field_widgets.get("start_date"), self.field_widgets.get("end_date")
+        if not for_live and isinstance(start_w, QLineEdit) and isinstance(end_w, QLineEdit):
+            order = field_checks.date_order_problem(start_w.text(), end_w.text())
+            if order:
+                bad.append({"widget": end_w, "where": self._field_location(end_w),
+                            "text": end_w.text(), "problem": order})
+        return bad
+
+    @staticmethod
+    def _invalid_fields_text(bad: List[dict]) -> str:
+        lines = [f"• {b['where']}: \"{b['text']}\" — {b['problem']}" for b in bad[:15]]
+        if len(bad) > 15:
+            lines.append(f"• … and {len(bad) - 15} more")
+        return (
+            "These fields have a typing mistake, so nothing was started:\n\n"
+            + "\n".join(lines)
+            + "\n\nFix the red fields (hover a field to see what is wrong), then try again."
+        )
+
+    def _reveal_field(self, widget: QWidget) -> None:
+        idx = self._parameter_tab_index_of(widget)
+        if idx >= 0:
+            self.parameter_tabs.setCurrentIndex(idx)
+            if hasattr(self, "params_dock") and _qt_widget_valid(self.params_dock):
+                self._bring_dock_to_front(self.params_dock)
+            page = self.parameter_tabs.widget(idx)
+            if isinstance(page, QScrollArea):
+                page.ensureWidgetVisible(widget)
+        widget.setFocus()
+        if isinstance(widget, QLineEdit):
+            widget.selectAll()
+
+    def _refuse_invalid_parameters(self, title: str) -> bool:
+        bad = self._invalid_parameter_fields()
+        if not bad:
+            return False
+        self._reveal_field(bad[0]["widget"])
+        QMessageBox.critical(self, title, self._invalid_fields_text(bad))
+        return True
+
     def _collect_live_strategy_from_parameters(self, *, honor_live_pattern_combo: bool = True):
         """
         Build the same strategy + indicator objects as backtest Run, from the current
@@ -14874,6 +15271,9 @@ class BacktestDashboard(QMainWindow):
                     self._apply_pattern_field_visibility()
         self._sync_live_pattern_from_dashboard()
         self._apply_pattern_field_visibility()
+        bad = self._invalid_parameter_fields(for_live=True)
+        if bad:
+            raise ValueError(self._invalid_fields_text(bad))
 
         pattern = self.pattern_combo.currentText()
         pattern_type = PATTERN_REGISTRY.get(pattern, {}).get("pattern_type", "hammer")
@@ -15250,6 +15650,8 @@ class BacktestDashboard(QMainWindow):
     # ------------------------------------------------------------------
     def _on_run_clicked(self):
         self._on_data_account_combo_changed()
+        if self._refuse_invalid_parameters("Fix the red fields first"):
+            return
         preset_state = self._preset_state_for_run()
         try:
             strategy_config = self._build_strategy_config()
@@ -15368,6 +15770,17 @@ class BacktestDashboard(QMainWindow):
             f"<code>{html_escape(backtest_config.data_root)}</code> — the data used appears here when it finishes."
         )
 
+        try:
+            self._pending_run_parameters = self._run_parameter_rows(backtest_config)
+        except Exception as e:
+            print(f"[params] could not snapshot run parameters: {e}")
+            self._pending_run_parameters = []
+        try:
+            self._pending_run_summary = self._run_summary_rows(backtest_config)
+        except Exception as e:
+            print(f"[params] could not build run summary: {e}")
+            self._pending_run_summary = []
+
         combo = getattr(self, "data_account_combo", None)
         manifest_extra = {
             "preset": preset_state,
@@ -15389,7 +15802,17 @@ class BacktestDashboard(QMainWindow):
         self.last_trade_ledger_path = os.path.join(output_dir, "trade_ledger.csv")
         self.last_backtest_config = getattr(self._worker, "backtest_config", None)
 
+        params_rows = list(getattr(self, "_pending_run_parameters", None) or [])
+        summary_rows = list(getattr(self, "_pending_run_summary", None) or [])
+        self._pending_run_parameters = []
+        self._pending_run_summary = []
+        if params_rows or summary_rows:
+            try:
+                results_views.write_run_parameters(output_dir, params_rows, {"summary": summary_rows})
+            except OSError as e:
+                print(f"[params] could not write {results_views.PARAMS_FILE}: {e}")
         self._show_run_manifest(output_dir)
+        self._show_run_parameters(params_rows, summary_rows)
         self._display_metrics(tables)
         self._display_charts(plots_dir)
 
@@ -15421,6 +15844,7 @@ class BacktestDashboard(QMainWindow):
         """Banner above Results from output_dir/data_manifest.json (what the run was fed)."""
         manifest = run_manifest.load(output_dir) if output_dir else {}
         self._run_manifest = manifest
+        self._run_manifest_dir = output_dir or ""
         btn = getattr(self, "run_data_details_btn", None)
         if btn is not None and _qt_widget_valid(btn):
             btn.setEnabled(bool(manifest))
@@ -15437,8 +15861,25 @@ class BacktestDashboard(QMainWindow):
         self.run_data_banner.setToolTip("\n".join(
             f"{i['timeframe']}: {i['symbol_dir']}" for i in manifest.get("inputs", [])
         ))
-        lines = [html_escape(line) for line in run_manifest.screen_lines(manifest)]
-        self._set_run_data_banner("<b>Data used:</b> " + "<br>".join(lines))
+        try:
+            expanded = bool(self._settings.value("results/banner_expanded", False, type=bool))
+        except Exception:
+            expanded = False
+        if expanded:
+            lines = [html_escape(line) for line in run_manifest.screen_lines(manifest)]
+            body = "<br>".join(lines) + " &nbsp;<a href='toggle'>hide details</a>"
+        else:
+            body = (html_escape(run_manifest.summary_line(manifest))
+                    + " &nbsp;<a href='toggle'>show details</a>")
+        self._set_run_data_banner("<b>Data used:</b> " + body)
+
+    def _toggle_run_data_banner(self, _link: str = "") -> None:
+        try:
+            expanded = bool(self._settings.value("results/banner_expanded", False, type=bool))
+            self._settings.setValue("results/banner_expanded", not expanded)
+        except Exception:
+            pass
+        self._show_run_manifest(getattr(self, "_run_manifest_dir", "") or "")
 
     def _show_run_manifest_dialog(self) -> None:
         manifest = getattr(self, "_run_manifest", None) or {}
@@ -15500,7 +15941,10 @@ class BacktestDashboard(QMainWindow):
             return "Not saved to history.", "Could not identify this run's parameters -- not saved to history."
 
         try:
-            strategy_id, was_duplicate, existing = self.run_db.save_run(backtest_config, tables, output_dir, plots_dir)
+            strategy_id, was_duplicate, existing = self.run_db.save_run(
+                backtest_config, tables, output_dir, plots_dir,
+                params_rows=getattr(self, "_run_parameter_rows_shown", None) or None,
+            )
         except Exception as e:
             return "History save failed.", f"Could not save to run history: {e}"
 
@@ -15512,41 +15956,107 @@ class BacktestDashboard(QMainWindow):
             return f"Matches StrategyID #{existing['run_id']} -- not duplicated.", detail
         return f"Saved as StrategyID #{strategy_id}.", f"Saved to run history as StrategyID #{strategy_id}."
 
-    def _history_visible_column_keys(self) -> List[str]:
-        raw = ""
-        try:
-            raw = str(self._settings.value("history/visible_columns", "") or "")
-        except Exception:
-            raw = ""
-        if not raw.strip():
-            return list(HISTORY_DEFAULT_VISIBLE)
-        keys = [k.strip() for k in raw.split(",") if k.strip()]
-        known = set(HISTORY_COLUMN_KEYS)
-        ordered = [k for k in HISTORY_COLUMN_KEYS if k in keys and k in known]
-        # Always keep Strategy ID so double-click / OutputDir UserRole has a home
-        if "StrategyID" not in ordered:
-            ordered.insert(0, "StrategyID")
-        return ordered or list(HISTORY_DEFAULT_VISIBLE)
+    # ------------------------------------------------------------------
+    # Results -> History: column catalog, chooser, order, editable text
+    # ------------------------------------------------------------------
+    def _history_column_catalog(self) -> List[Tuple[str, str]]:
+        """Every History column: fixed ones, each metric per exit model, each saved parameter."""
+        cols = [(k, h) for k, h, _d in HISTORY_COLUMN_DEFS]
+        cols += results_views.history_metric_columns()
+        cols += results_views.history_param_columns(
+            r.get("_param_rows") or [] for r in (getattr(self, "_history_rows_all", None) or [])
+        )
+        return cols
 
-    def _save_history_visible_columns(self, keys: List[str]) -> None:
-        known = set(HISTORY_COLUMN_KEYS)
-        ordered = [k for k in HISTORY_COLUMN_KEYS if k in keys and k in known]
-        if "StrategyID" not in ordered:
-            ordered.insert(0, "StrategyID")
-        if not ordered:
-            ordered = list(HISTORY_DEFAULT_VISIBLE)
+    def _history_header_map(self) -> Dict[str, str]:
+        return dict(self._history_column_catalog())
+
+    def _history_visible_set(self) -> List[str]:
+        saved = self._settings_list("history/visible_columns")
+        visible = list(saved) if saved else list(HISTORY_DEFAULT_VISIBLE)
         try:
-            self._settings.setValue("history/visible_columns", ",".join(ordered))
+            upgraded = bool(self._settings.value("history/columns_v2", False, type=bool))
+        except Exception:
+            upgraded = True
+        if saved and not upgraded:
+            if "Notes" not in visible:
+                visible.append("Notes")
+            self._set_settings_list("history/visible_columns", visible)
+            try:
+                self._settings.setValue("history/columns_v2", True)
+            except Exception:
+                pass
+        return visible
+
+    def _history_visible_column_keys(self) -> List[str]:
+        catalog_keys = [k for k, _h in self._history_column_catalog()]
+        visible = set(self._history_visible_set()) | {"StrategyID"}
+        order = self._settings_list("history/column_order") or HISTORY_COLUMN_KEYS
+        keys = [k for k in results_views.ordered_visible(catalog_keys, order) if k in visible]
+        return keys or list(HISTORY_DEFAULT_VISIBLE)
+
+    def _save_history_columns(self, order: List[str], visible: List[str]) -> None:
+        visible = list(dict.fromkeys(["StrategyID"] + [k for k in visible if k]))
+        self._set_settings_list("history/visible_columns", visible)
+        self._set_settings_list("history/column_order", order)
+        try:
+            self._settings.setValue("history/columns_v2", True)
         except Exception:
             pass
 
+    def _save_history_visible_columns(self, keys: List[str]) -> None:
+        catalog_keys = [k for k, _h in self._history_column_catalog()]
+        order = self._settings_list("history/column_order") or HISTORY_COLUMN_KEYS
+        self._save_history_columns(results_views.full_order(catalog_keys, order), keys)
+
+    @staticmethod
+    def _history_tf_settings_text(raw) -> str:
+        if not raw:
+            return ""
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else raw
+        except ValueError:
+            return str(raw)
+        if not isinstance(data, dict):
+            return str(raw)
+        parts = []
+        for tf, st in data.items():
+            if isinstance(st, dict):
+                rr, sl = st.get("rr_multiple"), st.get("max_sl_usd")
+            else:
+                m_rr = re.search(r"rr_multiple=([-\d.]+)", str(st))
+                m_sl = re.search(r"max_sl_usd=([-\d.]+)", str(st))
+                rr = m_rr.group(1) if m_rr else "?"
+                sl = m_sl.group(1) if m_sl else "?"
+            parts.append(f"{tf} RR {rr} / SL {sl}")
+        return "; ".join(parts)
+
+    def _history_sort_value(self, key: str, row: dict):
+        if key.startswith(results_views.PARAM_COLUMN_PREFIX):
+            return results_views.as_number((row.get("_params") or {}).get(key[2:]))
+        raw = row.get(key)
+        if isinstance(raw, bool):
+            return None
+        if isinstance(raw, (int, float)):
+            return float(raw)
+        return None
+
     def _format_history_cell(self, key: str, row: dict) -> str:
+        if key.startswith(results_views.PARAM_COLUMN_PREFIX):
+            return str((row.get("_params") or {}).get(key[len(results_views.PARAM_COLUMN_PREFIX):], ""))
         val = row.get(key)
+        metric, _sep, suffix = key.rpartition("_")
+        if suffix in {s for s, _m, _t in results_views.HISTORY_EXIT_MODELS} and metric in results_views.DB_METRIC_LABEL:
+            return results_views.format_history_metric(metric, val)
+        if key == "TimeframeSettingsJson":
+            return self._history_tf_settings_text(val)
         if key == "MarketData":
             return str(val or "spot")
         if key == "AllowOverlappingTrades":
             if val is None:
                 return ""
+            if isinstance(val, str):
+                return "yes" if val.strip().lower() in ("yes", "true", "1") else "no"
             return "yes" if bool(val) else "no"
         if key in ("NetProfitWC", "FixedRiskUsd", "InitialDeposit"):
             if isinstance(val, (int, float)):
@@ -15572,57 +16082,55 @@ class BacktestDashboard(QMainWindow):
             if isinstance(val, (int, float)):
                 return str(int(val))
             return "" if val is None else str(val)
+        if isinstance(val, float):
+            return f"{val:g}"
         return "" if val is None else str(val)
 
     def _on_history_columns_clicked(self):
-        dlg = QDialog(self)
-        dlg.setWindowTitle("History columns")
-        dlg.setMinimumWidth(360)
-        layout = QVBoxLayout(dlg)
-        tip = QLabel("Check columns to show in Results → History. Strategy ID stays on.")
-        tip.setWordWrap(True)
-        tip.setObjectName("sectionHint")
-        layout.addWidget(tip)
-        list_w = QListWidget()
-        visible = set(self._history_visible_column_keys())
-        for key, header, _default in HISTORY_COLUMN_DEFS:
-            item = QListWidgetItem(header)
-            item.setData(Qt.UserRole, key)
-            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            item.setCheckState(Qt.Checked if key in visible else Qt.Unchecked)
-            if key == "StrategyID":
-                item.setFlags(item.flags() & ~Qt.ItemIsEnabled)
-                item.setCheckState(Qt.Checked)
-            list_w.addItem(item)
-        layout.addWidget(list_w, 1)
-        btn_row = QHBoxLayout()
-        reset_btn = QPushButton("Reset defaults")
-        reset_btn.setObjectName("secondaryButton")
-
-        def _reset():
-            defaults = set(HISTORY_DEFAULT_VISIBLE)
-            for i in range(list_w.count()):
-                it = list_w.item(i)
-                k = it.data(Qt.UserRole)
-                it.setCheckState(Qt.Checked if k in defaults or k == "StrategyID" else Qt.Unchecked)
-
-        reset_btn.clicked.connect(_reset)
-        btn_row.addWidget(reset_btn)
-        btn_row.addStretch()
-        layout.addLayout(btn_row)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(dlg.accept)
-        buttons.rejected.connect(dlg.reject)
-        layout.addWidget(buttons)
+        catalog = self._history_column_catalog()
+        catalog_keys = [k for k, _h in catalog]
+        order = results_views.full_order(
+            catalog_keys, self._settings_list("history/column_order") or HISTORY_COLUMN_KEYS
+        )
+        visible = set(self._history_visible_set()) | {"StrategyID"}
+        n_params = sum(1 for k in catalog_keys if k.startswith(results_views.PARAM_COLUMN_PREFIX))
+        page = ArrangeList(
+            catalog, order, [k for k in order if k in visible],
+            default_order=HISTORY_COLUMN_KEYS
+            + [k for k in catalog_keys if k not in set(HISTORY_COLUMN_KEYS)],
+            default_visible=HISTORY_DEFAULT_VISIBLE, locked=("StrategyID",), searchable=True,
+        )
+        dlg = ArrangeDialog(
+            "History columns",
+            f"{len(catalog)} columns: run settings, every metric for Worst case (WC) / Candle bias "
+            f"(Bias) / Best case (BC), and {n_params} saved strategy parameters (runs made before "
+            "this version have no parameter snapshot, so those cells stay empty). Tick to show, "
+            "drag or Move up / down to reorder. You can also drag column headers in the table. "
+            "Notes and Name can be edited: double-click the cell.",
+            [("Columns", page)], self,
+        )
+        dlg.resize(620, 680)
         if dlg.exec() != QDialog.Accepted:
             return
-        keys = []
-        for i in range(list_w.count()):
-            it = list_w.item(i)
-            if it.checkState() == Qt.Checked:
-                keys.append(str(it.data(Qt.UserRole)))
-        self._save_history_visible_columns(keys)
+        self._save_history_columns(page.order(), page.visible())
         self._populate_history_table(getattr(self, "_history_rows_filtered", None) or self._history_rows_all)
+
+    def _on_history_section_moved(self, _logical: int, _old_visual: int, _new_visual: int) -> None:
+        if getattr(self, "_history_populating", False):
+            return
+        header = self.history_table.horizontalHeader()
+        keys = list(getattr(self, "_history_shown_keys", []) or [])
+        if len(keys) != self.history_table.columnCount():
+            return
+        shown_order = [keys[header.logicalIndex(v)] for v in range(len(keys))]
+        catalog_keys = [k for k, _h in self._history_column_catalog()]
+        full = results_views.full_order(
+            catalog_keys, self._settings_list("history/column_order") or HISTORY_COLUMN_KEYS
+        )
+        slots = iter(shown_order)
+        shown = set(shown_order)
+        new_order = [next(slots) if k in shown else k for k in full]
+        self._save_history_columns(new_order, self._history_visible_set())
 
     def _history_row_matches_filter(self, row: dict, query: str, pattern: str) -> bool:
         if pattern:
@@ -15636,6 +16144,7 @@ class BacktestDashboard(QMainWindow):
             raw = row.get(key)
             if raw is not None:
                 hay_parts.append(str(raw))
+        hay_parts.extend(str(v) for v in (row.get("_params") or {}).values())
         hay = " ".join(hay_parts).lower()
         return query in hay
 
@@ -15665,31 +16174,71 @@ class BacktestDashboard(QMainWindow):
         if not hasattr(self, "history_table"):
             return
         keys = self._history_visible_column_keys()
-        headers = [HISTORY_HEADER_BY_KEY.get(k, k) for k in keys]
+        header_map = self._history_header_map()
+        headers = [header_map.get(k, k) for k in keys]
+        editable = set(RunDatabase.HISTORY_EDITABLE_COLUMNS)
         table = self.history_table
+        self._history_populating = True
         was_sorting = table.isSortingEnabled()
         table.setSortingEnabled(False)
-        table.setColumnCount(len(headers))
-        table.setHorizontalHeaderLabels(headers)
-        table.setRowCount(len(rows))
-        for i, r in enumerate(rows):
-            for j, key in enumerate(keys):
-                text = self._format_history_cell(key, r)
-                item = QTableWidgetItem(text)
-                # Numeric sort for metric columns
-                if key in (
-                    "StrategyID", "NetProfitWC", "WinRateWC", "ProfitFactorWC",
-                    "TotalTradesWC", "MaxDrawdownWC", "TotalReturnWC", "BodyPct",
-                    "DominantWickPct", "InitialDeposit", "FixedRiskUsd", "LookbackCandles",
-                ):
-                    raw = r.get(key)
-                    if isinstance(raw, (int, float)):
-                        item.setData(Qt.EditRole, float(raw))
-                if j == 0:
-                    item.setData(Qt.UserRole, r.get("OutputDir"))
-                table.setItem(i, j, item)
-        table.resizeColumnsToContents()
-        table.setSortingEnabled(was_sorting)
+        table.blockSignals(True)
+        try:
+            table.clearContents()
+            table.setColumnCount(len(headers))
+            table.setHorizontalHeaderLabels(headers)
+            header = table.horizontalHeader()
+            for logical in range(len(keys)):
+                visual = header.visualIndex(logical)
+                if visual != logical:
+                    header.moveSection(visual, logical)
+            table.setRowCount(len(rows))
+            for i, r in enumerate(rows):
+                sid = r.get("StrategyID")
+                out_dir = r.get("OutputDir")
+                for j, key in enumerate(keys):
+                    item = _HistoryItem(self._format_history_cell(key, r))
+                    sort_value = self._history_sort_value(key, r)
+                    if sort_value is not None:
+                        item.setData(_HistoryItem.SORT_ROLE, sort_value)
+                    item.setData(Qt.UserRole, out_dir)
+                    item.setData(_HistoryItem.SID_ROLE, sid)
+                    item.setData(_HistoryItem.KEY_ROLE, key)
+                    if key in editable:
+                        item.setFlags(item.flags() | Qt.ItemIsEditable)
+                        item.setToolTip("Double-click to edit (saved to run history).")
+                        item.setBackground(QColor("#FFFBEA"))
+                    else:
+                        item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                    table.setItem(i, j, item)
+            table.resizeColumnsToContents()
+            for j in range(len(keys)):
+                if table.columnWidth(j) > 360:
+                    table.setColumnWidth(j, 360)
+        finally:
+            table.blockSignals(False)
+            table.setSortingEnabled(was_sorting)
+            self._history_shown_keys = keys
+            self._history_populating = False
+
+    def _on_history_item_changed(self, item: QTableWidgetItem) -> None:
+        if getattr(self, "_history_populating", False) or item is None:
+            return
+        key = item.data(_HistoryItem.KEY_ROLE)
+        sid = item.data(_HistoryItem.SID_ROLE)
+        if key not in RunDatabase.HISTORY_EDITABLE_COLUMNS or sid is None or self.run_db is None:
+            return
+        text = item.text().strip()
+        try:
+            self.run_db.update_strategy_text(int(sid), str(key), text)
+        except Exception as e:
+            QMessageBox.warning(self, "History", f"Could not save {key} for run #{sid}:\n{e}")
+            return
+        for r in getattr(self, "_history_rows_all", None) or []:
+            if r.get("StrategyID") == sid:
+                r[key] = text
+        self._set_app_status(f"Saved {HISTORY_HEADER_BY_KEY.get(key, key)} for run #{sid}.")
+        if key == "StrategyName":
+            self._refresh_compare_combos()
 
     def _refresh_run_history_table(self):
         if self.run_db is None or not hasattr(self, "history_table"):
@@ -15699,6 +16248,10 @@ class BacktestDashboard(QMainWindow):
         except Exception as e:
             print(f"Could not load run history: {e}")
             return
+        for r in rows:
+            param_rows = results_views.rows_from_json(r.get("ParamsJson"))
+            r["_param_rows"] = param_rows
+            r["_params"] = {p.get("key"): p.get("value", "") for p in param_rows}
         self._history_rows_all = list(rows)
         # Refresh pattern filter choices with any unseen pattern names from history
         if hasattr(self, "history_pattern_filter") and _qt_widget_valid(self.history_pattern_filter):
@@ -15722,28 +16275,39 @@ class BacktestDashboard(QMainWindow):
     def _refresh_compare_combos(self):
         if not hasattr(self, "compare_combo_a"):
             return
+        rows = getattr(self, "_history_rows_all", None)
+        if not rows and self.run_db is not None:
+            try:
+                rows = self.run_db.fetch_run_history()
+            except Exception as e:
+                print(f"Compare combo refresh failed: {e}")
+                rows = []
         for combo in (self.compare_combo_a, self.compare_combo_b):
+            current = combo.currentData()
             combo.blockSignals(True)
             combo.clear()
-            combo.addItem("— select —", None)
-            if self.run_db is not None:
-                try:
-                    for r in self.run_db.fetch_run_history():
-                        sid = r.get("StrategyID")
-                        label = (
-                            f"#{sid}  {r.get('Symbol') or ''}  "
-                            f"{(r.get('CreatedAt') or '')[:16]}"
-                        )
-                        combo.addItem(label.strip(), sid)
-                except Exception as e:
-                    print(f"Compare combo refresh failed: {e}")
+            combo.addItem("\u2014 select \u2014", None)
+            for r in rows or []:
+                sid = r.get("StrategyID")
+                name = str(r.get("StrategyName") or "").strip()
+                label = (
+                    f"#{sid}  {r.get('Symbol') or ''}  "
+                    f"{(r.get('CreatedAt') or '')[:16]}"
+                    + (f"  {name}" if name else "")
+                )
+                combo.addItem(label.strip(), sid)
+            if current is not None:
+                idx = combo.findData(current)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
             combo.blockSignals(False)
 
     def _open_history_run_folder(self, item: QTableWidgetItem):
-        row = item.row()
-        first_col_item = self.history_table.item(row, 0)
-        output_dir = first_col_item.data(Qt.UserRole) if first_col_item else None
-        self._open_folder(output_dir)
+        if item is None:
+            return
+        if item.data(_HistoryItem.KEY_ROLE) in RunDatabase.HISTORY_EDITABLE_COLUMNS:
+            return
+        self._open_folder(item.data(Qt.UserRole))
 
     def _export_run_history_to_excel(self):
         if self.run_db is None:
@@ -15780,6 +16344,431 @@ class BacktestDashboard(QMainWindow):
     # ------------------------------------------------------------------
     # DISPLAY RESULTS
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # Results -> Metrics: arrange (show / hide / order) metrics, tabs, panels
+    # ------------------------------------------------------------------
+    def _settings_list(self, key: str) -> Optional[List[str]]:
+        """Saved comma list, or None when never saved."""
+        try:
+            raw = self._settings.value(key, None)
+        except Exception:
+            return None
+        if raw is None:
+            return None
+        return results_views.split_setting(raw)
+
+    def _set_settings_list(self, key: str, values: List[str]) -> None:
+        try:
+            self._settings.setValue(key, ",".join(values))
+        except Exception:
+            pass
+
+    def _visible_metric_columns(self, columns: List[str]) -> List[str]:
+        return results_views.ordered_visible(
+            columns,
+            self._settings_list("metrics/order") or results_views.METRIC_KEYS,
+            self._settings_list("metrics/hidden") or (),
+        )
+
+    def _apply_metrics_layout_widgets(self) -> None:
+        """Tab order / hidden tabs and hidden panels from settings."""
+        pages = getattr(self, "_metric_tab_pages", None) or {}
+        tabs = getattr(self, "metrics_sub_tabs", None)
+        if tabs is not None and pages:
+            names = list(pages)
+            shown = results_views.ordered_visible(
+                names,
+                self._settings_list("metrics/tab_order") or names,
+                self._settings_list("metrics/tabs_hidden") or (),
+            ) or names[:1]
+            current = tabs.currentWidget()
+            tabs.blockSignals(True)
+            while tabs.count():
+                tabs.removeTab(0)
+            for name in shown:
+                tabs.addTab(pages[name], name)
+            if current is not None and tabs.indexOf(current) >= 0:
+                tabs.setCurrentWidget(current)
+            tabs.blockSignals(False)
+        hidden_panels = set(self._settings_list("metrics/panels_hidden") or ())
+        for key, widget in (
+            ("params", getattr(self, "run_params_box", None)),
+            ("color_key", getattr(self, "results_color_legend", None)),
+            ("buy_sell", getattr(self, "buy_sell_summary", None)),
+        ):
+            if widget is None or not _qt_widget_valid(widget):
+                continue
+            widget.setVisible(key not in hidden_panels)
+
+    def _fill_metric_tables(self, tables) -> None:
+        tables = tables or {}
+        self._fill_overall_vertical(tables.get("overall"))
+        self._fill_table(self.by_timeframe_table, tables.get("by_timeframe"))
+        self._fill_table(self.by_direction_table, tables.get("by_direction"))
+        self._fill_table(self.by_session_table, tables.get("by_session"))
+        self._fill_table(self.by_market_table, tables.get("by_market"))
+        self._fill_table(self.by_year_table, tables.get("by_year"))
+        self._fill_table(self.by_month_table, tables.get("by_month"))
+
+    def _on_arrange_metrics_clicked(self) -> None:
+        metric_items = [(k, results_views.metric_label(k)) for k in results_views.METRIC_KEYS]
+        hidden = set(self._settings_list("metrics/hidden") or ())
+        metric_order = results_views.full_order(
+            results_views.METRIC_KEYS, self._settings_list("metrics/order") or ()
+        )
+        metrics_page = ArrangeList(
+            metric_items, metric_order, [k for k in metric_order if k not in hidden],
+            default_order=results_views.METRIC_KEYS, searchable=True,
+        )
+        tab_names = list(getattr(self, "_metric_tab_pages", {}) or results_views.METRIC_TAB_NAMES)
+        tabs_hidden = set(self._settings_list("metrics/tabs_hidden") or ())
+        tab_order = results_views.full_order(tab_names, self._settings_list("metrics/tab_order") or ())
+        tabs_page = ArrangeList(
+            [(n, n) for n in tab_names], tab_order, [n for n in tab_order if n not in tabs_hidden],
+            default_order=tab_names,
+        )
+        panel_keys = [k for k, _ in results_views.METRIC_PANELS]
+        panels_hidden = set(self._settings_list("metrics/panels_hidden") or ())
+        panels_page = ArrangeList(
+            results_views.METRIC_PANELS, panel_keys,
+            [k for k in panel_keys if k not in panels_hidden], default_order=panel_keys,
+        )
+        dlg = ArrangeDialog(
+            "Arrange metrics",
+            "Tick what to show, untick to hide. Drag (or Move up / down) to change the order. "
+            "Metrics = rows of Overall and columns of the By\u2026 tables. Saved for next launches; "
+            "Reset puts everything back.",
+            [("Metrics", metrics_page), ("Tabs", tabs_page), ("Panels", panels_page)],
+            self,
+        )
+        if dlg.exec() != QDialog.Accepted:
+            return
+        visible_tabs = tabs_page.visible()
+        if not visible_tabs:
+            QMessageBox.warning(self, "Arrange metrics", "Keep at least one metrics tab shown.")
+            return
+        if not metrics_page.visible():
+            QMessageBox.warning(self, "Arrange metrics", "Keep at least one metric shown.")
+            return
+        self._set_settings_list("metrics/order", metrics_page.order())
+        self._set_settings_list(
+            "metrics/hidden", [k for k in metrics_page.order() if k not in set(metrics_page.visible())]
+        )
+        self._set_settings_list("metrics/tab_order", tabs_page.order())
+        self._set_settings_list(
+            "metrics/tabs_hidden", [n for n in tabs_page.order() if n not in set(visible_tabs)]
+        )
+        self._set_settings_list(
+            "metrics/panels_hidden", [k for k in panel_keys if k not in set(panels_page.visible())]
+        )
+        self._apply_metrics_layout_widgets()
+        if getattr(self, "last_tables", None):
+            self._fill_metric_tables(self.last_tables)
+
+    # ------------------------------------------------------------------
+    # Results -> Metrics: run details & strategy parameters snapshot
+    # ------------------------------------------------------------------
+    def _run_parameter_rows(self, backtest_config) -> List[Dict[str, str]]:
+        """Everything the run used, grouped by section, taken at Run click."""
+        row = results_views.param_row
+        rows: List[Dict[str, str]] = []
+        cfg = backtest_config
+        run = "Run"
+        rows.append(row(run, "Strategy", self.pattern_combo.currentText()))
+        rows.append(row(run, "Symbol", getattr(cfg, "symbol", "")))
+        rows.append(row(run, "Market data", getattr(cfg, "market_data", "")))
+        acc_combo = getattr(self, "data_account_combo", None)
+        if acc_combo is not None and _qt_widget_valid(acc_combo):
+            rows.append(row(run, "Data from account", acc_combo.currentText()))
+        rows.append(row(run, "Data folder", getattr(cfg, "data_root", "")))
+        tfs = list(getattr(cfg, "timeframes_to_test", []) or [])
+        rows.append(row(run, "Timeframes tested", tfs))
+        for name, label in (("start_date", "Start date"), ("end_date", "End date")):
+            widget = self.field_widgets.get(name)
+            text = widget.text().strip() if isinstance(widget, QLineEdit) else ""
+            rows.append(row(run, label, f"{text} (included)" if text else "(all data)"))
+        if self._time_filter_mode() == "ist":
+            rows.append(row(run, "Time filter", "Indian time (IST) window"))
+            rows.append(row(run, "IST window", f"{self.ist_time_start_edit.text().strip()} - "
+                                                f"{self.ist_time_end_edit.text().strip()}"))
+        else:
+            sessions = getattr(cfg, "sessions_enabled", None) or []
+            rows.append(row(run, "Time filter", "Trading sessions"))
+            rows.append(row(run, "Sessions", [results_views.format_value(s) for s in sessions]))
+        try:
+            from version import __version__ as app_version
+        except Exception:
+            app_version = ""
+        rows.append(row(run, "App version", app_version))
+
+        selected = set(tfs)
+        for store in (self.timeframe_widgets, self.custom_timeframe_widgets):
+            for tf, tw in store.items():
+                rr_edit, sl_edit = tw.get("rr"), tw.get("sl")
+                if rr_edit is None or sl_edit is None or not _qt_widget_valid(rr_edit):
+                    continue
+                folder = str(rr_edit.property("checkFolder") or "")
+                if folder not in selected:
+                    continue
+                rows.append(row("Timeframes", f"{tf} RR multiple", rr_edit.text().strip(), key=f"tf|{folder}|rr"))
+                rows.append(row("Timeframes", f"{tf} Max SL ($)", sl_edit.text().strip(), key=f"tf|{folder}|sl"))
+
+        enabled_ind = set()
+        try:
+            stack = getattr(cfg, "indicator_stack", None)
+            if stack is not None:
+                enabled_ind = set(stack.enabled_indicator_ids())
+        except Exception:
+            enabled_ind = set()
+        ind_fields: Dict[str, str] = {}
+        ind_labels: Dict[str, str] = {}
+        for ind_id, fields in INDICATOR_WIDGET_GROUPS.items():
+            for entry in fields:
+                name = entry[0] if isinstance(entry, (tuple, list)) else entry
+                ind_fields[name] = ind_id
+                if isinstance(entry, (tuple, list)) and len(entry) > 1:
+                    ind_labels[name] = str(entry[1])
+        if ind_fields:
+            rows.append(row("Indicators", "Indicators added",
+                            sorted(enabled_ind) if enabled_ind else "None"))
+
+        skip = {"symbol", "data_root", "market_data", "start_date", "end_date"}
+        tabs = getattr(self, "parameter_tabs", None)
+        for name, widget in self.field_widgets.items():
+            if name in skip or widget is None or not _qt_widget_valid(widget):
+                continue
+            if name in ind_fields and ind_fields[name] not in enabled_ind:
+                continue
+            if not self._field_is_relevant(widget):
+                continue
+            label_w = self.field_labels.get(name)
+            label = label_w.text() if label_w is not None and _qt_widget_valid(label_w) else ""
+            label = (label or ind_labels.get(name) or name.replace("_", " ").title()).rstrip(":").strip()
+            section = "Parameters"
+            idx = self._parameter_tab_index_of(widget)
+            if tabs is not None and idx >= 0:
+                section = tabs.tabText(idx)
+            box = widget.parentWidget()
+            while box is not None and not isinstance(box, QGroupBox):
+                box = box.parentWidget()
+            if box is not None and box.title() and box.title() != section:
+                section = f"{section} \u203a {box.title()}"
+            if isinstance(widget, QCheckBox):
+                value = widget.isChecked()
+                if not label or label == name.replace("_", " ").title():
+                    label = widget.text() or label
+            elif isinstance(widget, QComboBox):
+                value = widget.currentText()
+            elif isinstance(widget, QLineEdit):
+                value = widget.text().strip()
+            else:
+                continue
+            rows.append(row(section, label, value, key=f"field|{name}"))
+        return rows
+
+    def _run_summary_rows(self, backtest_config) -> List[List[str]]:
+        """Short Live-style summary of what this run tested (shown above the metrics)."""
+        cfg = backtest_config
+        pattern = self.pattern_combo.currentText()
+        preset = ""
+        if hasattr(self, "preset_combo"):
+            preset = str(self.preset_combo.currentData() or "")
+        rows: List[List[str]] = [["Pattern", pattern],
+                                 ["Preset", preset or "none (parameter tabs)"]]
+        market = results_views.format_value(getattr(cfg, "market_data", ""))
+        data = f"{getattr(cfg, 'symbol', '')} \u00b7 {market}"
+        acc_combo = getattr(self, "data_account_combo", None)
+        if acc_combo is not None and _qt_widget_valid(acc_combo) and acc_combo.currentText():
+            data += f" \u00b7 {acc_combo.currentText()}"
+        rows.append(["Data", data])
+        start = self.field_widgets["start_date"].text().strip()
+        end = self.field_widgets["end_date"].text().strip()
+        if start or end:
+            dates = f"{start or 'first candle'} \u2192 {end or 'last candle'} (both days included)"
+        else:
+            dates = "all data"
+        rows.append(["Dates", dates])
+        selected = set(getattr(cfg, "timeframes_to_test", []) or [])
+        tf_parts = []
+        for store in (self.timeframe_widgets, self.custom_timeframe_widgets):
+            for tf, tw in store.items():
+                rr_edit, sl_edit = tw.get("rr"), tw.get("sl")
+                if rr_edit is None or sl_edit is None or not _qt_widget_valid(rr_edit):
+                    continue
+                if str(rr_edit.property("checkFolder") or "") in selected:
+                    tf_parts.append(f"{tf} RR {rr_edit.text().strip()} / SL ${sl_edit.text().strip()}")
+        rows.append(["Timeframes", " \u00b7 ".join(tf_parts) or ", ".join(sorted(selected))])
+        if self._time_filter_mode() == "ist":
+            rows.append(["Time filter", f"IST {self.ist_time_start_edit.text().strip()}"
+                                        f"\u2013{self.ist_time_end_edit.text().strip()}"])
+        else:
+            sess = [results_views.format_value(s) for s in (getattr(cfg, "sessions_enabled", None) or [])]
+            rows.append(["Time filter", "Sessions: " + (", ".join(sess) or "none")])
+        inds = ", ".join(sorted(self.added_indicator_ids)) or "none"
+        combine = self.field_widgets.get("indicators_combine_mode")
+        if inds != "none" and isinstance(combine, QComboBox):
+            inds += f" \u00b7 combine {combine.currentText()}"
+        rows.append(["Indicators", inds])
+        for key, value in self._live_strategy_detail_rows(pattern):
+            rows.append([str(key), re.sub(r"<[^>]+>", "", str(value))])
+        mode = getattr(cfg, "position_sizing_mode", None)
+        mode_v = getattr(mode, "value", str(mode or ""))
+        if mode_v == "FIXED_RISK_USD":
+            sizing = f"fixed risk ${float(getattr(cfg, 'fixed_risk_usd', 0) or 0):g} per trade"
+        elif mode_v == "PERCENT_OF_EQUITY":
+            sizing = f"{float(getattr(cfg, 'risk_pct_of_equity', 0) or 0):g}% of equity per trade"
+        else:
+            sizing = f"{float(getattr(cfg, 'position_size', 0) or 0):g} units per trade"
+        capital = float(getattr(cfg, "starting_capital", 0) or 0)
+        overlap = "yes" if getattr(cfg, "allow_overlapping_trades", False) else "no"
+        rows.append(["Sizing", f"{sizing} \u00b7 capital ${capital:,.0f} \u00b7 overlapping trades {overlap}"])
+        return rows
+
+    @staticmethod
+    def _summary_from_param_rows(rows: List[Dict[str, str]]) -> List[List[str]]:
+        """Summary for runs saved without one: the Run section plus RR / SL per timeframe."""
+        out = [[r.get("label", ""), r.get("value", "")] for r in rows if r.get("section") == "Run"]
+        tf = [f"{r.get('label', '')} {r.get('value', '')}" for r in rows if r.get("section") == "Timeframes"]
+        if tf:
+            out.append(["Timeframes RR / SL", " \u00b7 ".join(tf)])
+        return out
+
+    def _show_run_parameters(self, rows: Optional[List[Dict[str, str]]],
+                             summary: Optional[List[List[str]]] = None) -> None:
+        label = getattr(self, "run_params_summary", None)
+        if label is None or not _qt_widget_valid(label):
+            return
+        self._run_parameter_rows_shown = list(rows or [])
+        summary = list(summary or []) or self._summary_from_param_rows(self._run_parameter_rows_shown)
+        self._run_summary_shown = summary
+        self.run_params_all_btn.setEnabled(bool(self._run_parameter_rows_shown))
+        if not summary:
+            msg = (
+                "No parameter summary for these results (made by an older version) \u2014 "
+                "run the backtest again to record the parameters tested."
+                if getattr(self, "last_output_dir", None) else
+                "After a run, a summary of the parameters tested appears here "
+                "(same style as the Live strategy card)."
+            )
+            label.setText(f"<span style='color:#5F6368'>{html_escape(msg)}</span>")
+            return
+        label.setText(self._html_summary_two_columns(summary))
+        QTimer.singleShot(0, self._fit_run_params_box)
+
+    @staticmethod
+    def _html_summary_two_columns(summary: List[List[str]]) -> str:
+        """Live-card look, two label/value pairs per row; long values take a full row."""
+        cells = []
+        pending = []
+        for key, value in summary:
+            if not str(value).strip():
+                continue
+            item = (html_escape(str(key)), html_escape(str(value)))
+            if len(str(value)) > 60:
+                if pending:
+                    cells.append(pending)
+                    pending = []
+                cells.append([item, None])
+                continue
+            pending.append(item)
+            if len(pending) == 2:
+                cells.append(pending)
+                pending = []
+        if pending:
+            cells.append(pending)
+        key_style = ("padding:4px 10px 4px 0;color:#5F6368;font-weight:600;"
+                     "vertical-align:top;white-space:nowrap;")
+        val_style = "padding:4px 18px 4px 0;color:#202124;vertical-align:top;"
+        parts = ['<table cellspacing="0" cellpadding="0" '
+                 'style="border-collapse:collapse;width:100%;font-size:12px;">']
+        for i, row in enumerate(cells):
+            bg = "#F8F9FA" if i % 2 == 0 else "transparent"
+            parts.append(f'<tr style="background:{bg};">')
+            if len(row) == 2 and row[1] is None:
+                k, v = row[0]
+                parts.append(f'<td style="{key_style}">{k}</td><td colspan="3" style="{val_style}">{v}</td>')
+            else:
+                for k, v in row:
+                    parts.append(f'<td style="{key_style}">{k}</td><td style="{val_style}">{v}</td>')
+                if len(row) == 1:
+                    parts.append("<td></td><td></td>")
+            parts.append("</tr>")
+        parts.append("</table>")
+        return "".join(parts)
+
+    def _fit_run_params_box(self) -> None:
+        """Open the summary card to its full height (up to 45% of the Metrics tab)."""
+        splitter = getattr(self, "metrics_splitter", None)
+        label = getattr(self, "run_params_summary", None)
+        if splitter is None or label is None or not _qt_widget_valid(splitter):
+            return
+        total = sum(splitter.sizes())
+        if total <= 0:
+            return
+        width = max(label.width(), 400)
+        want = label.heightForWidth(width)
+        if want <= 0:
+            want = label.sizeHint().height()
+        want += 48  # group box title + margins
+        top = min(want, int(total * 0.45))
+        splitter.setSizes([top, max(total - top, 100)])
+
+    def _fill_run_parameters_table(self, table: QTableWidget, rows: List[Dict[str, str]]) -> None:
+        table.clearSpans()
+        table.setRowCount(0)
+        table.setColumnCount(4)
+        table.setHorizontalHeaderLabels(["Parameter", "Value", "Parameter", "Value"])
+        header_bg = QColor("#E8F0FE")
+        r = 0
+        for section, items in results_views.group_by_section(rows):
+            table.insertRow(r)
+            head = QTableWidgetItem(section)
+            section_font = head.font()
+            section_font.setBold(True)
+            head.setFont(section_font)
+            head.setBackground(header_bg)
+            table.setItem(r, 0, head)
+            table.setSpan(r, 0, 1, 4)
+            r += 1
+            for i in range(0, len(items), 2):
+                table.insertRow(r)
+                for j, it in enumerate(items[i:i + 2]):
+                    name_item = QTableWidgetItem(it.get("label", ""))
+                    name_item.setForeground(QColor("#5F6368"))
+                    value_item = QTableWidgetItem(it.get("value", ""))
+                    value_item.setToolTip(f"{section}: {it.get('label', '')} = {it.get('value', '')}")
+                    table.setItem(r, j * 2, name_item)
+                    table.setItem(r, j * 2 + 1, value_item)
+                r += 1
+        table.resizeColumnsToContents()
+        for c in range(4):
+            if table.columnWidth(c) > 320:
+                table.setColumnWidth(c, 320)
+
+    def _show_all_run_parameters_dialog(self) -> None:
+        rows = getattr(self, "_run_parameter_rows_shown", None) or []
+        if not rows:
+            QMessageBox.information(self, "All parameters", "Run a backtest first.")
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("All parameters of this run")
+        dlg.resize(980, 640)
+        lay = QVBoxLayout(dlg)
+        table = QTableWidget(0, 4)
+        table.verticalHeader().setVisible(False)
+        table.verticalHeader().setDefaultSectionSize(22)
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setSelectionMode(QAbstractItemView.ContiguousSelection)
+        table.horizontalHeader().setStretchLastSection(True)
+        _configure_table_widget_mac(table)
+        self._fill_run_parameters_table(table, rows)
+        lay.addWidget(table, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+        self._run_params_dialog_table = table
+        dlg.exec()
+
     def _fill_table(self, table: QTableWidget, df, color_rows: bool = True) -> None:
         if df is None or df.height == 0:
             table.setRowCount(1)
@@ -15788,7 +16777,10 @@ class BacktestDashboard(QMainWindow):
             table.setItem(0, 0, QTableWidgetItem("No data for this table."))
             return
 
-        columns = df.columns
+        metric_set = set(results_views.METRIC_KEYS)
+        columns = [c for c in df.columns if c not in metric_set] + self._visible_metric_columns(
+            [c for c in df.columns if c in metric_set]
+        )
         table.setColumnCount(len(columns))
         table.setHorizontalHeaderLabels([c.replace("_", " ").title() for c in columns])
         table.setRowCount(df.height)
@@ -16053,7 +17045,9 @@ class BacktestDashboard(QMainWindow):
             return
 
         exit_models = df["exit_model"].to_list()
-        metric_cols = [c for c in df.columns if c not in ("group", "exit_model")]
+        metric_cols = self._visible_metric_columns(
+            [c for c in df.columns if c not in results_views.TABLE_ID_COLUMNS]
+        )
 
         table.setColumnCount(1 + len(exit_models))
         table.setHorizontalHeaderLabels(["Metric"] + [m.replace("_", " ").title() for m in exit_models])
@@ -16088,13 +17082,7 @@ class BacktestDashboard(QMainWindow):
         table.resizeColumnsToContents()
 
     def _display_metrics(self, tables):
-        self._fill_overall_vertical(tables.get("overall"))
-        self._fill_table(self.by_timeframe_table, tables.get("by_timeframe"))
-        self._fill_table(self.by_direction_table, tables.get("by_direction"))
-        self._fill_table(self.by_session_table, tables.get("by_session"))
-        self._fill_table(self.by_market_table, tables.get("by_market"))
-        self._fill_table(self.by_year_table, tables.get("by_year"))
-        self._fill_table(self.by_month_table, tables.get("by_month"))
+        self._fill_metric_tables(tables)
         self._fill_trade_ledger_table(tables.get("ledger"))
         self._refresh_session_results_legend()
         self._refresh_buy_sell_summary(tables.get("by_direction"))
@@ -16643,6 +17631,17 @@ class BacktestDashboard(QMainWindow):
             for row in df.iter_rows():
                 sheet.append(list(row))
 
+        params_rows = getattr(self, "_run_parameter_rows_shown", None) or []
+        if params_rows:
+            sheet = wb.create_sheet("parameters")
+            sheet.append(["Section", "Parameter", "Value"])
+            for cell in sheet[1]:
+                cell.font = header_font
+                cell.fill = header_fill
+            for key, value in getattr(self, "_run_summary_shown", None) or []:
+                sheet.append(["Summary", key, value])
+            for r in params_rows:
+                sheet.append([r.get("section", ""), r.get("label", ""), r.get("value", "")])
         write_polars_sheet("overall", self.last_tables.get("overall"))
         write_polars_sheet("by_timeframe", self.last_tables.get("by_timeframe"))
         write_polars_sheet("by_direction", self.last_tables.get("by_direction"))
@@ -16665,122 +17664,210 @@ class BacktestDashboard(QMainWindow):
         self._set_app_status(f"Metrics exported: {path}")
         QMessageBox.information(self, "Export Complete", f"Saved to:\n{path}")
 
-    def _run_history_compare(self):
+    # ------------------------------------------------------------------
+    # Results -> Compare: chosen metrics, exit model(s), parameter differences
+    # ------------------------------------------------------------------
+    def _compare_metric_keys(self) -> List[str]:
+        all_keys = results_views.DB_METRIC_KEYS
+        order = self._settings_list("compare/metric_order") or results_views.COMPARE_DEFAULT_METRICS
+        shown = self._settings_list("compare/metrics") or results_views.COMPARE_DEFAULT_METRICS
+        keys = [k for k in results_views.ordered_visible(all_keys, order) if k in set(shown)]
+        return keys or list(results_views.COMPARE_DEFAULT_METRICS)
+
+    def _on_compare_metrics_clicked(self) -> None:
+        all_keys = results_views.DB_METRIC_KEYS
+        order = results_views.full_order(
+            all_keys, self._settings_list("compare/metric_order") or results_views.COMPARE_DEFAULT_METRICS
+        )
+        page = ArrangeList(
+            results_views.DB_METRIC_LABELS, order, self._compare_metric_keys(),
+            default_order=results_views.full_order(all_keys, results_views.COMPARE_DEFAULT_METRICS),
+            default_visible=results_views.COMPARE_DEFAULT_METRICS, searchable=True,
+        )
+        dlg = ArrangeDialog(
+            "Compare metrics",
+            "Tick the values to compare, drag (or Move up / down) to set their order. "
+            "Used by the Overall and By session tables. Saved for next launches.",
+            [("Metrics", page)], self,
+        )
+        if dlg.exec() != QDialog.Accepted:
+            return
+        if not page.visible():
+            QMessageBox.warning(self, "Compare metrics", "Keep at least one metric ticked.")
+            return
+        self._set_settings_list("compare/metric_order", page.order())
+        self._set_settings_list("compare/metrics", page.visible())
+        self._on_compare_options_changed()
+
+    def _on_compare_options_changed(self, *_args) -> None:
+        combo = getattr(self, "compare_model_combo", None)
+        if combo is not None:
+            try:
+                self._settings.setValue("compare/exit_model", combo.currentData())
+            except Exception:
+                pass
+        if getattr(self, "_compare_last_ids", None):
+            self._run_history_compare(silent=True)
+
+    def _compare_param_rows(self, sid: int, *, saved_settings_only: bool = False) -> List[Dict[str, str]]:
+        """Saved parameter snapshot, or the saved History settings for runs made before it."""
+        row = next((r for r in (getattr(self, "_history_rows_all", None) or [])
+                    if r.get("StrategyID") == sid), None)
+        if row is None and self.run_db is not None:
+            row = next((r for r in self.run_db.fetch_run_history() if r.get("StrategyID") == sid), None)
+        if row is None:
+            return []
+        params = [] if saved_settings_only else results_views.rows_from_json(row.get("ParamsJson"))
+        if params:
+            return params
+        metric_keys = {"NetProfitWC", "WinRateWC", "ProfitFactorWC", "TotalTradesWC",
+                       "MaxDrawdownWC", "TotalReturnWC", "BestSessionWC", "OutputDir", "Notes",
+                       "StrategyID", "CreatedAt"}
+        return [
+            results_views.param_row("Saved settings", header,
+                                    self._format_history_cell(key, row), key=f"master|{key}")
+            for key, header, _d in HISTORY_COLUMN_DEFS if key not in metric_keys
+        ]
+
+    def _run_history_compare(self, *_args, silent: bool = False):
         if self.run_db is None:
-            QMessageBox.information(self, "Not Available", "Run history database is not open.")
+            if not silent:
+                QMessageBox.information(self, "Not Available", "Run history database is not open.")
             return
         id_a = self.compare_combo_a.currentData()
         id_b = self.compare_combo_b.currentData()
+        if silent and getattr(self, "_compare_last_ids", None):
+            id_a, id_b = self._compare_last_ids
         if not id_a or not id_b:
-            QMessageBox.warning(self, "Select Runs", "Choose Run A and Run B from the dropdowns.")
+            if not silent:
+                QMessageBox.warning(self, "Select Runs", "Choose Run A and Run B from the dropdowns.")
             return
         if id_a == id_b:
-            QMessageBox.warning(self, "Same Run", "Pick two different strategy IDs to compare.")
+            if not silent:
+                QMessageBox.warning(self, "Same Run", "Pick two different strategy IDs to compare.")
             return
         try:
             rows_a = {r["ExitModel"]: r for r in self.run_db.fetch_backtest_results(int(id_a))}
             rows_b = {r["ExitModel"]: r for r in self.run_db.fetch_backtest_results(int(id_b))}
         except Exception as e:
-            QMessageBox.critical(self, "Compare Failed", str(e))
+            if not silent:
+                QMessageBox.critical(self, "Compare Failed", str(e))
             return
         if not rows_a and not rows_b:
-            QMessageBox.information(self, "No Data", "No stored results for those strategy IDs.")
+            if not silent:
+                QMessageBox.information(self, "No Data", "No stored results for those strategy IDs.")
             return
+        self._compare_last_ids = (id_a, id_b)
 
-        exit_models = sorted(set(rows_a.keys()) | set(rows_b.keys()))
-        headers = [
-            "Exit Model",
-            f"Net PnL (#{id_a})", f"Net PnL (#{id_b})",
-            f"Win % (#{id_a})", f"Win % (#{id_b})",
-            f"Max DD % (#{id_a})", f"Max DD % (#{id_b})",
-            f"Trades (#{id_a})", f"Trades (#{id_b})",
-            f"PF (#{id_a})", f"PF (#{id_b})",
-        ]
+        metrics = self._compare_metric_keys()
+        choice = str(self.compare_model_combo.currentData() or "worst_case")
+        model_names = {"worst_case": "Worst", "candle_bias": "Bias", "best_case": "Best"}
+        models = ["worst_case", "candle_bias", "best_case"] if choice == "all" else [choice]
+
         table = self.compare_results_table
+        headers = ["Metric"]
+        for m in models:
+            tag = f" ({model_names.get(m, m)})" if len(models) > 1 else ""
+            headers += [f"Run A #{id_a}{tag}", f"Run B #{id_b}{tag}", f"B \u2212 A{tag}"]
+        table.clearSpans()
         table.setColumnCount(len(headers))
         table.setHorizontalHeaderLabels(headers)
-        table.setRowCount(len(exit_models))
-
-        def _fmt_money(v):
-            if v is None:
-                return "—"
-            return f"{float(v):,.2f}"
-
-        def _fmt_pct(v):
-            if v is None:
-                return "—"
-            return f"{float(v):.1f}"
-
-        def _fmt_int(v):
-            if v is None:
-                return "—"
-            return str(int(float(v)))
-
-        def _fmt_pf(v):
-            if v is None:
-                return "—"
-            return f"{float(v):.2f}"
-
-        for i, em in enumerate(exit_models):
-            ra, rb = rows_a.get(em, {}), rows_b.get(em, {})
-            row_bg = result_tint_for_row({"exit_model": em})
-            values = [
-                em,
-                _fmt_money(ra.get("NetProfit")), _fmt_money(rb.get("NetProfit")),
-                _fmt_pct(ra.get("WinRatePercent")), _fmt_pct(rb.get("WinRatePercent")),
-                _fmt_pct(ra.get("MaxDrawdownPercent")), _fmt_pct(rb.get("MaxDrawdownPercent")),
-                _fmt_int(ra.get("TotalTrades")), _fmt_int(rb.get("TotalTrades")),
-                _fmt_pf(ra.get("ProfitFactor")), _fmt_pf(rb.get("ProfitFactor")),
-            ]
-            for j, text in enumerate(values):
-                table.setItem(i, j, _table_item(text, row_bg))
+        table.setRowCount(len(metrics))
+        diff_bg = QColor("#F1F3F4")
+        for i, key in enumerate(metrics):
+            table.setItem(i, 0, _table_item(results_views.DB_METRIC_LABEL.get(key, key)))
+            for n, m in enumerate(models):
+                ra, rb = rows_a.get(m, {}), rows_b.get(m, {})
+                row_bg = result_tint_for_row({"exit_model": m})
+                col = 1 + n * 3
+                table.setItem(i, col, _table_item(results_views.format_metric(key, ra.get(key)), row_bg))
+                table.setItem(i, col + 1, _table_item(results_views.format_metric(key, rb.get(key)), row_bg))
+                table.setItem(i, col + 2, _table_item(
+                    results_views.difference(key, ra.get(key), rb.get(key)), diff_bg))
         table.resizeColumnsToContents()
+        self.compare_results_box.setTitle(
+            f"Overall \u2014 {', '.join(model_names.get(m, m) for m in models)} case"
+            + ("s" if len(models) > 1 else "")
+        )
 
+        session_model = models[0]
         try:
-            sess_a = {
-                r["GroupName"]: r
-                for r in self.run_db.fetch_metrics_breakdown(int(id_a), "session", "worst_case")
-            }
-            sess_b = {
-                r["GroupName"]: r
-                for r in self.run_db.fetch_metrics_breakdown(int(id_b), "session", "worst_case")
-            }
+            sess_a = {r["GroupName"]: r
+                      for r in self.run_db.fetch_metrics_breakdown(int(id_a), "session", session_model)}
+            sess_b = {r["GroupName"]: r
+                      for r in self.run_db.fetch_metrics_breakdown(int(id_b), "session", session_model)}
         except Exception:
             sess_a, sess_b = {}, {}
-
-        sess_headers = [
-            "Session",
-            f"Net PnL (#{id_a})", f"Net PnL (#{id_b})",
-            f"Win % (#{id_a})", f"Win % (#{id_b})",
-            f"PF (#{id_a})", f"PF (#{id_b})",
-            f"Trades (#{id_a})", f"Trades (#{id_b})",
-        ]
+        sess_rows = [s for s in sessions.SESSION_ORDER if s in sess_a or s in sess_b]
+        sess_rows += sorted(s for s in set(sess_a) | set(sess_b) if s not in sess_rows)
+        if not sess_rows:
+            sess_rows = list(sessions.SESSION_ORDER)
         stable = self.compare_session_table
-        stables = sessions.SESSION_ORDER
-        stables_rows = [s for s in stables if s in sess_a or s in sess_b]
-        if not stables_rows:
-            stables_rows = stables
+        sess_headers = ["Session"]
+        for key in metrics:
+            label = results_views.DB_METRIC_LABEL.get(key, key)
+            sess_headers += [f"{label} A", f"{label} B"]
         stable.setColumnCount(len(sess_headers))
         stable.setHorizontalHeaderLabels(sess_headers)
-        stable.setRowCount(len(stables_rows))
-        for i, sess in enumerate(stables_rows):
+        stable.setRowCount(len(sess_rows))
+        for i, sess in enumerate(sess_rows):
             ra, rb = sess_a.get(sess, {}), sess_b.get(sess, {})
-            svalues = [
-                sess,
-                _fmt_money(ra.get("NetProfit")), _fmt_money(rb.get("NetProfit")),
-                _fmt_pct(ra.get("WinRatePercent")), _fmt_pct(rb.get("WinRatePercent")),
-                _fmt_pf(ra.get("ProfitFactor")), _fmt_pf(rb.get("ProfitFactor")),
-                _fmt_int(ra.get("TotalTrades")), _fmt_int(rb.get("TotalTrades")),
-            ]
-            for j, text in enumerate(svalues):
-                stable.setItem(i, j, _table_item(text))
+            stable.setItem(i, 0, _table_item(sess))
+            for n, key in enumerate(metrics):
+                stable.setItem(i, 1 + n * 2, _table_item(results_views.format_metric(key, ra.get(key))))
+                stable.setItem(i, 2 + n * 2, _table_item(results_views.format_metric(key, rb.get(key))))
         stable.resizeColumnsToContents()
+        self.compare_session_box.setTitle(
+            f"By session \u2014 {model_names.get(session_model, session_model)} case"
+        )
 
-        if hasattr(self, "results_tabs"):
+        self._fill_compare_params(int(id_a), int(id_b))
+
+        if hasattr(self, "results_tabs") and not silent:
             for idx in range(self.results_tabs.count()):
                 if self.results_tabs.tabText(idx) == "Compare":
                     self.results_tabs.setCurrentIndex(idx)
                     break
+
+    def _fill_compare_params(self, id_a: int, id_b: int) -> None:
+        table = self.compare_params_table
+        try:
+            rows_a, rows_b = self._compare_param_rows(id_a), self._compare_param_rows(id_b)
+            master_a = all(r.get("key", "").startswith("master|") for r in rows_a)
+            master_b = all(r.get("key", "").startswith("master|") for r in rows_b)
+            note = ""
+            if master_a or master_b:
+                older = [f"#{i}" for i, m in ((id_a, master_a), (id_b, master_b)) if m]
+                note = (f" (run {' and '.join(older)} was made before full parameter snapshots; "
+                        "comparing the settings saved in history)")
+            if master_a != master_b:
+                rows_a = self._compare_param_rows(id_a, saved_settings_only=True)
+                rows_b = self._compare_param_rows(id_b, saved_settings_only=True)
+            diff = results_views.parameter_diff_rows(rows_a, rows_b)
+        except Exception as e:
+            print(f"Compare parameters failed: {e}")
+            diff, note = [], ""
+        only_diff = self.compare_only_diff_check.isChecked()
+        shown = [d for d in diff if d["differs"] or not only_diff]
+        n_diff = sum(1 for d in diff if d["differs"])
+        self.compare_params_box.setTitle(
+            (f"Parameters \u2014 {n_diff} of {len(diff)} differ" + note) if diff else "Parameters"
+        )
+        table.clearSpans()
+        table.setColumnCount(4)
+        table.setHorizontalHeaderLabels(["Section", "Parameter", f"Run A #{id_a}", f"Run B #{id_b}"])
+        table.setRowCount(len(shown))
+        highlight = QColor("#FEF7E0")
+        for i, d in enumerate(shown):
+            bg = highlight if d["differs"] else None
+            for j, text in enumerate((d["section"], d["label"], d["a"], d["b"])):
+                item = _table_item(text, bg)
+                if d["differs"]:
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                table.setItem(i, j, item)
+        table.resizeColumnsToContents()
 
     def _preset_path(self, filename: str) -> str:
         return os.path.join(PRESETS_DIR, filename)
