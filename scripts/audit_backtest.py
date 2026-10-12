@@ -13,6 +13,8 @@ B  candle rules on every trade / skip / ignored signal of every config variant:
      R6 every SKIPPED_OVERLAP had a taken trade still open at its entry (overlap proof)
      R7 fill on the first candle that trades the entry; a limit never fills after TP traded
      R8 an ignored "not filled" signal really never filled
+     R9 Context Custom: every taken trade passes and every "Custom context" rejection fails the
+        independent Custom rule (iba.custom_context_ok) on the same candles
      INV backtest.check_ledger_invariants (exit ≥ entry, no overlap, exit at SL/TP, counts,
          pnl formula, equity continuity)
 C  every drop reason with its count and 10 full examples; 10 overlap skips with the blocking trade
@@ -107,6 +109,8 @@ def prepare(bcfg, args, keep_indicators):
     bcfg.ist_time_filter_enabled = False
     if APP_ROOT != ROOT:
         bcfg.data_root = os.path.join(ROOT, "data")
+    if getattr(args, "data_root", None):
+        bcfg.data_root = os.path.abspath(args.data_root)
     return bcfg
 
 
@@ -283,6 +287,23 @@ def candle_rules(bcfg, ledger, ignored):
                     break
                 if (H[k] >= tgt) if is_buy else (L[k] <= tgt):
                     break
+
+        strat = bcfg.strategy_config
+        if str(getattr(strat, "context_mode", "standard")).lower() == "custom":
+            bars = [iba.Bar(T[k], float(O[k]), float(H[k]), float(L[k]), float(C[k])) for k in range(len(T))]
+            n = int(strat.lookback_candles)
+            for tr in rows:
+                si = idx.get(tr.signal.hammer_candle.timestamp)
+                is_buy = tr.signal.direction == logic.TradeDirection.BUY
+                if si is not None and si >= n and not iba.custom_context_ok(bars, si, n, strat, is_buy):
+                    bad["R9"].append(f"{tf} {key(tr.signal)}: taken but the independent Custom rule rejects it")
+            for s in ignored:
+                if s.timeframe != label or not (s.ignore_reason or "").startswith("Custom context"):
+                    continue
+                si = idx.get(s.hammer_candle.timestamp)
+                is_buy = s.direction == logic.TradeDirection.BUY
+                if si is not None and si >= n and iba.custom_context_ok(bars, si, n, strat, is_buy):
+                    bad["R9"].append(f"{tf} {key(s)}: rejected ({s.ignore_reason}) but the independent rule passes it")
     return bad
 
 
@@ -355,6 +376,7 @@ def main() -> int:
     ap.add_argument("--end", default="2026-07-02")
     ap.add_argument("--tfs", nargs="+", default=["5min", "15min", "30min", "1hour"])
     ap.add_argument("--app-root", default=ROOT, help="app code to audit (default: this tree)")
+    ap.add_argument("--data-root", default=None, help="candle folder to use instead of the preset's (e.g. data/primary)")
     args = ap.parse_args()
     import backtest as bt
     import version

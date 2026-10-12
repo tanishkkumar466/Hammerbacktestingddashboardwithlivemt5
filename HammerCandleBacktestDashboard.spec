@@ -69,6 +69,8 @@ _ALL_PACKAGES = (
     "openpyxl", "et_xmlfile", "tzdata", "psutil", "MetaTrader5", "ray",
     # HTTPS / networking
     "certifi", "charset_normalizer", "idna", "urllib3", "requests",
+    # login / license tokens (auth/)
+    "cryptography",
     # matplotlib stack
     "kiwisolver", "fonttools", "contourpy", "cycler", "pyparsing",
     "packaging", "dateutil", "six",
@@ -108,6 +110,7 @@ hiddenimports = [
     "version", "hammer_boot",
     "update", "update.updater", "update.workers", "update.window",
     "update.paths", "update.migrate", "update.stub",
+    "auth", "auth.client", "auth.device", "auth.gate", "auth.license_config", "auth.tokens",
     "indicators", "indicators.config", "indicators.filter", "indicators.registry",
     "indicators.supertrend", "indicators.vwap", "indicators.rolling_vwap", "indicators.rsi",
     # --- stdlib ---

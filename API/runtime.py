@@ -27,6 +27,7 @@ from indicators.config import (
     IndicatorStackConfig,
     RollingVWAPConfig,
     RSIConfig,
+    MACDConfig,
     SuperTrendConfig,
     VWAPConfig,
 )
@@ -103,6 +104,7 @@ def _timeframes_from_preset(data: dict) -> dict:
         out[str(tf)] = logic.TimeframeSetting(
             rr_multiple=_float(cfg.get("rr"), 2.0),
             max_sl_usd=_float(cfg.get("sl"), 20.0),
+            min_sl_usd=_float(cfg.get("min_sl"), 0.0),
         )
     for tf, cfg in (data.get("custom_timeframes") or {}).items():
         if not isinstance(cfg, dict):
@@ -110,6 +112,7 @@ def _timeframes_from_preset(data: dict) -> dict:
         out[str(tf)] = logic.TimeframeSetting(
             rr_multiple=_float(cfg.get("rr"), 2.0),
             max_sl_usd=_float(cfg.get("sl"), 20.0),
+            min_sl_usd=_float(cfg.get("min_sl"), 0.0),
         )
     return out or dict(logic.DEFAULT_TIMEFRAME_SETTINGS)
 
@@ -130,6 +133,7 @@ def build_hammer_strategy(data: dict) -> logic.StrategyConfig:
         buffer_mode=logic.coerce_buffer_mode(_f(fields, "buffer_mode", "PERCENT_OF_RANGE")),
         sl_buffer_pct=_float(_f(fields, "sl_buffer_pct"), 5.0),
         sl_buffer_flat=_float(_f(fields, "sl_buffer_flat"), 0.0),
+        actual_buffer=_bool(_f(fields, "actual_buffer"), False),
         inverted_entry_rule=logic.coerce_entry_rule(
             _f(fields, "inverted_entry_rule", _f(fields, "entry_rule", "NEXT_CANDLE_OPEN"))
         ),
@@ -143,6 +147,7 @@ def build_hammer_strategy(data: dict) -> logic.StrategyConfig:
         ),
         inverted_sl_buffer_pct=_float(_f(fields, "inverted_sl_buffer_pct"), 5.0),
         inverted_sl_buffer_flat=_float(_f(fields, "inverted_sl_buffer_flat"), 0.0),
+        inverted_actual_buffer=_bool(_f(fields, "inverted_actual_buffer"), False),
         timeframe_settings=_timeframes_from_preset(data),
         enable_risk_limit=_bool(_f(fields, "enable_risk_limit"), True),
         reject_zero_or_negative_risk=_bool(_f(fields, "reject_zero_or_negative_risk"), True),
@@ -178,6 +183,7 @@ def build_hammer_context_strategy(data: dict) -> hc.HammerContextConfig:
         buffer_mode=logic.coerce_buffer_mode(_f(fields, "buffer_mode", "PERCENT_OF_RANGE")),
         sl_buffer_pct=_float(_f(fields, "sl_buffer_pct"), 5.0),
         sl_buffer_flat=_float(_f(fields, "sl_buffer_flat"), 0.0),
+        actual_buffer=_bool(_f(fields, "actual_buffer"), False),
         inverted_entry_rule=logic.coerce_entry_rule(
             _f(fields, "inverted_entry_rule", "NEXT_CANDLE_OPEN")
         ),
@@ -191,9 +197,11 @@ def build_hammer_context_strategy(data: dict) -> hc.HammerContextConfig:
         ),
         inverted_sl_buffer_pct=_float(_f(fields, "inverted_sl_buffer_pct"), 5.0),
         inverted_sl_buffer_flat=_float(_f(fields, "inverted_sl_buffer_flat"), 0.0),
+        inverted_actual_buffer=_bool(_f(fields, "inverted_actual_buffer"), False),
         timeframe_settings=_timeframes_from_preset(data),
         enable_risk_limit=_bool(_f(fields, "enable_risk_limit"), True),
         reject_zero_or_negative_risk=_bool(_f(fields, "reject_zero_or_negative_risk"), True),
+        **hc.custom.kwargs_from_fields(fields),
     )
 
 
@@ -232,6 +240,7 @@ def build_doji_strategy(data: dict) -> doji_logic.DojiStrategyConfig:
         buffer_mode=_enum(logic.BufferMode, _f(fields, "buffer_mode"), d.buffer_mode),
         sl_buffer_pct=_float(_f(fields, "sl_buffer_pct"), d.sl_buffer_pct),
         sl_buffer_flat=_float(_f(fields, "sl_buffer_flat"), d.sl_buffer_flat),
+        actual_buffer=_bool(_f(fields, "actual_buffer"), d.actual_buffer),
         timeframe_settings=_timeframes_from_preset(data),
         enable_risk_limit=_bool(_f(fields, "enable_risk_limit"), d.enable_risk_limit),
         reject_zero_or_negative_risk=_bool(
@@ -247,7 +256,9 @@ def build_indicator_stack(data: dict) -> IndicatorStackConfig:
     vw = inds.get("vwap") or {}
     rv = inds.get("rolling_vwap") or {}
     rsi = inds.get("rsi") or {}
+    macd = inds.get("macd") or {}
     added = set(data.get("indicators_added") or [])
+    from indicators import macd as macd_mod
     from indicators.rolling_vwap import coerce_rolling_period
     from indicators.rsi import coerce_rsi_level, coerce_rsi_period
 
@@ -291,6 +302,25 @@ def build_indicator_stack(data: dict) -> IndicatorStackConfig:
             ),
             apply_trade_filter=_bool(
                 _f(fields, "indicators_rsi_apply_filter", rsi.get("apply_trade_filter")), True
+            ),
+        ),
+        macd=MACDConfig(
+            enabled="macd" in added or _bool(macd.get("enabled"), False),
+            fast_period=macd_mod.coerce_macd_period(
+                _f(fields, "indicators_macd_fast", macd.get("fast_period")), macd_mod.DEFAULT_FAST),
+            slow_period=macd_mod.coerce_macd_period(
+                _f(fields, "indicators_macd_slow", macd.get("slow_period")), macd_mod.DEFAULT_SLOW),
+            signal_period=macd_mod.coerce_macd_period(
+                _f(fields, "indicators_macd_signal", macd.get("signal_period")), macd_mod.DEFAULT_SIGNAL),
+            rule=macd_mod.coerce_choice(
+                _f(fields, "indicators_macd_rule", macd.get("rule")), macd_mod.RULE_CHOICES, macd_mod.RULE_SIGNAL),
+            cross_within_bars=macd_mod.coerce_cross_bars(
+                _f(fields, "indicators_macd_cross_bars", macd.get("cross_within_bars"))),
+            source=macd_mod.coerce_choice(
+                _f(fields, "indicators_macd_source", macd.get("source")),
+                macd_mod.SOURCE_CHOICES, macd_mod.SOURCE_TRADINGVIEW),
+            apply_trade_filter=_bool(
+                _f(fields, "indicators_macd_apply_filter", macd.get("apply_trade_filter")), True
             ),
         ),
     )

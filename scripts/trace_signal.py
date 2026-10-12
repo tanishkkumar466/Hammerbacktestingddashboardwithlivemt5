@@ -196,6 +196,8 @@ def context_rules(candles, i, cfg, is_buy):
     en = cfg.buy_min_lower_wick_enabled if is_buy else cfg.sell_min_upper_wick_enabled
     rows.append(("min wick %", ok, msg or ("off" if not en else "ok")))
     level = sig.low if is_buy else sig.high
+    if str(getattr(cfg, "context_mode", "standard")).lower() == "custom":
+        return rows + custom_context_rows(candles, i, cfg, is_buy)
     bad = []
     for j in range(max(0, i - lb), i):
         c = candles[j]
@@ -204,6 +206,51 @@ def context_rules(candles, i, cfg, is_buy):
     closes = ", ".join(f"{candles[j].timestamp:%H:%M}={candles[j].close:.2f}" for j in range(max(0, i - lb), i))
     rows.append((f"every prior close {'≥ hammer low' if is_buy else '≤ hammer high'} {level:.2f}",
                  not bad, f"closes {closes}" + (f" | FAIL: {'; '.join(bad)}" if bad else "")))
+    return rows
+
+
+def custom_context_rows(candles, i, cfg, is_buy):
+    """Context tab → Custom, re-checked here from the written rule (not the strategy code)."""
+    side = "buy" if is_buy else "sell"
+    get = lambda k: getattr(cfg, f"{side}_ctx_{k}")
+    src = str(get("price_source"))
+    n = min(int(cfg.lookback_candles), i)
+    if n <= 0:
+        return [("custom: no prior candles (lookback 0)", True, "")]
+    price = {"open": lambda c: c.open, "high": lambda c: c.high, "low": lambda c: c.low,
+             "close": lambda c: c.close, "hl2": lambda c: (c.high + c.low) / 2,
+             "body_mid": lambda c: (c.open + c.close) / 2}[src]
+    seq = [(j - i, price(candles[j])) for j in range(i - n, i)]
+    listing = ", ".join(f"{o}={p:.2f}" for o, p in seq)
+    rows = []
+    sig = candles[i]
+    if get("hammer_check"):
+        level = sig.low if is_buy else sig.high
+        bad = [f"{o} {p:.2f}" for o, p in seq if (p < level if is_buy else p > level)]
+        rows.append((f"custom: every {src} {'≥ hammer low' if is_buy else '≤ hammer high'} {level:.2f}",
+                     not bad, f"{src} {listing}" + (f" | FAIL: {'; '.join(bad)}" if bad else "")))
+    else:
+        rows.append(("custom: hammer low/high check", True, "off"))
+    if get("chain"):
+        wrong = []
+        for (oa, pa), (ob, pb) in zip(seq, seq[1:]):
+            if (pb > pa) if is_buy else (pb < pa):
+                wrong.append(f"{oa}→{ob} {pa:.2f}→{pb:.2f}")
+        allowed = int(get("max_violations"))
+        trend = "lower and lower" if is_buy else "higher and higher"
+        rows.append((f"custom: {src} {trend}, wrong-way steps ≤ {allowed}", len(wrong) <= allowed,
+                     f"{len(wrong)} wrong: {', '.join(wrong) or 'none'} | {src} {listing}"))
+        k = min(int(get("last_k_strict")), n - 1)
+        if k:
+            tail = [w for w in wrong if int(w.split("→")[1].split()[0]) > -1 - k]
+            rows.append((f"custom: last {k} step(s) strict", not tail, ", ".join(tail) or "ok"))
+        need = float(get("min_net_move"))
+        if need > 0:
+            move = (seq[0][1] - seq[-1][1]) if is_buy else (seq[-1][1] - seq[0][1])
+            rows.append((f"custom: net move ≥ {need:g}", move >= need - 1e-9,
+                         f"{seq[0][0]}→{seq[-1][0]} move {move:.2f}"))
+    else:
+        rows.append(("custom: chain", True, "off"))
     return rows
 
 
@@ -395,10 +442,10 @@ def indicator_values(bcfg, df, sig):
     rows = []
     c = float(close[idx])
     names = [n for n, ind in (("SuperTrend", stack.supertrend), ("VWAP", stack.vwap),
-                              ("Rolling VWAP", stack.rolling_vwap), ("RSI", stack.rsi))
+                              ("Rolling VWAP", stack.rolling_vwap), ("RSI", stack.rsi), ("MACD", stack.macd))
              if ind.enabled and ind.apply_trade_filter]
     checks = fl._indicator_checks_at_index(sig.direction, idx, close, st_line, st_dir,
-                                           vwap, rvwap, rsi, stack)
+                                           vwap, rvwap, rsi, stack, macd=fl._compute_macd_arrays(df, stack))
     for name, (ok, reason) in zip(names, checks):
         rows.append((name, ok, f"{name}: {reason or 'passes'}"))
     ok_all, why = fl._combine_checks(stack, checks)
@@ -622,8 +669,9 @@ def signal_table(bt, bcfg, tf, candles, rec, verdicts, rows, since=None):
     if ind_on:
         _, _, close, _, ts_arr, st_line, st_dir, vwap, rvwap, rsi = fl._compute_indicator_arrays(rec.df, stack)
         ts_map = fl._build_timestamp_index(ts_arr)
+        macd_arrays = fl._compute_macd_arrays(rec.df, stack)
     names = [n for n, ind in (("SuperTrend", stack.supertrend), ("VWAP", stack.vwap),
-                              ("Rolling VWAP", stack.rolling_vwap), ("RSI", stack.rsi))
+                              ("Rolling VWAP", stack.rolling_vwap), ("RSI", stack.rsi), ("MACD", stack.macd))
              if ind.enabled and ind.apply_trade_filter]
     idx = {c.timestamp: i for i, c in enumerate(candles)}
     W = bt.ExitModel.WORST_CASE
@@ -641,7 +689,7 @@ def signal_table(bt, bcfg, tf, candles, rec, verdicts, rows, since=None):
         else:
             j = fl._index_for_timestamp(ts_arr, k[0], ts_map)
             checks = fl._indicator_checks_at_index(s0.direction, j, close, st_line, st_dir,
-                                                   vwap, rvwap, rsi, stack)
+                                                   vwap, rvwap, rsi, stack, macd=macd_arrays)
             ok_all, _ = fl._combine_checks(stack, checks)
             bits = [f"close {close[j]:.2f}"]
             for name, (ok, _r) in zip(names, checks):

@@ -174,6 +174,10 @@ class BacktestConfig:
     fixed_risk_usd: float = 100.0            # used when mode = FIXED_RISK_USD
     risk_pct_of_equity: float = 1.0          # used when mode = PERCENT_OF_EQUITY (percent, e.g. 1.0 = 1%)
     starting_capital: float = 10000.0
+    # Dollar P/L for a one-price-unit move of one position unit. Set this
+    # from the broker's contract specification (for example, XAUUSD lots are
+    # commonly 100, but broker contracts vary).
+    usd_per_price_unit: float = 1.0
 
     # ---- SAFETY CAPS for PERCENT_OF_EQUITY sizing ----
     # PERCENT_OF_EQUITY compounds every trade's position size off the
@@ -226,6 +230,7 @@ class BacktestConfig:
     # ---- costs (set to 0 to ignore, fully optional) ----
     commission_per_trade: float = 0.0        # flat $ per trade (round turn)
     slippage_usd: float = 0.0                # flat $ added to unfavorable side of entry/exit
+    spread_price_units: float = 0.0          # bid/ask spread in price units (round turn)
 
     # ---- output ----
     output_root: str = "output"
@@ -617,16 +622,19 @@ def load_candles_df(
 
     combined = pl.concat(frames, how="diagonal_relaxed")
 
-    combined = (
-        combined
-        .filter(pl.col("datetime").is_not_null())
-        .filter(
-            pl.col("open").is_not_null() & pl.col("high").is_not_null() &
-            pl.col("low").is_not_null() & pl.col("close").is_not_null()
+    valid_ohlc = (
+        pl.col("datetime").is_not_null()
+        & pl.all_horizontal(
+            pl.col("open").is_finite(), pl.col("high").is_finite(),
+            pl.col("low").is_finite(), pl.col("close").is_finite(),
         )
-        .unique(subset=["datetime"], keep="first")
-        .sort("datetime")
+        & (pl.col("high") >= pl.max_horizontal("open", "low", "close"))
+        & (pl.col("low") <= pl.min_horizontal("open", "high", "close"))
     )
+    invalid_count = combined.filter(~valid_ohlc).height
+    if invalid_count:
+        print(f"    [WARN] Ignored {invalid_count} invalid OHLC row(s) (non-finite or inconsistent high/low).")
+    combined = combined.filter(valid_ohlc).unique(subset=["datetime"], keep="first").sort("datetime")
 
     if start_date is not None:
         combined = combined.filter(pl.col("datetime") >= start_date)
@@ -655,6 +663,8 @@ def warmup_bars_for(config: "BacktestConfig") -> int:
             n = max(n, 60 * int(stack.supertrend.atr_period))
         if stack.rolling_vwap.enabled:
             n = max(n, WARMUP_MIN_BARS + int(stack.rolling_vwap.period))
+        if stack.macd.enabled:
+            n = max(n, 40 * (int(stack.macd.slow_period) + int(stack.macd.signal_period)))
     except (AttributeError, TypeError, ValueError):
         pass
     return n
@@ -762,6 +772,9 @@ class SimulatedTrade:
     risk_usd: Dict[ExitModel, float] = field(default_factory=dict)
     pnl: Dict[ExitModel, float] = field(default_factory=dict)
     equity_after: Dict[ExitModel, float] = field(default_factory=dict)
+    # The order in which this model's realised P/L was applied to equity.
+    # A timestamp alone cannot order two exits inside the same candle.
+    settlement_sequence: Dict[ExitModel, int] = field(default_factory=dict)
 
 
 # ============================================================================
@@ -1030,6 +1043,10 @@ def validate_position_sizing_config(config: BacktestConfig) -> Optional[str]:
         return "Commission per Trade cannot be negative."
     if config.slippage_usd < 0:
         return "Slippage cannot be negative."
+    if config.spread_price_units < 0 or not math.isfinite(config.spread_price_units):
+        return "Spread cannot be negative."
+    if config.usd_per_price_unit <= 0 or not math.isfinite(config.usd_per_price_unit):
+        return "USD per Price Unit must be greater than 0."
 
     if mode == PositionSizingMode.FIXED_UNITS:
         if config.position_size <= 0 or not math.isfinite(config.position_size):
@@ -1063,7 +1080,9 @@ def calculate_position_size(
         at starting_capital * max_equity_multiple so high trade counts cannot
         explode into astronomical lots.
     """
-    risk_per_unit = float(trade_signal.risk)
+    price_risk_per_unit = float(trade_signal.risk)
+    multiplier = float(config.usd_per_price_unit)
+    risk_per_unit = price_risk_per_unit * multiplier
     if not math.isfinite(risk_per_unit) or risk_per_unit <= 0:
         return 0.0, 0.0
 
@@ -1115,13 +1134,14 @@ def calculate_pnl(
     direction = trade_signal.direction
     entry = trade_signal.entry_price
 
-    entry_adj = entry + config.slippage_usd if direction == logic.TradeDirection.BUY else entry - config.slippage_usd
-    exit_adj = exit_price - config.slippage_usd if direction == logic.TradeDirection.BUY else exit_price + config.slippage_usd
+    side_cost = config.slippage_usd + (config.spread_price_units / 2.0)
+    entry_adj = entry + side_cost if direction == logic.TradeDirection.BUY else entry - side_cost
+    exit_adj = exit_price - side_cost if direction == logic.TradeDirection.BUY else exit_price + side_cost
 
     if direction == logic.TradeDirection.BUY:
-        gross_pnl = (exit_adj - entry_adj) * position_size
+        gross_pnl = (exit_adj - entry_adj) * position_size * config.usd_per_price_unit
     else:
-        gross_pnl = (entry_adj - exit_adj) * position_size
+        gross_pnl = (entry_adj - exit_adj) * position_size * config.usd_per_price_unit
 
     return gross_pnl - config.commission_per_trade
 
@@ -1205,6 +1225,21 @@ def _max_sl_for(config: "BacktestConfig", logic_label: str) -> Optional[float]:
     except Exception:
         return None
     return max_sl if math.isfinite(max_sl) else None
+
+
+def _min_sl_for(config: "BacktestConfig", logic_label: str) -> Optional[float]:
+    """Per-timeframe min SL distance when the risk limit is on and Min SL > 0, else None."""
+    strat = config.strategy_config
+    if strat is None or not getattr(strat, "enable_risk_limit", False):
+        return None
+    settings = getattr(strat, "timeframe_settings", None)
+    if not settings:
+        return None
+    try:
+        min_sl = logic.min_sl_of(logic.resolve_timeframe_setting(settings, logic_label))
+    except Exception:
+        return None
+    return min_sl or None
 
 
 def entry_order_reference(sig, entry_idx: int, opens, closes) -> Tuple[float, int]:
@@ -1327,6 +1362,8 @@ def simulate_timeframe_outcomes(
             f"    Pattern: Hammer with candle 35% | lookback={strat.lookback_candles} "
             f"| pullback={float(strat.entry_pullback_pct or 0):g}%"
         )
+        if hammer_context_logic.custom.is_custom(strat):
+            print(f"    {hammer_context_logic.custom.manifest_label(hammer_context_logic.custom.manifest_block(strat))}")
     elif hwc_logic.is_pattern_type(config.pattern_type):
         # Plain Hammer with candles: market entry at rule price (pullback forced off).
         strat = hwc_logic.prepare_config(config.strategy_config)
@@ -1337,6 +1374,8 @@ def simulate_timeframe_outcomes(
             f"    Pattern: Hammer with candles | lookback={strat.lookback_candles} "
             f"prior close(s) vs signal low/high"
         )
+        if hammer_context_logic.custom.is_custom(strat):
+            print(f"    {hammer_context_logic.custom.manifest_label(hammer_context_logic.custom.manifest_block(strat))}")
     else:
         all_signals = logic.run_strategy(
             candles, timeframe=logic_label, config=config.strategy_config,
@@ -1479,12 +1518,14 @@ def simulate_timeframe_outcomes(
                 fill_idx, fill_px, resting_fill, fill_intrabar = found_fill
                 gap_risk = (fill_px - float(sig.stop_loss)) if sig.direction == logic.TradeDirection.BUY \
                     else (float(sig.stop_loss) - fill_px)
-                max_sl = _max_sl_for(config, logic_label)
-                if max_sl is not None and gap_risk > max_sl + 1e-9:
+                breach = logic.sl_limit_breach(
+                    gap_risk, _min_sl_for(config, logic_label), _max_sl_for(config, logic_label),
+                )
+                if breach:
                     sig.ignored = True
                     sig.ignore_reason = (
                         f"Fill {fill_px:.2f} (gap past the entry) makes SL distance "
-                        f"{gap_risk:.2f} — exceeds max SL {max_sl:g}"
+                        f"{gap_risk:.2f} — {breach}"
                     )
                     ignored_signals.append(sig)
                     continue
@@ -1637,6 +1678,8 @@ def settle_position_sizing(
         # Closed trades: equity right after their exit. Skipped / still-open rows
         # never change equity, so they keep the equity at their entry time.
         equity_after_by_idx: Dict[int, float] = {}
+        settlement_sequence_by_idx: Dict[int, int] = {}
+        settlement_sequence = 0
 
         for _, _, i, kind, _tf in events:
             tf_folder, sig, outcome, exit_price, exit_time, bars_held = rows[i]
@@ -1651,6 +1694,8 @@ def settle_position_sizing(
                 pos_size, _risk_usd = sized.get(i, (0.0, 0.0))
                 equity += calculate_pnl(sig, outcome, exit_price, pos_size, config)
                 equity_after_by_idx[i] = equity
+                settlement_sequence_by_idx[i] = settlement_sequence
+                settlement_sequence += 1
 
         for i, (tf_folder, sig, outcome, exit_price, exit_time, bars_held) in enumerate(rows):
             pos_size, risk_usd = sized.get(i, (0.0, 0.0))
@@ -1676,6 +1721,8 @@ def settle_position_sizing(
             merged[key].risk_usd[exit_model] = risk_usd
             merged[key].pnl[exit_model] = trade_pnl
             merged[key].equity_after[exit_model] = eq_after
+            if i in settlement_sequence_by_idx:
+                merged[key].settlement_sequence[exit_model] = settlement_sequence_by_idx[i]
 
     return sorted(merged.values(), key=lambda t: (t.entry_time, t.timeframe_folder))
 
@@ -1763,12 +1810,7 @@ def check_ledger_invariants(trades: List[SimulatedTrade], config: BacktestConfig
                     if not beyond:
                         out.append(f"{tag(t)} [{m.value}]: LOSS exit {px} is not at/beyond SL {sl}")
             size = t.position_size.get(m, 0.0)
-            want = 0.0
-            if outcome in (TradeOutcome.WIN, TradeOutcome.LOSS) and size > 0:
-                slip = float(config.slippage_usd)
-                ein = float(s.entry_price) + (slip if is_buy else -slip)
-                eout = float(px) - (slip if is_buy else -slip)
-                want = ((eout - ein) if is_buy else (ein - eout)) * size - float(config.commission_per_trade)
+            want = calculate_pnl(s, outcome, px, size, config)
             if abs(float(t.pnl.get(m, 0.0)) - want) > 1e-6 * max(1.0, abs(want)):
                 out.append(f"{tag(t)} [{m.value}]: pnl {t.pnl.get(m)} != {want}")
 
@@ -1907,7 +1949,7 @@ def ledger_to_polars(
             "entry_pullback_pct": pl.Float64,
             "stop_loss": pl.Float64, "target": pl.Float64,
             "risk_price_distance": pl.Float64, "rr_multiple_target": pl.Float64,
-            "rr_actual": pl.Float64,
+            "rr_actual": pl.Float64, "tp_buffer": pl.Float64,
             "signal_time": pl.Datetime, "order_time": pl.Datetime,
             "signal_open": pl.Float64, "signal_high": pl.Float64,
             "signal_low": pl.Float64, "signal_close": pl.Float64,
@@ -1916,6 +1958,7 @@ def ledger_to_polars(
             "position_size": pl.Float64, "risk_usd": pl.Float64,
             "exit_model": pl.Utf8, "outcome": pl.Utf8, "exit_reason": pl.Utf8,
             "exit_price": pl.Float64, "exit_time": pl.Datetime, "exit_time_ist": pl.Datetime,
+            "settlement_sequence": pl.Int64,
             "bars_held": pl.Int64, "pnl_usd": pl.Float64, "equity_after": pl.Float64,
             "year": pl.Int32, "month_key": pl.Utf8, "session": pl.Utf8,
             "session_clock": pl.Utf8,
@@ -1961,6 +2004,7 @@ def ledger_to_polars(
             "risk_price_distance": sig.risk,
             "rr_multiple_target": sig.rr_multiple,
             "rr_actual": rr_actual,
+            "tp_buffer": float(getattr(sig, "tp_buffer", 0.0) or 0.0),
             "signal_time": sig.hammer_candle.timestamp,
             "order_time": order_time,
             "signal_open": sig.hammer_candle.open,
@@ -1988,6 +2032,10 @@ def ledger_to_polars(
             row["exit_price"] = exit_price
             row["exit_time"] = exit_time
             row["exit_time_ist"] = sessions.broker_to_ist(exit_time, broker_utc_offset_hours)
+            row["settlement_sequence"] = (
+                t.settlement_sequence.get(exit_model)
+                if isinstance(t.settlement_sequence, dict) else None
+            )
             row["bars_held"] = bars_held
             row["pnl_usd"] = t.pnl[exit_model]
             row["equity_after"] = t.equity_after[exit_model]
@@ -2046,7 +2094,11 @@ def _streaks_and_drawdown(sub: pl.DataFrame, starting_capital: float) -> Dict[st
 
     # Equity only changes when a trade closes — order by exit so overlapping
     # trades (multi-timeframe / overlap allowed) build the true equity path.
-    if "exit_time" in sub.columns:
+    if "settlement_sequence" in sub.columns:
+        # Keep the exact order recorded by the sizing engine when several
+        # exits share one candle timestamp.
+        ordered = sub.sort("settlement_sequence", nulls_last=True)
+    elif "exit_time" in sub.columns:
         ordered = sub.sort(["exit_time", "entry_time"], nulls_last=True)
     else:
         ordered = sub.sort("entry_time")
@@ -2097,6 +2149,7 @@ def compute_metrics_grouped(
     group_cols: List[str],
     starting_capital: float,
     total_signals_by_group: Optional[Dict] = None,
+    include_account_metrics: Optional[bool] = None,
 ) -> pl.DataFrame:
     """
     Computes the FULL metrics table for every (exit_model, *group_cols)
@@ -2106,11 +2159,17 @@ def compute_metrics_grouped(
     group_cols examples: [] for overall, ["year"], ["month_key"],
     ["timeframe"], ["direction"].
 
-    Streaks/drawdown are appended afterward per-group (see
+    Account-level fields are only valid for the complete account ledger.
+    For a trade subset such as a session or direction, they are null unless
+    the caller explicitly establishes a separate account. Streaks/drawdown
+    are appended afterward per-group (see
     _streaks_and_drawdown) since those are sequential by nature.
     """
     if df.height == 0:
         return pl.DataFrame()
+
+    if include_account_metrics is None:
+        include_account_metrics = not group_cols
 
     df = _add_helper_columns(df)
     keys = ["exit_model"] + group_cols
@@ -2214,6 +2273,15 @@ def compute_metrics_grouped(
           .then((pl.col("ending_capital") - starting_capital) / starting_capital * 100.0)
           .otherwise(0.0).alias("total_return_pct"),
     ])
+
+    if not include_account_metrics:
+        result = result.with_columns([
+            pl.lit(None, dtype=pl.Float64).alias("starting_capital"),
+            pl.lit(None, dtype=pl.Float64).alias("ending_capital"),
+            pl.lit(None, dtype=pl.Float64).alias("total_return_pct"),
+            pl.lit(None, dtype=pl.Float64).alias("max_drawdown_usd"),
+            pl.lit(None, dtype=pl.Float64).alias("max_drawdown_pct"),
+        ])
 
     if total_signals_by_group is not None:
         sig_counts = []
@@ -2445,7 +2513,7 @@ def run_backtest_and_export(
     }
     if "market" in df.columns and df.height and df["market"].n_unique() > 1:
         tables["by_market"] = compute_metrics_grouped(
-            df, ["market"], config.starting_capital,
+            df, ["market"], config.starting_capital, include_account_metrics=True,
         )
 
     for name, table in tables.items():

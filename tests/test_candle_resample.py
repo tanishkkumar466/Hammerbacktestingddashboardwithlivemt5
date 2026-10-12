@@ -63,9 +63,21 @@ def test_resample_aligns_to_wall_clock():
         _bar(start, 1, 2, 0.5, 1.5),
         _bar(start + timedelta(minutes=1), 1.5, 3, 1, 2),
         _bar(start + timedelta(minutes=2), 2, 2.5, 1.8, 2.2),
+        _bar(start + timedelta(minutes=3), 2.2, 3, 2, 2.5),
+        _bar(start + timedelta(minutes=4), 2.5, 3.5, 2.4, 3.0),
+        _bar(start + timedelta(minutes=5), 3.0, 3.2, 2.8, 3.1),
+        _bar(start + timedelta(minutes=6), 3.1, 3.4, 3.0, 3.3),
     ]
     out = cr.resample_ohlc_candles(candles, 4)
-    assert len(out) == 1
+    assert len(out) == 2
     assert out[0]["datetime"] == datetime(2024, 6, 1, 10, 0, 0)
     assert out[0]["open"] == 1
     assert out[0]["close"] == 2.2
+
+
+def test_resample_discards_an_incomplete_trailing_bucket():
+    start = datetime(2024, 6, 1, 10, 0, 0)
+    candles = [_bar(start + timedelta(minutes=i), 1, 2, 0.5, 1.5) for i in range(6)]
+    out = cr.resample_ohlc_candles(candles, 4)
+    assert len(out) == 1
+    assert out[0]["datetime"] == start

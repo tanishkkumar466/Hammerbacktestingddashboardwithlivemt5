@@ -117,7 +117,8 @@ def resample_ohlc_candles(
     Aggregate 1-minute (or finer) OHLC dicts into N-minute bars.
 
     open=first, high=max, low=min, close=last, volume=sum.
-    Incomplete trailing buckets are kept (same as typical chart platforms).
+    Incomplete buckets are discarded because their close is not final and can
+    create a signal that did not exist at the bucket close.
     """
     m = int(minutes)
     if m < 1:
@@ -133,8 +134,13 @@ def resample_ohlc_candles(
         buckets[_bucket_start(dt, m)].append(c)
 
     out: List[dict] = []
-    for start in sorted(buckets):
+    bucket_starts = sorted(buckets)
+    for start in bucket_starts:
         rows = sorted(buckets[start], key=lambda r: r["datetime"])
+        # Only the final bucket is known to be incomplete. A first partial
+        # bucket may be complete in data fetched before this batch started.
+        if start == bucket_starts[-1] and len(rows) != m:
+            continue
         try:
             o = float(rows[0]["open"])
             h = max(float(r["high"]) for r in rows)

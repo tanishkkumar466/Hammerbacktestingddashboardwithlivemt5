@@ -2,6 +2,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import List
 
+from indicators.macd import RULE_SIGNAL, SOURCE_TRADINGVIEW
+
 
 class IndicatorCombineMode(Enum):
     """How multiple enabled indicator filters combine."""
@@ -43,12 +45,25 @@ class RSIConfig:
 
 
 @dataclass
+class MACDConfig:
+    enabled: bool = False
+    fast_period: int = 12
+    slow_period: int = 26
+    signal_period: int = 9
+    rule: str = RULE_SIGNAL  # indicators/macd.py RULE_CHOICES
+    cross_within_bars: int = 3
+    source: str = SOURCE_TRADINGVIEW  # indicators/macd.py SOURCE_CHOICES
+    apply_trade_filter: bool = True
+
+
+@dataclass
 class IndicatorStackConfig:
     combine_mode: IndicatorCombineMode = IndicatorCombineMode.ALL
     supertrend: SuperTrendConfig = field(default_factory=SuperTrendConfig)
     vwap: VWAPConfig = field(default_factory=VWAPConfig)
     rolling_vwap: RollingVWAPConfig = field(default_factory=RollingVWAPConfig)
     rsi: RSIConfig = field(default_factory=RSIConfig)
+    macd: MACDConfig = field(default_factory=MACDConfig)
 
     def enabled_indicator_ids(self) -> List[str]:
         ids = []
@@ -60,4 +75,6 @@ class IndicatorStackConfig:
             ids.append("rolling_vwap")
         if self.rsi.enabled:
             ids.append("rsi")
+        if self.macd.enabled:
+            ids.append("macd")
         return ids

@@ -66,6 +66,19 @@ def _report_pending_update_failure() -> None:
         pass
 
 
+def _login_gate(app, stylesheet: str) -> bool:
+    """Login in a full Hammer window (auth/). False = do not start. HAMMER_AUTH=off skips it only from source."""
+    if not getattr(sys, "frozen", False) and (os.environ.get("HAMMER_AUTH") or "").strip().lower() == "off":
+        return True
+    from auth.gate import run_login_gate
+
+    window = run_login_gate(app, stylesheet)
+    if window is None:
+        return False
+    window.close_when_dashboard_shows()
+    return True
+
+
 def _run_dashboard() -> None:
     from hammer_boot import boot_log, enable_faulthandler, write_crash
 
@@ -159,6 +172,10 @@ def _run_dashboard() -> None:
     import dashboard
     boot_log("main: import dashboard OK")
     splash.close()
+    if not _login_gate(app, dashboard.STYLESHEET):
+        boot_log("main: login closed — not starting")
+        return
+    boot_log("main: login OK")
     boot_log("main: dashboard.launch() ...")
     dashboard.launch(app)
 

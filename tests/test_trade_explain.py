@@ -72,3 +72,47 @@ def test_skipped_trade_names_the_blocking_trade_and_all_models():
     assert "2026-01-05 08:45" in ex.verdict and "still open until 2026-01-05 09:15" in ex.verdict
     assert [m["label"] for m in ex.models] == ["Worst case", "Candle bias", "Best case"]
     assert not any(r["sl"] or r["tp"] for r in ex.path)
+
+
+CTX_BARS = [
+    (101.0, 102.0, 100.0, 101.5),  # -3 close 101.5 ≥ low 99.0
+    (101.5, 101.8, 98.0, 98.5),    # -2 close 98.5 < low 99.0 → fails BUY
+    (98.5, 100.2, 98.4, 100.0),    # -1
+    (100.0, 100.5, 99.0, 100.2),   # signal: low 99.0 / high 100.5
+    (100.2, 106.0, 100.0, 105.0),  # entry candle hits target
+]
+
+
+def test_context_candles_list_ohlc_and_rule_for_buy_and_sell():
+    rows = _candles(CTX_BARS).to_dicts()
+    rule, ctx = trade_explain.context_candles(rows, 3, 3, is_buy=True)
+    assert rule == f"BUY: every close ≥ signal low {trade_explain._px(99.0)}"
+    assert [c["offset"] for c in ctx] == [-3, -2, -1]
+    assert [(c["open"], c["high"], c["low"], c["close"]) for c in ctx] == [b for b in CTX_BARS[:3]]
+    assert [c["ok"] for c in ctx] == [True, False, True]
+    assert [c["colour"] for c in ctx] == ["green", "red", "green"]
+
+    rule, ctx = trade_explain.context_candles(rows, 3, 2, is_buy=False)
+    assert rule == f"SELL: every close ≤ signal high {trade_explain._px(100.5)}"
+    assert [c["index"] for c in ctx] == [1, 2]
+    assert [c["ok"] for c in ctx] == [True, True]
+
+    assert trade_explain.context_candles(rows, 1, 5, is_buy=True)[1][0]["index"] == 0
+    assert trade_explain.context_candles(rows, 3, 0, is_buy=True) == ("", [])
+
+
+def test_trade_details_show_context_candles_only_when_lookback_is_set():
+    sig = T0 + timedelta(minutes=45)
+    trade = _trade(signal_time=sig, entry_time=sig + timedelta(minutes=15), exit_time=sig + timedelta(minutes=15),
+                   outcome="WIN", exit_reason="TP", exit_price=105.4, bars_held=1, pnl_usd=540.0)
+    ex = trade_explain.explain_trade(trade, _candles(CTX_BARS), context_lookback=3)
+    assert [c["close"] for c in ex.context] == [101.5, 98.5, 100.0]
+    text, html = ex.to_text(), ex.to_html()
+    assert "CONTEXT CANDLES (3 before the signal)" in text and "FAIL" in text
+    assert "Context candles" in html and trade_explain.CONTEXT_BG in html
+    for v in ("101.00", "101.80", "98.00", "98.50"):
+        assert v in html
+
+    plain = trade_explain.explain_trade(trade, _candles(CTX_BARS))
+    assert plain.context == [] and "CONTEXT CANDLES" not in plain.to_text()
+    assert "Context candles" not in plain.to_html()

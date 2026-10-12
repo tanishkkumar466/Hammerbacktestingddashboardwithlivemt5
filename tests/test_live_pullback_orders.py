@@ -421,6 +421,31 @@ def test_fill_that_gaps_past_max_sl_is_closed_and_failed_close_retried():
     assert [e for e, _ in engine.events] == ["AUTO_CLOSE_FAIL", "AUTO_CLOSE"]
 
 
+def test_fill_closer_than_min_sl_is_closed_like_the_backtest():
+    broker = MagicMock()
+    broker.list_pending_orders_for_magic.return_value = []
+    broker.position_for_order.return_value = _pos(111, 4003.0, 1000)  # BUY limit 4006.5 gapped down to 4003
+    broker.close_position_ticket.return_value = (True, "closed")
+    engine = _manager_engine(broker, open_count=1)
+    engine._pending_limits[11] = _info(signal=object(), max_sl=18.0, min_sl=5.0)
+    engine._manage_pending_orders("XAUUSD", [], None)
+    broker.close_position_ticket.assert_called_once()
+    [(event, kw)] = engine.events
+    assert event == "AUTO_CLOSE" and "is below min SL 5" in kw["reason"]
+    assert engine.tracked == []
+
+
+def test_live_min_sl_follows_the_risk_limit_toggle_and_zero_is_off():
+    from live import live_min_sl
+
+    on = HammerContextConfig(timeframe_settings={"3m": TimeframeSetting(2.0, 12.0, 3.0)}, enable_risk_limit=True)
+    assert live_min_sl(on, "3m") == 3.0
+    off = HammerContextConfig(timeframe_settings={"3m": TimeframeSetting(2.0, 12.0, 3.0)}, enable_risk_limit=False)
+    assert live_min_sl(off, "3m") is None
+    zero = HammerContextConfig(timeframe_settings={"3m": TimeframeSetting(2.0, 12.0)}, enable_risk_limit=True)
+    assert live_min_sl(zero, "3m") is None
+
+
 def test_pending_order_held_while_position_open_then_replaced_when_slot_frees():
     broker = MagicMock()
     broker.list_pending_orders_for_magic.return_value = [{"ticket": 11}]

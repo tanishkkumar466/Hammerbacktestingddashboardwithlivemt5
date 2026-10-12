@@ -1,7 +1,7 @@
 """Catalog of indicators — extend this dict when adding new ones."""
 
 # Backtest filter behavior is implemented in indicators/filter.py
-# (_supertrend_passes, _vwap_passes, _rolling_vwap_passes, _rsi_passes). Change rules
+# (_supertrend_passes, _vwap_passes, _rolling_vwap_passes, _rsi_passes, _macd_passes). Change rules
 # there; keep this registry in sync so the dashboard shows the same text.
 
 INDICATOR_REGISTRY = {
@@ -54,6 +54,23 @@ INDICATOR_REGISTRY = {
             "Applies to all shapes. First `period` bars are warmup (no RSI yet).",
         ],
         "filter_fn": "_rsi_passes",
+    },
+    "macd": {
+        "label": "MACD",
+        "description": (
+            "MACD on close (default 12 / 26 / 9). Pick the rule and whether values follow "
+            "TradingView (signal = EMA) or MT5 (signal = SMA)."
+        ),
+        "config_key": "macd",
+        "filter_rules": [
+            "Rule “MACD line vs signal line”: BUY needs MACD above signal; SELL needs MACD below signal.",
+            "Rule “MACD line vs zero”: BUY needs MACD above 0; SELL needs MACD below 0.",
+            "Rule “Signal line AND zero”: both of the above must hold.",
+            "Rule “Crossed signal line recently”: BUY needs MACD to have crossed above signal within the "
+            "last N candles (and still be above); SELL is the mirror.",
+            "Checked on the signal candle. First slow + signal − 1 bars are warmup (no MACD yet).",
+        ],
+        "filter_fn": "_macd_passes",
     },
 }
 

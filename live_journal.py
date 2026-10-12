@@ -78,6 +78,7 @@ TRADE_CSV_COLUMNS: List[str] = [
     "sl_buffer_mode",
     "sl_buffer_setting",
     "sl_buffer_amount",
+    "tp_buffer",
     "params",
 ]
 

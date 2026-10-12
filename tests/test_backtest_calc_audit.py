@@ -114,6 +114,21 @@ def test_slippage_and_commission_hand_computed():
     assert abs(calculate_pnl(sig, TradeOutcome.LOSS, 90.0, size, cfg) + 25.0) < 1e-9
 
 
+def test_contract_multiplier_applies_to_sizing_and_pnl():
+    sig = _buy_signal(entry=100.0, sl=90.0, rr=2.0)
+    cfg = _cfg("hammer", logic.StrategyConfig(), fixed_risk_usd=100.0, usd_per_price_unit=10.0)
+    size, risk_usd = calculate_position_size(sig, cfg, 10000.0)
+    assert size == 1.0 and risk_usd == 100.0
+    assert calculate_pnl(sig, TradeOutcome.WIN, sig.target, size, cfg) == 200.0
+
+
+def test_spread_is_charged_once_across_the_round_trip():
+    sig = _buy_signal(entry=100.0, sl=90.0, rr=2.0)
+    cfg = _cfg("hammer", logic.StrategyConfig(), spread_price_units=1.0, usd_per_price_unit=10.0)
+    # Price move is 20; one price unit of spread costs $10 for one unit.
+    assert calculate_pnl(sig, TradeOutcome.WIN, sig.target, 1.0, cfg) == 190.0
+
+
 def test_percent_of_equity_sizing_hand_computed():
     sig = _buy_signal(entry=100.0, sl=90.0)
     cfg = _cfg(
@@ -176,3 +191,35 @@ def test_drawdown_uses_close_order_not_entry_order():
     # Close order: −100 first (1000→900), then +200 → DD = 100
     assert abs(stats["max_drawdown_usd"] - 100.0) < 1e-9
     assert abs(stats["ending_capital"] - 1100.0) < 1e-9
+
+
+def test_drawdown_uses_recorded_settlement_order_for_same_timestamp_exits():
+    t0 = datetime(2024, 1, 1)
+    df = pl.DataFrame({
+        "entry_time": [t0, t0 + timedelta(hours=1)],
+        "exit_time": [t0 + timedelta(hours=2)] * 2,
+        # Entry order is WIN then LOSS, but the engine settled LOSS first.
+        "outcome": ["WIN", "LOSS"],
+        "pnl_usd": [200.0, -100.0],
+        "settlement_sequence": [1, 0],
+    })
+    stats = bt._streaks_and_drawdown(df, 1000.0)
+    assert abs(stats["max_drawdown_usd"] - 100.0) < 1e-9
+
+
+def test_trade_subsets_do_not_claim_full_account_equity():
+    t0 = datetime(2024, 1, 1)
+    df = pl.DataFrame({
+        "exit_model": ["worst_case", "worst_case"],
+        "direction": ["BUY", "SELL"],
+        "entry_time": [t0, t0 + timedelta(hours=1)],
+        "exit_time": [t0 + timedelta(hours=2), t0 + timedelta(hours=3)],
+        "outcome": ["WIN", "LOSS"],
+        "pnl_usd": [200.0, -100.0],
+        "risk_usd": [100.0, 100.0],
+        "bars_held": [2, 2],
+    })
+    grouped = bt.compute_metrics_grouped(df, ["direction"], 1000.0)
+    assert grouped["starting_capital"].null_count() == grouped.height
+    assert grouped["ending_capital"].null_count() == grouped.height
+    assert grouped["total_return_pct"].null_count() == grouped.height

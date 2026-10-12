@@ -210,6 +210,35 @@ def hammer_signals(bars: List[Bar], cfg, label: str) -> List[Sig]:
     return out
 
 
+def custom_context_ok(bars: List[Bar], i: int, n: int, cfg, is_buy: bool) -> bool:
+    """Context tab → Custom, written from the spec (not the strategy code)."""
+    if n <= 0:
+        return True
+    side = "buy" if is_buy else "sell"
+    get = lambda k: getattr(cfg, f"{side}_ctx_{k}")
+    src = str(get("price_source"))
+    pick = {"open": lambda b: b.o, "high": lambda b: b.h, "low": lambda b: b.l, "close": lambda b: b.c,
+            "hl2": lambda b: (b.h + b.l) / 2, "body_mid": lambda b: (b.o + b.c) / 2}[src]
+    seq = [pick(bars[j]) for j in range(i - n, i)]
+    if get("hammer_check"):
+        if is_buy and min(seq) < bars[i].l:
+            return False
+        if not is_buy and max(seq) > bars[i].h:
+            return False
+    if get("chain"):
+        wrong = [(seq[k] > seq[k - 1]) if is_buy else (seq[k] < seq[k - 1]) for k in range(1, n)]
+        if sum(wrong) > int(get("max_violations")):
+            return False
+        last = min(int(get("last_k_strict")), len(wrong))
+        if last and any(wrong[-last:]):
+            return False
+        need = float(get("min_net_move"))
+        move = (seq[0] - seq[-1]) if is_buy else (seq[-1] - seq[0])
+        if need > 0 and move < need - 1e-9:
+            return False
+    return True
+
+
 def hwc_signals(bars: List[Bar], cfg, label: str, pullback_pct: float) -> List[Sig]:
     rr, max_sl = rr_and_max(cfg.timeframe_settings, label)
     n = int(cfg.lookback_candles)
@@ -242,6 +271,8 @@ def hwc_signals(bars: List[Bar], cfg, label: str, pullback_pct: float) -> List[S
             return False
         if not is_buy and cfg.sell_min_upper_wick_enabled and up < cfg.sell_min_upper_wick_pct:
             return False
+        if str(getattr(cfg, "context_mode", "standard")).lower() == "custom":
+            return custom_context_ok(bars, i, n, cfg, is_buy)
         for j in range(i - n, i):
             if is_buy and bars[j].c < b.l:
                 return False
@@ -775,6 +806,18 @@ def variants(name: str, bcfg):
         yield mk("lookback 0, wick off", lookback_candles=0, buy_require_wick=False, sell_require_wick=False)
         yield mk("min wick 40%", buy_min_lower_wick_enabled=True, buy_min_lower_wick_pct=40.0,
                  sell_min_upper_wick_enabled=True, sell_min_upper_wick_pct=40.0)
+        yield mk("custom: close chain 1 wrong, net 3, hammer off", context_mode="custom", lookback_candles=5,
+                 buy_ctx_hammer_check=False, buy_ctx_chain=True, buy_ctx_max_violations=1, buy_ctx_min_net_move=3.0,
+                 sell_ctx_hammer_check=False, sell_ctx_chain=True, sell_ctx_max_violations=1, sell_ctx_min_net_move=3.0)
+        yield mk("custom: high/low sources, strict chain + hammer", context_mode="custom", lookback_candles=3,
+                 buy_ctx_price_source="low", buy_ctx_chain=True, sell_ctx_price_source="high", sell_ctx_chain=True)
+        yield mk("custom: hl2/body_mid, last 2 strict, wick off", context_mode="custom", lookback_candles=6,
+                 buy_require_wick=False, sell_require_wick=False,
+                 buy_ctx_price_source="hl2", buy_ctx_chain=True, buy_ctx_max_violations=2, buy_ctx_last_k_strict=2,
+                 sell_ctx_price_source="body_mid", sell_ctx_chain=True, sell_ctx_max_violations=2,
+                 sell_ctx_last_k_strict=2, sell_ctx_hammer_check=False)
+        yield mk("custom: open source, hammer check only", context_mode="custom", lookback_candles=4,
+                 buy_ctx_price_source="open", sell_ctx_price_source="open")
     if pt == "hammer_with_candles_35":
         yield mk("pullback 60%", entry_pullback_pct=60.0)
 
@@ -815,6 +858,14 @@ def fuzz_configs(configs, count: int, seed: int, tfs: List[str]):
             setattr(s, pre + "sl_buffer_pct", pick([0.0, 5.0, 20.0]))
             setattr(s, pre + "sl_buffer_flat", pick([0.0, 2.0, 10.0]))
         s.entry_pullback_pct = pick([0.0, 10.0, 35.0, 45.0, 60.0, 100.0])
+        s.context_mode = pick(["standard", "custom"])
+        for side in ("buy", "sell"):
+            setattr(s, f"{side}_ctx_price_source", pick(["close", "open", "high", "low", "hl2", "body_mid"]))
+            setattr(s, f"{side}_ctx_hammer_check", pick([True, False]))
+            setattr(s, f"{side}_ctx_chain", pick([True, False]))
+            setattr(s, f"{side}_ctx_max_violations", pick([0, 1, 2]))
+            setattr(s, f"{side}_ctx_last_k_strict", pick([0, 0, 1, 3, 9]))
+            setattr(s, f"{side}_ctx_min_net_move", pick([0.0, 0.0, 0.5, 2.0, 5.0]))
         s.enable_risk_limit = pick([True, True, False])
         s.reject_zero_or_negative_risk = pick([True, True, False])
         for lbl, ts in list(s.timeframe_settings.items()):
@@ -840,6 +891,7 @@ def fuzz_configs(configs, count: int, seed: int, tfs: List[str]):
         c.indicator_stack = st
         tag = (f"fuzz#{k} rule={v(s.entry_rule)[:10]}/{v(s.inverted_entry_rule)[:10]} "
                f"buf={v(s.buffer_mode)[:8]} pull={s.entry_pullback_pct:g} lb={s.lookback_candles} "
+               f"ctx={s.context_mode[:3]} "
                f"ovl={int(c.allow_overlapping_trades)} {v(c.position_sizing_mode)[:10]} "
                f"ind={'V' * st.vwap.enabled}{'R' * st.rsi.enabled}{v(st.combine_mode)[:3]}")
         yield f"{name} [{tag}]", c
@@ -853,6 +905,7 @@ def main() -> int:
     ap.add_argument("--presets", nargs="*", default=None)
     ap.add_argument("--fuzz", type=int, default=0, help="run N random HWC/HWC35 configs instead of the preset variants")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--data-root", default=None, help="candle folder to use instead of the preset's (e.g. data/primary)")
     args = ap.parse_args()
     presets = args.presets or sorted(glob.glob(os.path.join(ROOT, "presets", "*.json")))
 
@@ -891,6 +944,8 @@ def run_all(jobs, args) -> int:
             bcfg.indicator_stack = type(bcfg.indicator_stack)()
         bcfg.sessions_enabled = ["Asian", "London", "US"]
         bcfg.ist_time_filter_enabled = False
+        if getattr(args, "data_root", None):
+            bcfg.data_root = os.path.abspath(args.data_root)
         with contextlib.redirect_stdout(io.StringIO()):
             app = app_rows(bcfg)
         ref = ref_rows(bcfg)

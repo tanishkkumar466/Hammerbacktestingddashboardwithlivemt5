@@ -2,7 +2,7 @@
 Apply indicator-based filters to logic.py TradeSignal objects after pattern detection.
 
 Dashboard copy of these rules: indicators/registry.py → filter_rules on each entry.
-Edit behavior here (_supertrend_passes, _vwap_passes, _rolling_vwap_passes, _rsi_passes);
+Edit behavior here (_supertrend_passes, _vwap_passes, _rolling_vwap_passes, _rsi_passes, _macd_passes);
 keep registry text in sync.
 """
 
@@ -13,7 +13,11 @@ import numpy as np
 import polars as pl
 
 import logic
-from indicators.config import IndicatorCombineMode, IndicatorStackConfig
+from indicators.config import IndicatorCombineMode, IndicatorStackConfig, MACDConfig
+from indicators.macd import (
+    DEFAULT_FAST, DEFAULT_SIGNAL, DEFAULT_SLOW, RULE_BOTH, RULE_CHOICES, RULE_CROSS, RULE_SIGNAL, RULE_ZERO,
+    coerce_choice, coerce_cross_bars, coerce_macd_period, compute_macd,
+)
 from indicators.rolling_vwap import coerce_rolling_period, compute_rolling_vwap
 from indicators.rsi import coerce_rsi_level, coerce_rsi_period, compute_rsi
 from indicators.supertrend import compute_supertrend
@@ -100,6 +104,20 @@ def _compute_indicator_arrays(
     else:
         rsi = np.full(n, np.nan)
     return high, low, close, vol, timestamps, st_line, st_dir, vwap, rolling_vwap, rsi
+
+
+MacdArrays = Tuple[np.ndarray, np.ndarray]
+
+
+def _compute_macd_arrays(df: pl.DataFrame, stack: IndicatorStackConfig) -> Optional[MacdArrays]:
+    """(MACD line, signal line) when MACD is added, else None."""
+    cfg = stack.macd
+    if not cfg.enabled:
+        return None
+    line, sig, _hist = compute_macd(
+        df["close"].to_numpy(), cfg.fast_period, cfg.slow_period, cfg.signal_period, cfg.source,
+    )
+    return line, sig
 
 
 def _supertrend_passes(
@@ -222,6 +240,67 @@ def _rsi_passes(
     return True, ""
 
 
+def _macd_label(cfg: MACDConfig) -> str:
+    return (f"MACD({coerce_macd_period(cfg.fast_period, DEFAULT_FAST)},"
+            f"{coerce_macd_period(cfg.slow_period, DEFAULT_SLOW)},"
+            f"{coerce_macd_period(cfg.signal_period, DEFAULT_SIGNAL)})")
+
+
+def _macd_passes(
+    direction: logic.TradeDirection,
+    idx: int,
+    line: np.ndarray,
+    sig: np.ndarray,
+    cfg: MACDConfig,
+) -> Tuple[bool, str]:
+    """
+    Rule chosen in the dashboard (cfg.rule):
+      line vs signal  -> BUY: MACD > signal;  SELL: MACD < signal.
+      line vs zero    -> BUY: MACD > 0;       SELL: MACD < 0.
+      signal AND zero -> both.
+      crossed recently-> BUY: MACD crossed above signal within the last N bars and is still above;
+                         SELL: mirror.
+    """
+    label = _macd_label(cfg)
+    if coerce_macd_period(cfg.fast_period, DEFAULT_FAST) >= coerce_macd_period(cfg.slow_period, DEFAULT_SLOW):
+        return False, f"{label} filter: fast period must be smaller than slow period."
+    m, s = float(line[idx]), float(sig[idx])
+    if np.isnan(m) or np.isnan(s):
+        return False, (
+            f"{label} filter: not enough history to compute MACD on this bar "
+            "(increase live history bars or backtest data length)."
+        )
+    rule = coerce_choice(cfg.rule, RULE_CHOICES, RULE_SIGNAL)
+    buy = direction == logic.TradeDirection.BUY
+    sell = direction == logic.TradeDirection.SELL
+    values = f"(MACD={m:.4f}, signal={s:.4f})"
+
+    if rule in (RULE_SIGNAL, RULE_BOTH, RULE_CROSS):
+        if buy and m <= s:
+            return False, f"{label} filter: BUY requires MACD above the signal line {values}."
+        if sell and m >= s:
+            return False, f"{label} filter: SELL requires MACD below the signal line {values}."
+    if rule in (RULE_ZERO, RULE_BOTH):
+        if buy and m <= 0.0:
+            return False, f"{label} filter: BUY requires MACD above zero {values}."
+        if sell and m >= 0.0:
+            return False, f"{label} filter: SELL requires MACD below zero {values}."
+    if rule == RULE_CROSS and (buy or sell):
+        bars = coerce_cross_bars(cfg.cross_within_bars)
+        for j in range(idx, max(idx - bars, 0), -1):
+            pm, ps, cm, cs = line[j - 1], sig[j - 1], line[j], sig[j]
+            if np.isnan(pm) or np.isnan(ps):
+                break
+            if (buy and pm <= ps and cm > cs) or (sell and pm >= ps and cm < cs):
+                return True, ""
+        side = "above" if buy else "below"
+        return False, (
+            f"{label} filter: {'BUY' if buy else 'SELL'} requires MACD to have crossed {side} the "
+            f"signal line within the last {bars} candle(s) {values}."
+        )
+    return True, ""
+
+
 def _indicator_checks_at_index(
     direction: logic.TradeDirection,
     idx: int,
@@ -232,6 +311,7 @@ def _indicator_checks_at_index(
     rolling_vwap: np.ndarray,
     rsi: np.ndarray,
     stack: IndicatorStackConfig,
+    macd: Optional[MacdArrays] = None,
 ) -> List[Tuple[bool, str]]:
     checks: List[Tuple[bool, str]] = []
     if idx < 0 or idx >= len(close):
@@ -261,6 +341,12 @@ def _indicator_checks_at_index(
             stack.rsi.sell_below,
         )
         checks.append((ok, reason))
+
+    if stack.macd.enabled and stack.macd.apply_trade_filter:
+        if macd is None:
+            checks.append((False, "MACD filter: values were not computed — trade rejected for safety."))
+        else:
+            checks.append(_macd_passes(direction, idx, macd[0], macd[1], stack.macd))
 
     return checks
 
@@ -294,6 +380,7 @@ def verify_signal_passes_indicators_at_bar(
     _, _, close, _, _, st_line, st_dir, vwap, rolling_vwap, rsi = _compute_indicator_arrays(df, stack)
     checks = _indicator_checks_at_index(
         direction, bar_index, close, st_line, st_dir, vwap, rolling_vwap, rsi, stack,
+        macd=_compute_macd_arrays(df, stack),
     )
     ok, reason = _combine_checks(stack, checks)
     return ok, reason
@@ -333,6 +420,7 @@ def apply_indicator_filters(
         df, stack,
     )
     ts_index = _build_timestamp_index(timestamps)
+    macd = _compute_macd_arrays(df, stack)
 
     out: List[logic.TradeSignal] = []
     for sig in signals:
@@ -351,6 +439,7 @@ def apply_indicator_filters(
 
         checks = _indicator_checks_at_index(
             sig.direction, idx, close, st_line, st_dir, vwap, rolling_vwap, rsi, stack,
+            macd=macd,
         )
         if not checks:
             out.append(sig)

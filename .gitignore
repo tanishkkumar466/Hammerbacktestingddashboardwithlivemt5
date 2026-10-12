@@ -83,3 +83,6 @@ Thumbs.db
 
 # Jupyter / notebooks checkpoints (if any)
 .ipynb_checkpoints/
+
+# License server (account database, private signing key, server code) - stays on the owner PC only
+auth/server/

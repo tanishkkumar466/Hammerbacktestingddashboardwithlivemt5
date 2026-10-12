@@ -17,6 +17,7 @@ import copy
 from typing import Optional
 
 from . import hammer_context_core as core
+from . import hammer_context_custom as custom  # noqa: F401  (Context tab Custom mode)
 from . import hammer_with_candles_35_logic as hwc35
 from . import hammer_with_candles_logic as hwc
 

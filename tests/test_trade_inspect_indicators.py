@@ -95,3 +95,16 @@ def test_pullback_levels_and_summary_show_signal_vs_fill():
     assert "pullback" in html.lower()
     assert "signal entry" in html.lower()
     assert "4,000.00" in html and "4,030.00" in html
+
+
+def test_inspect_context_lookback_only_for_hammer_with_candles_patterns():
+    from types import SimpleNamespace
+    from strategy import hammer_context_logic
+
+    dlg = TradeInspectDialog.__new__(TradeInspectDialog)
+    for pattern_type in sorted(hammer_context_logic.CONTEXT_PATTERN_TYPES):
+        dlg._cfg = SimpleNamespace(pattern_type=pattern_type, strategy_config=SimpleNamespace(lookback_candles=5))
+        assert dlg._context_lookback() == 5
+    for pattern_type in ("hammer", "doji"):
+        dlg._cfg = SimpleNamespace(pattern_type=pattern_type, strategy_config=SimpleNamespace(lookback_candles=5))
+        assert dlg._context_lookback() == 0

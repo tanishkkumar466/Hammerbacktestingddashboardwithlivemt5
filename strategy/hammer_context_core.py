@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+from . import hammer_context_custom as custom
 from . import logic
 
 def _clamp_pct(raw, default: float) -> float:
@@ -45,6 +46,21 @@ class HammerContextConfig:
     buy_min_lower_wick_pct: float = 35.0
     sell_min_upper_wick_enabled: bool = False
     sell_min_upper_wick_pct: float = 35.0
+    # Context tab mode. "standard" = prior closes vs signal low/high (unchanged);
+    # "custom" = per-side rules in hammer_context_custom.py.
+    context_mode: str = custom.MODE_STANDARD
+    buy_ctx_price_source: str = "close"
+    buy_ctx_hammer_check: bool = True
+    buy_ctx_chain: bool = False
+    buy_ctx_max_violations: int = 0
+    buy_ctx_last_k_strict: int = 0
+    buy_ctx_min_net_move: float = 0.0
+    sell_ctx_price_source: str = "close"
+    sell_ctx_hammer_check: bool = True
+    sell_ctx_chain: bool = False
+    sell_ctx_max_violations: int = 0
+    sell_ctx_last_k_strict: int = 0
+    sell_ctx_min_net_move: float = 0.0
     # Wait for price to move this % of |entry−SL| toward the stop before entering.
     # BUY: entry drops; SELL: entry rises. 0 = enter at the normal entry rule price.
     entry_pullback_pct: float = 0.0
@@ -57,6 +73,7 @@ class HammerContextConfig:
     buffer_mode: logic.BufferMode = logic.BufferMode.PERCENT_OF_RANGE
     sl_buffer_pct: float = 5.0
     sl_buffer_flat: float = 0.0
+    actual_buffer: bool = False
 
     # SELL — inverted red hammer
     inverted_entry_rule: logic.EntryRule = logic.EntryRule.NEXT_CANDLE_OPEN
@@ -66,6 +83,7 @@ class HammerContextConfig:
     inverted_buffer_mode: logic.BufferMode = logic.BufferMode.PERCENT_OF_RANGE
     inverted_sl_buffer_pct: float = 5.0
     inverted_sl_buffer_flat: float = 0.0
+    inverted_actual_buffer: bool = False
 
     timeframe_settings: Dict[str, logic.TimeframeSetting] = field(
         default_factory=lambda: dict(logic.DEFAULT_TIMEFRAME_SETTINGS)
@@ -89,6 +107,7 @@ class HammerContextConfig:
             self.entry_pullback_pct = 100.0
         self.buy_min_lower_wick_pct = _clamp_pct(self.buy_min_lower_wick_pct, 35.0)
         self.sell_min_upper_wick_pct = _clamp_pct(self.sell_min_upper_wick_pct, 35.0)
+        custom.normalize(self)
         self.entry_rule = logic.coerce_entry_rule(self.entry_rule)
         self.inverted_entry_rule = logic.coerce_entry_rule(self.inverted_entry_rule)
         self.sl_mode = logic.coerce_stop_loss_mode(self.sl_mode)
@@ -131,6 +150,7 @@ class HammerContextConfig:
         cfg.buffer_mode = self.buffer_mode
         cfg.sl_buffer_pct = self.sl_buffer_pct
         cfg.sl_buffer_flat = self.sl_buffer_flat
+        cfg.actual_buffer = self.actual_buffer
         cfg.timeframe_settings = dict(self.timeframe_settings)
         cfg.enable_risk_limit = self.enable_risk_limit
         cfg.reject_zero_or_negative_risk = self.reject_zero_or_negative_risk
@@ -150,6 +170,7 @@ class HammerContextConfig:
         cfg.sl_buffer_flat = self.inverted_sl_buffer_flat
         cfg.inverted_sl_buffer_pct = self.inverted_sl_buffer_pct
         cfg.inverted_sl_buffer_flat = self.inverted_sl_buffer_flat
+        cfg.inverted_actual_buffer = self.inverted_actual_buffer
         cfg.timeframe_settings = dict(self.timeframe_settings)
         cfg.enable_risk_limit = self.enable_risk_limit
         cfg.reject_zero_or_negative_risk = self.reject_zero_or_negative_risk
@@ -246,6 +267,9 @@ def describe_hammer_context_rules(config: HammerContextConfig) -> str:
             f"lookback={n}: each of the {n} prior close(s) must stay "
             f"<= signal high"
         )
+    if custom.is_custom(config):
+        buy_ctx = custom.describe_side(config, True)
+        sell_ctx = custom.describe_side(config, False)
     parts = []
     if config.enable_buy:
         if config.buy_require_wick:
@@ -463,7 +487,10 @@ def detect_buy_setup(
     ok, msg = min_wick_ok(config, signal, is_buy=True)
     if not ok:
         return msg
-    ok, msg = prior_closes_ok_for_buy(candles, signal_index, lookback)
+    if custom.is_custom(config):
+        ok, msg = custom.check(candles, signal_index, config, is_buy=True)
+    else:
+        ok, msg = prior_closes_ok_for_buy(candles, signal_index, lookback)
     if not ok:
         return msg
     return None
@@ -498,7 +525,10 @@ def detect_sell_setup(
     ok, msg = min_wick_ok(config, signal, is_buy=False)
     if not ok:
         return msg
-    ok, msg = prior_closes_ok_for_sell(candles, signal_index, lookback)
+    if custom.is_custom(config):
+        ok, msg = custom.check(candles, signal_index, config, is_buy=False)
+    else:
+        ok, msg = prior_closes_ok_for_sell(candles, signal_index, lookback)
     if not ok:
         return msg
     return None
@@ -531,6 +561,7 @@ def build_context_signal(
         signal_risk = logic.clean_price(base_entry - stop_loss)
     else:
         signal_risk = logic.clean_price(stop_loss - base_entry)
+    tp_buffer = logic.tp_buffer_for(signal_candle, direction, stop_loss, trade_cfg, variant)
 
     pullback_pct = float(getattr(config, "entry_pullback_pct", 0.0) or 0.0)
     await_limit = False
@@ -554,14 +585,21 @@ def build_context_signal(
     if config.reject_zero_or_negative_risk and (signal_risk <= 0 or fill_risk <= 0):
         ignored = True
         ignore_reason = "Risk is zero or negative — check entry vs SL."
+    elif config.reject_zero_or_negative_risk and signal_risk - tp_buffer <= 0:
+        ignored = True
+        ignore_reason = logic.ACTUAL_BUFFER_NO_TARGET_REASON
     elif config.enable_risk_limit and fill_risk > tf_setting.max_sl_usd:
         ignored = True
         ignore_reason = (
             f"Risk (${fill_risk:.2f}) exceeds max SL (${tf_setting.max_sl_usd}) for '{timeframe}' "
             f"(max SL is price distance, not lot P&L)."
         )
+    if not ignored and config.enable_risk_limit:
+        min_reason = logic.below_min_sl_reason(fill_risk, tf_setting, timeframe)
+        if min_reason:
+            ignored, ignore_reason = True, min_reason
 
-    reward = signal_risk * tf_setting.rr_multiple
+    reward = (signal_risk - tp_buffer) * tf_setting.rr_multiple
     if direction == logic.TradeDirection.BUY:
         target = logic.clean_price(base_entry + reward)
     else:
@@ -584,6 +622,7 @@ def build_context_signal(
         signal_entry_price=float(base_entry) if await_limit else None,
         entry_pullback_pct=float(pullback_pct) if await_limit else None,
         entry_rule=logic.entry_rule_for_variant(trade_cfg, variant).value,
+        tp_buffer=tp_buffer,
     )
 
 
@@ -596,6 +635,7 @@ def run_strategy(
         config = HammerContextConfig()
 
     lookback = config.lookback_candles
+    custom_mode = custom.is_custom(config)
     signals: List[logic.TradeSignal] = []
     min_index = lookback
     max_index = len(candles) - 2  # need entry bar after signal
@@ -630,6 +670,16 @@ def run_strategy(
                 signals.append(sig)
             continue
 
-        # Optional: record ignored shape matches for debugging (skip — backtest lists taken only)
+        # Standard records nothing here. Custom lists bars whose shape passed but whose
+        # context failed, so ignored_signals shows the Custom numbers.
+        if custom_mode:
+            for direction, fail in ((logic.TradeDirection.BUY, buy_fail), (logic.TradeDirection.SELL, sell_fail)):
+                if fail and fail.startswith(custom.REASON_PREFIX):
+                    sig = build_context_signal(direction, signal_candle, next_candle, timeframe, config)
+                    if sig is not None:
+                        sig.ignored = True
+                        sig.ignore_reason = fail
+                        signals.append(sig)
+                    break
 
     return signals

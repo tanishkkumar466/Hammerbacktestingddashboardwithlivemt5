@@ -90,6 +90,7 @@ FLOWCHART (unchanged, exactly as given)
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional, Dict, List, Tuple
@@ -289,9 +290,40 @@ class TimeframeSetting:
     """
     rr_multiple : Target multiple applied to risk (fully editable per timeframe)
     max_sl_usd  : Maximum $ risk allowed for this timeframe (fully editable)
+    min_sl_usd  : Minimum $ risk allowed for this timeframe (0 = no minimum)
     """
     rr_multiple: float
     max_sl_usd: float
+    min_sl_usd: float = 0.0
+
+
+def min_sl_of(tf_setting) -> float:
+    """Min SL distance of a timeframe setting; 0 when unset, invalid or not positive."""
+    try:
+        value = float(getattr(tf_setting, "min_sl_usd", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return value if math.isfinite(value) and value > 0 else 0.0
+
+
+def below_min_sl_reason(risk: float, tf_setting, timeframe: str) -> Optional[str]:
+    """Ignore reason when the SL distance is smaller than the timeframe's Min SL, else None."""
+    min_sl = min_sl_of(tf_setting)
+    if min_sl > 0 and risk < min_sl - 1e-9:
+        return (
+            f"Risk (${risk:.2f}) is below min SL (${min_sl:g}) for timeframe '{timeframe}' "
+            f"(min SL is price distance, not lot P&L)."
+        )
+    return None
+
+
+def sl_limit_breach(risk: float, min_sl: Optional[float], max_sl: Optional[float]) -> Optional[str]:
+    """'exceeds max SL X' / 'is below min SL X' for a fill's SL distance, else None (None limits are off)."""
+    if max_sl is not None and risk > max_sl + 1e-9:
+        return f"exceeds max SL {max_sl:g}"
+    if min_sl is not None and risk < min_sl - 1e-9:
+        return f"is below min SL {min_sl:g}"
+    return None
 
 
 # ---- Timeframe -> (Target Multiple, Max SL in $) --------------------------
@@ -337,6 +369,7 @@ def resolve_timeframe_setting(
     return TimeframeSetting(
         rr_multiple=float(template.rr_multiple),
         max_sl_usd=float(template.max_sl_usd),
+        min_sl_usd=min_sl_of(template),
     )
 
 
@@ -566,6 +599,9 @@ class StrategyConfig:
     inverted_buffer_mode: BufferMode = BufferMode.PERCENT_OF_RANGE
     inverted_sl_buffer_pct: float = 5.0
     inverted_sl_buffer_flat: float = 0.0
+    # Actual buffer: target = RR x (entry -> candle low/high); the buffer widens the SL only.
+    actual_buffer: bool = False
+    inverted_actual_buffer: bool = False
 
     # ---- risk / target ----
     timeframe_settings: Dict[str, TimeframeSetting] = field(
@@ -818,6 +854,8 @@ class TradeSignal:
     # Entry-rule bar the order was placed on (session / time filters use it);
     # entry_candle moves to the fill bar for pullback / resting fills.
     order_time: Optional[object] = None
+    # SL buffer left out of the target (Actual buffer); 0 = target uses the full SL distance
+    tp_buffer: float = 0.0
 
 
 # ============================================================================
@@ -1095,6 +1133,35 @@ def calculate_stop_loss(
     return anchor + buffer_amount
 
 
+ACTUAL_BUFFER_NO_TARGET_REASON = (
+    "Actual buffer: entry is at or beyond the candle low/high, so there is no SL distance "
+    "left (without the buffer) to build the target from."
+)
+
+
+def tp_buffer_for(
+    hammer_candle: Candle,
+    direction: TradeDirection,
+    stop_loss: float,
+    config,
+    variant=None,
+) -> float:
+    """SL buffer to leave out of the target when Actual buffer is on for this side:
+    the stop's distance past the signal candle low (BUY) / high (SELL).
+    0 when off or when the stop is a fixed distance from entry (no candle buffer)."""
+    if _is_inverted_variant(variant):
+        on = getattr(config, "inverted_actual_buffer", False)
+        mode = getattr(config, "inverted_sl_mode", StopLossMode.CANDLE_EXTREME)
+    else:
+        on = getattr(config, "actual_buffer", False)
+        mode = getattr(config, "sl_mode", StopLossMode.CANDLE_EXTREME)
+    if not on or coerce_stop_loss_mode(mode) != StopLossMode.CANDLE_EXTREME:
+        return 0.0
+    if direction == TradeDirection.BUY:
+        return clean_price(hammer_candle.low - stop_loss)
+    return clean_price(stop_loss - hammer_candle.high)
+
+
 # ============================================================================
 # SECTION 7: STEP 5 & 6 -- BUILD THE FULL TRADE SIGNAL
 # ============================================================================
@@ -1193,6 +1260,7 @@ def build_trade_signal(
         risk = clean_price(entry_price - stop_loss)
     else:
         risk = clean_price(stop_loss - entry_price)
+    tp_buffer = tp_buffer_for(hammer_candle, direction, stop_loss, config, variant)
 
     # ---- STEP 6: RISK LIMIT CHECK (fully toggleable) -------------------
     ignored = False
@@ -1201,6 +1269,9 @@ def build_trade_signal(
     if config.reject_zero_or_negative_risk and risk <= 0:
         ignored = True
         ignore_reason = "Risk is zero or negative -- invalid setup (check entry vs SL)."
+    elif config.reject_zero_or_negative_risk and risk - tp_buffer <= 0:
+        ignored = True
+        ignore_reason = ACTUAL_BUFFER_NO_TARGET_REASON
     elif config.enable_risk_limit and risk > tf_setting.max_sl_usd:
         ignored = True
         ignore_reason = (
@@ -1208,9 +1279,13 @@ def build_trade_signal(
             f"(${tf_setting.max_sl_usd}) for timeframe '{timeframe}' "
             f"(max SL is price distance, not lot P&L)."
         )
+    if not ignored and config.enable_risk_limit:
+        min_reason = below_min_sl_reason(risk, tf_setting, timeframe)
+        if min_reason:
+            ignored, ignore_reason = True, min_reason
 
     # ---- STEP 5: TARGET CALCULATION -----------------------------------
-    reward = risk * tf_setting.rr_multiple
+    reward = (risk - tp_buffer) * tf_setting.rr_multiple
     if direction == TradeDirection.BUY:
         target = clean_price(entry_price + reward)
     else:
@@ -1230,6 +1305,7 @@ def build_trade_signal(
         ignore_reason=ignore_reason,
         pattern_variant=variant.value if variant else None,
         entry_rule=entry_rule_for_variant(config, variant).value,
+        tp_buffer=tp_buffer,
     )
 
 

@@ -281,6 +281,9 @@ def signal_breakdown(sig, strategy_config, pattern_type: str) -> Dict[str, Any]:
         sl_anchor=round(anchor, 5),
         sl_buffer_amount=round(buffer_amount, 5),
     )
+    tp_buffer = float(getattr(sig, "tp_buffer", 0.0) or 0.0)
+    if tp_buffer:
+        out["tp_buffer"] = round(tp_buffer, 5)
     return out
 
 
@@ -445,8 +448,10 @@ def tp_calc_text(row: Dict[str, str]) -> str:
         base = _num(row, "strategy_entry")
     if rr is None or sl is None or tp is None or base is None:
         return ""
-    risk = abs(base - sl)
-    return f"risk {risk:.2f} × RR {rr:g} = {risk * rr:.2f} → TP {_px(tp)}"
+    tp_buffer = _num(row, "tp_buffer") or 0.0
+    risk = abs(base - sl) - tp_buffer
+    note = f" (SL distance minus buffer {tp_buffer:.2f})" if tp_buffer else ""
+    return f"risk {risk:.2f}{note} × RR {rr:g} = {risk * rr:.2f} → TP {_px(tp)}"
 
 
 def sl_check_text(row: Dict[str, str]) -> str:
@@ -573,11 +578,19 @@ def format_trade_detail(row: Dict[str, str], timeline: Optional[List[Dict[str, s
         rr = _num(row, "rr_multiple")
         base = signal_entry if signal_entry is not None else strat_entry
         if rr is not None and base is not None and strat_sl is not None:
-            risk = abs(base - strat_sl)
+            tp_buffer = _num(row, "tp_buffer") or 0.0
+            risk = abs(base - strat_sl) - tp_buffer
             op = "+" if is_buy else "−"
-            lines.append(
-                f"  risk {risk:.2f} (entry {_px(base)} ↔ SL {_px(strat_sl)}) × RR {rr:g} = {risk * rr:.2f}"
-            )
+            if tp_buffer:
+                lines.append(f"  Actual buffer: target leaves out the SL buffer {tp_buffer:.2f}")
+                lines.append(
+                    f"  risk {risk:.2f} (entry {_px(base)} ↔ SL {_px(strat_sl)} minus buffer) "
+                    f"× RR {rr:g} = {risk * rr:.2f}"
+                )
+            else:
+                lines.append(
+                    f"  risk {risk:.2f} (entry {_px(base)} ↔ SL {_px(strat_sl)}) × RR {rr:g} = {risk * rr:.2f}"
+                )
             lines.append(f"  TP = {_px(base)} {op} {risk * rr:.2f} = {_px(strat_tp)}")
         else:
             lines.append(f"  TP {_px(strat_tp)}")

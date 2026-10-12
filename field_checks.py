@@ -8,6 +8,7 @@ number, date and time field is checked with these while typing and again at Run.
 from __future__ import annotations
 
 import re
+import math
 from datetime import datetime
 
 _NUMBER = re.compile(r"^-?(\d+(\.\d*)?|\.\d+)$")
@@ -32,6 +33,8 @@ def number_problem(text: str, *, integer: bool = False, allow_negative: bool = F
             return f"'{bad}' is not allowed — digits and one dot only."
         return "Not a number — digits and one dot only (e.g. 12.5)."
     value = float(s)
+    if not math.isfinite(value):
+        return "Must be a finite number."
     if value < 0 and not allow_negative:
         return "Cannot be negative."
     if integer and value != int(value):

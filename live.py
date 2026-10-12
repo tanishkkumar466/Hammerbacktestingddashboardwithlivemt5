@@ -151,6 +151,7 @@ def reanchor_sl_tp_to_fill(
     Normal signals: keep stop_loss absolute (candle extreme + flat/% buffer).
     Rebuild TP from the actual fill so RR matches Live fill without sliding the
     buffered SL by entry_offset (that was logging/placing SL ~offset away).
+    Actual buffer (sig.tp_buffer): TP = RR x (fill -> candle low/high), not to the buffered SL.
     """
     sl = float(sig.stop_loss)
     if getattr(sig, "await_limit_fill", False):
@@ -163,14 +164,15 @@ def reanchor_sl_tp_to_fill(
         rr = 0.0
     if rr <= 0:
         return sl, float(sig.target)
+    tp_buffer = float(getattr(sig, "tp_buffer", 0.0) or 0.0)
 
     if sig.direction == logic.TradeDirection.BUY:
-        risk = fill - sl
+        risk = fill - sl - tp_buffer
         if risk <= 0:
             return sl, float(sig.target)
         return sl, fill + rr * risk
 
-    risk = sl - fill
+    risk = sl - fill - tp_buffer
     if risk <= 0:
         return sl, float(sig.target)
     return sl, fill - rr * risk
@@ -239,6 +241,7 @@ def indicator_snapshot_text(
         from indicators.vwap import compute_vwap
         from indicators.rolling_vwap import coerce_rolling_period, compute_rolling_vwap
         from indicators.rsi import coerce_rsi_period, compute_rsi
+        from indicators.macd import compute_macd
 
         df = _candles_to_polars(closed, forming)
         high = df["high"].to_numpy()
@@ -298,6 +301,21 @@ def indicator_snapshot_text(
                 parts.append(
                     f"RSI({period})={r:.2f} (BUY if > {rsi_cfg.buy_above:g}, "
                     f"SELL if < {rsi_cfg.sell_below:g})"
+                )
+
+        macd_cfg = indicator_stack.macd
+        if macd_cfg.enabled:
+            name = f"MACD({macd_cfg.fast_period},{macd_cfg.slow_period},{macd_cfg.signal_period})"
+            line, sig, hist = compute_macd(
+                close, macd_cfg.fast_period, macd_cfg.slow_period, macd_cfg.signal_period, macd_cfg.source,
+            )
+            m, s = float(line[idx]), float(sig[idx])
+            if np.isnan(m) or np.isnan(s):
+                parts.append(f"{name}: warmup (not enough bars)")
+            else:
+                parts.append(
+                    f"{name}={m:.4f} signal={s:.4f} hist={m - s:.4f} "
+                    f"[{macd_cfg.rule}; {macd_cfg.source}]"
                 )
 
         return " | ".join(parts)
@@ -530,6 +548,20 @@ def uses_next_candle_close(strategy_config) -> bool:
     return False
 
 
+def live_min_sl(strategy_config, timeframe_label: str) -> Optional[float]:
+    """Per-timeframe min SL distance when the risk limit is on and Min SL > 0, else None."""
+    if strategy_config is None or not getattr(strategy_config, "enable_risk_limit", False):
+        return None
+    settings = getattr(strategy_config, "timeframe_settings", None)
+    if not settings:
+        return None
+    try:
+        min_sl = logic.min_sl_of(logic.resolve_timeframe_setting(settings, timeframe_label))
+    except Exception:
+        return None
+    return min_sl or None
+
+
 def live_max_sl(strategy_config, timeframe_label: str) -> Optional[float]:
     """Per-timeframe max SL distance when the strategy's risk limit is on, else None."""
     if strategy_config is None or not getattr(strategy_config, "enable_risk_limit", False):
@@ -642,6 +674,20 @@ def find_bar_signal_outcome(
                 continue
         return sig, None
     return None, ignored_match
+
+
+def _custom_context_log(closed: List[logic.Candle], sig: logic.TradeSignal, ctx_cfg) -> str:
+    """Custom context numbers for the signal bar (same evaluate() the engine decided with)."""
+    custom = hammer_context_logic.custom
+    idx = next((i for i in range(len(closed) - 1, -1, -1)
+                if closed[i].timestamp == sig.hammer_candle.timestamp), None)
+    if idx is None:
+        return custom.describe_side(ctx_cfg, sig.direction == logic.TradeDirection.BUY)
+    is_buy = sig.direction == logic.TradeDirection.BUY
+    ev = custom.evaluate(closed, idx, int(getattr(ctx_cfg, "lookback_candles", 0) or 0),
+                         custom.side_rule(ctx_cfg, is_buy), is_buy)
+    prices = ", ".join(f"{o}={p:.2f}" for o, p in zip(ev["offsets"], ev["prices"]))
+    return f"{custom.summary(ev)} | {ev['rule'].source}: {prices or '—'}"
 
 
 def find_actionable_signal(
@@ -1319,15 +1365,12 @@ class LiveTradingEngine:
             is_buy = info["direction"] == logic.TradeDirection.BUY
             fill_px, sl = float(pos["price_open"]), float(info["sl"])
             risk = (fill_px - sl) if is_buy else (sl - fill_px)
-            max_sl = info.get("max_sl")
+            breach = logic.sl_limit_breach(risk, info.get("min_sl"), info.get("max_sl"))
             why = None
             if i >= allowed:
                 why = "filled while another position was open (backtest skips an overlapping fill)"
-            elif max_sl is not None and risk > float(max_sl) + 1e-9:
-                why = (
-                    f"filled at {fill_px:.2f} (gap past the entry) — SL distance {risk:.2f} "
-                    f"exceeds max SL {float(max_sl):g}"
-                )
+            elif breach:
+                why = f"filled at {fill_px:.2f} (gap past the entry) — SL distance {risk:.2f} {breach}"
             if why is None:
                 self._announce_fill(ticket, pos, info)
                 sig = info.get("signal")
@@ -1459,12 +1502,10 @@ class LiveTradingEngine:
         if mode == "market":
             fill_px = ask if is_buy else bid
             risk = (fill_px - sl) if is_buy else (sl - fill_px)
-            max_sl = info.get("max_sl")
-            if max_sl is not None and risk > float(max_sl) + 1e-9:
+            breach = logic.sl_limit_breach(risk, info.get("min_sl"), info.get("max_sl"))
+            if breach:
                 self._pending_limits.pop(ticket, None)
-                self._pending_dropped(
-                    ticket, info, f"price {fill_px:.2f} makes SL distance {risk:.2f} — exceeds max SL {float(max_sl):g}",
-                )
+                self._pending_dropped(ticket, info, f"price {fill_px:.2f} makes SL distance {risk:.2f} — {breach}")
                 return
         volume = float(info.get("volume") or cfg.volume)
         with self._broker_lock:
@@ -1506,6 +1547,7 @@ class LiveTradingEngine:
         tf_min = live_timeframe_minutes(cfg.timeframe_label)
         with self._strategy_lock:
             max_sl = live_max_sl(self.strategy_config, cfg.timeframe_label)
+            min_sl = live_min_sl(self.strategy_config, cfg.timeframe_label)
         for ticket, p in at_broker.items():
             if ticket in self._pending_limits:
                 continue
@@ -1530,7 +1572,7 @@ class LiveTradingEngine:
                 "direction": direction, "kind": p["kind"], "entry": float(p["price_open"]),
                 "sl": float(p["sl"]), "target": float(p["tp"]), "since": since,
                 "max_bars": int(getattr(cfg, "pending_order_max_bars", 0) or 0), "max_sl": max_sl,
-                "signal": None, "volume": float(p.get("volume") or cfg.volume),
+                "min_sl": min_sl, "signal": None, "volume": float(p.get("volume") or cfg.volume),
                 "held": False, "held_since": None, "counted": True,
             }
             self.log(
@@ -1707,7 +1749,7 @@ class LiveTradingEngine:
         inds = ", ".join(enabled_inds) or "none"
         if not enabled_inds:
             self.log(
-                "[WARN] No indicator filters active — SuperTrend / VWAP / Rolling VWAP / RSI will NOT gate trades. "
+                "[WARN] No indicator filters active — SuperTrend / VWAP / Rolling VWAP / RSI / MACD will NOT gate trades. "
                 "To use them: Backtest Parameters → Indicators → Add, then Stop and Start live again."
             )
         if self.indicator_stack.supertrend.enabled and not self.indicator_stack.supertrend.apply_trade_filter:
@@ -2389,8 +2431,8 @@ class LiveTradingEngine:
                     wick_note += f", lower wick ≥ {ctx_cfg.buy_min_lower_wick_pct:g}%"
                 self.log(
                     f"[SIGNAL] Context BUY ({wick_note}, body={body_pct:.1f}%): "
-                    f"{n} prior close(s) not below hammer low "
-                    f"{sig.hammer_candle.low:.2f}"
+                    + (_custom_context_log(closed, sig, ctx_cfg) if hammer_context_logic.custom.is_custom(ctx_cfg)
+                       else f"{n} prior close(s) not below hammer low {sig.hammer_candle.low:.2f}")
                 )
             else:
                 wick_note = (
@@ -2402,8 +2444,8 @@ class LiveTradingEngine:
                     wick_note += f", upper wick ≥ {ctx_cfg.sell_min_upper_wick_pct:g}%"
                 self.log(
                     f"[SIGNAL] Context SELL ({wick_note}, body={body_pct:.1f}%): "
-                    f"{n} prior close(s) not above hammer high "
-                    f"{sig.hammer_candle.high:.2f}"
+                    + (_custom_context_log(closed, sig, ctx_cfg) if hammer_context_logic.custom.is_custom(ctx_cfg)
+                       else f"{n} prior close(s) not above hammer high {sig.hammer_candle.high:.2f}")
                 )
             sl_variant = (
                 logic.HammerVariant.INVERTED
@@ -2480,11 +2522,13 @@ class LiveTradingEngine:
 
         with self._strategy_lock:
             max_sl = live_max_sl(self.strategy_config, config_timeframe_label)
+            min_sl = live_min_sl(self.strategy_config, config_timeframe_label)
         exec_risk = (exec_entry - sl) if sig.direction == logic.TradeDirection.BUY else (sl - exec_entry)
-        if max_sl is not None and exec_risk > max_sl + 1e-9:
+        breach = logic.sl_limit_breach(exec_risk, min_sl, max_sl)
+        if breach:
             why = (
                 f"Order price {exec_entry:.2f} makes SL distance {exec_risk:.2f} — "
-                f"exceeds max SL {max_sl:g} (same rule as the backtest fill check)."
+                f"{breach} (same rule as the backtest fill check)."
             )
             self.log(f"[LIVE] {why}")
             self._record_skip("IGNORED", why, sig)
@@ -2502,6 +2546,7 @@ class LiveTradingEngine:
                 "since": forming.timestamp,
                 "max_bars": int(getattr(cfg, "pending_order_max_bars", 0) or 0),
                 "max_sl": max_sl,
+                "min_sl": min_sl,
                 "signal": sig,
                 "volume": volume,
                 "held": False,

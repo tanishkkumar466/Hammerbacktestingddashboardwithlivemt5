@@ -278,6 +278,17 @@ def test_file_check_flags_bad_data_and_sorts_gaps(tmp_path):
     assert any("duplicate" in w for w in data_quality.warning_lines(bad))
 
 
+def test_backtest_loader_rejects_impossible_ohlc_rows(tmp_path):
+    folder = tmp_path / "XAUUSD" / "1hour" / "2026"
+    _write(folder / "XAUUSD_1hour_2026-09.csv", [
+        (datetime(2026, 9, 1, 0, 0), 100, 101, 99, 100.5),
+        (datetime(2026, 9, 1, 1, 0), 100, 99, 98, 100.5),  # high below close
+    ])
+    loaded = backtest.load_candles_df(str(tmp_path), "XAUUSD", "1hour")
+    assert loaded.height == 1
+    assert loaded["datetime"].to_list() == [datetime(2026, 9, 1, 0, 0)]
+
+
 # --- manifest -----------------------------------------------------------------
 
 def _run(data_root: Path, out: Path, name: str, extra=None):

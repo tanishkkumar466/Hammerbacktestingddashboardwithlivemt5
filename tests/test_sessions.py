@@ -145,6 +145,15 @@ def test_classify_session_ist_clock():
     ) == sessions.SESSION_LONDON
 
 
+def test_session_summary_ist_clock_uses_the_seasonal_broker_offset():
+    df = pl.DataFrame({"order_time": [
+        datetime(2026, 1, 15, 6, 0),  # 09:30 IST (winter) → London
+        datetime(2026, 7, 15, 7, 0),  # 09:30 IST (summer) → London
+    ]})
+    labeled = sessions.add_session_column(df, "order_time", clock="ist")
+    assert labeled["session"].to_list() == [sessions.SESSION_LONDON, sessions.SESSION_LONDON]
+
+
 def test_ist_time_window_and_overnight():
     broker = datetime(2026, 1, 15, 6, 0, 0)  # → 09:30 IST winter
     assert sessions.in_time_window(

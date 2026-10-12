@@ -203,7 +203,7 @@ def session_polars_expr(
     entry_col: str = "entry_time",
     *,
     clock: str = CLOCK_BROKER,
-    broker_utc_offset_hours: float = BROKER_UTC_OFFSET_WINTER,
+    broker_utc_offset_hours: Optional[float] = None,
 ) -> pl.Expr:
     """
     Vectorized session label from a datetime column.
@@ -211,8 +211,15 @@ def session_polars_expr(
     """
     mode = (clock or CLOCK_BROKER).strip().lower()
     if mode == CLOCK_IST:
-        shift_min = int(round((IST_UTC_OFFSET_HOURS - float(broker_utc_offset_hours)) * 60))
-        hour = (pl.col(entry_col) + pl.duration(minutes=shift_min)).dt.hour()
+        if broker_utc_offset_hours is None:
+            # IC Markets switches GMT+2/GMT+3 with DST. Session summaries must
+            # use the same per-bar conversion as signal filtering.
+            hour = pl.col(entry_col).map_elements(
+                lambda dt: broker_to_ist(dt, None), return_dtype=pl.Datetime,
+            ).dt.hour()
+        else:
+            shift_min = int(round((IST_UTC_OFFSET_HOURS - float(broker_utc_offset_hours)) * 60))
+            hour = (pl.col(entry_col) + pl.duration(minutes=shift_min)).dt.hour()
     else:
         hour = pl.col(entry_col).dt.hour()
     return (
@@ -230,7 +237,7 @@ def add_session_column(
     entry_col: str = "entry_time",
     *,
     clock: str = CLOCK_BROKER,
-    broker_utc_offset_hours: float = BROKER_UTC_OFFSET_WINTER,
+    broker_utc_offset_hours: Optional[float] = None,
 ) -> pl.DataFrame:
     if df.height == 0:
         return df.with_columns(pl.lit(None).cast(pl.Utf8).alias("session"))

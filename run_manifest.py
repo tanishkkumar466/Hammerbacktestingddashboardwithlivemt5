@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional
 import data_paths
 import data_quality
 import version
+from strategy import hammer_context_custom
 
 MANIFEST_JSON = "data_manifest.json"
 MANIFEST_TXT = "data_manifest.txt"
@@ -130,6 +131,9 @@ def build(out_dir: str, config: Any, load_log: List[dict], extra: Optional[Dict[
         "data_fingerprint": fingerprint,
         "inputs": inputs,
     }
+    strat = getattr(config, "strategy_config", None)
+    if strat is not None and hasattr(strat, "context_mode"):
+        manifest["context"] = hammer_context_custom.manifest_block(strat)
     if extra:
         manifest.update(extra)
     return manifest
@@ -209,6 +213,10 @@ def screen_lines(manifest: Dict[str, Any]) -> List[str]:
         ]
     out += [
         f"Data fingerprint {manifest.get('data_fingerprint', '')[:12]} · {preset_label(manifest)}",
+    ]
+    if manifest.get("context"):
+        out.append(hammer_context_custom.manifest_label(manifest["context"]))
+    out += [
         f"Hammer v{manifest.get('app_version')} · commit {short_commit(manifest.get('git_commit', ''))} · "
         f"run {manifest.get('run_name')}",
     ]
@@ -227,9 +235,11 @@ def summary_line(manifest: Dict[str, Any]) -> str:
     span = f"{min(firsts)} → {max(lasts)}" if firsts and lasts else "no candles in range"
     sources = list(dict.fromkeys(account_label(i.get("account", {})) for i in inputs))
     source = sources[0] if len(sources) == 1 else f"{len(sources)} different sources"
+    context = hammer_context_custom.manifest_label(manifest.get("context") or {})
     return (
         f"{manifest.get('symbol')} ({', '.join(markets) or '?'}) · candles {counts or 'none'} · {span} · "
         f"{source} · fingerprint {manifest.get('data_fingerprint', '')[:12]} · {preset_label(manifest)}"
+        + (f" · {context}" if context else "")
     )
 
 
@@ -248,6 +258,8 @@ def to_text(manifest: Dict[str, Any]) -> str:
     if manifest.get("data_account_choice"):
         lines.append(f"Run Settings → Use data from: {manifest['data_account_choice']}")
     lines.append(preset_label(manifest))
+    if manifest.get("context"):
+        lines.append(hammer_context_custom.manifest_label(manifest["context"]))
     for d in (manifest.get("preset") or {}).get("differences", [])[:40]:
         lines.append(f"    {d}")
     for i in manifest.get("inputs", []):

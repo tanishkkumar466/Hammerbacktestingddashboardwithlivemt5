@@ -25,6 +25,7 @@ def test_number_problem_catches_the_typing_mistakes_that_used_to_run_silently():
     assert "Whole number" in fc.number_problem("14.5", integer=True)
     assert fc.number_problem("14", integer=True) == ""
     assert "greater than 0" in fc.number_problem("0", positive=True)
+    assert "finite" in fc.number_problem("9" * 400)
 
 
 def test_date_and_time_problems():

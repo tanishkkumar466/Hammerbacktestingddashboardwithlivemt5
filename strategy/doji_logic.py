@@ -143,6 +143,7 @@ class DojiStrategyConfig:
     buffer_mode: logic.BufferMode = logic.BufferMode.PERCENT_OF_RANGE
     sl_buffer_pct: float = 5.0
     sl_buffer_flat: float = 0.0
+    actual_buffer: bool = False
 
     timeframe_settings: Dict[str, logic.TimeframeSetting] = field(
         default_factory=lambda: dict(logic.DEFAULT_TIMEFRAME_SETTINGS)
@@ -452,6 +453,7 @@ def build_trade_signal(
         risk = logic.clean_price(entry_price - stop_loss)
     else:
         risk = logic.clean_price(stop_loss - entry_price)
+    tp_buffer = logic.tp_buffer_for(signal_candle, direction, stop_loss, config)
 
     ignored = False
     ignore_reason = None
@@ -459,6 +461,9 @@ def build_trade_signal(
     if config.reject_zero_or_negative_risk and risk <= 0:
         ignored = True
         ignore_reason = "Risk is zero or negative -- invalid setup (check entry vs SL)."
+    elif config.reject_zero_or_negative_risk and risk - tp_buffer <= 0:
+        ignored = True
+        ignore_reason = logic.ACTUAL_BUFFER_NO_TARGET_REASON
     elif config.enable_risk_limit and risk > tf_setting.max_sl_usd:
         ignored = True
         ignore_reason = (
@@ -466,8 +471,12 @@ def build_trade_signal(
             f"(${tf_setting.max_sl_usd}) for timeframe '{timeframe}' "
             f"(max SL is price distance, not lot P&L)."
         )
+    if not ignored and config.enable_risk_limit:
+        min_reason = logic.below_min_sl_reason(risk, tf_setting, timeframe)
+        if min_reason:
+            ignored, ignore_reason = True, min_reason
 
-    reward = risk * tf_setting.rr_multiple
+    reward = (risk - tp_buffer) * tf_setting.rr_multiple
     if direction == logic.TradeDirection.BUY:
         target = logic.clean_price(entry_price + reward)
     else:
@@ -489,6 +498,7 @@ def build_trade_signal(
             "CLASSIC" if direction == logic.TradeDirection.BUY else "INVERTED"
         ),
         entry_rule=logic.coerce_entry_rule(config.entry_rule).value,
+        tp_buffer=tp_buffer,
     )
 
 

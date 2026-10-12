@@ -12,13 +12,17 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from html import escape
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from strategy import hammer_context_custom as hc_custom
 
 MODEL_ORDER = ("worst_case", "candle_bias", "best_case")
 MODEL_LABEL = {"worst_case": "Worst case", "candle_bias": "Candle bias", "best_case": "Best case"}
 MAX_PATH_BARS = 60
 BARS_AFTER_EXIT = 2
 _TOL = 1e-6
+CONTEXT_BG = "#E4D7FF"  # context candles: same colour in the inspect chart and the details table
 
 ORDER_LABEL = {
     "MARKET": "Market (fills at the reference price)",
@@ -88,6 +92,9 @@ class TradeExplanation:
     path_note: str = ""
     models: List[Dict[str, Any]] = field(default_factory=list)
     checks: List[Tuple[bool, str]] = field(default_factory=list)
+    context_rule: str = ""
+    context: List[Dict[str, Any]] = field(default_factory=list)
+    context_check: List[Tuple[str, str]] = field(default_factory=list)
 
     # ---------------------------------------------------------------- text
     def to_text(self) -> str:
@@ -96,6 +103,23 @@ class TradeExplanation:
             out.append(title.upper())
             out += [f"  {k}: {v}" for k, v in rows]
             out.append("")
+            if title == "Signal" and self.context:
+                out.append(f"CONTEXT CANDLES ({len(self.context)} before the signal)")
+                out.append(f"  Rule: {self.context_rule}")
+                out.append(f"  {'bar':<4} {'time':<16} {'open':>10} {'high':>10} {'low':>10} {'close':>10}  colour  rule")
+                for c in self.context:
+                    out.append(
+                        f"  {c['offset']:<4} {c['time']:<16} {_px(c['open']):>10} {_px(c['high']):>10} "
+                        f"{_px(c['low']):>10} {_px(c['close']):>10}  {c['colour']:<6}  {'OK' if c['ok'] else 'FAIL'}"
+                        + (f" ({c['note']})" if c.get("note") else "")
+                        + (f"  [{c['source']} {_px(c['price'])}"
+                           + (f", step {c['step']:+.2f}" if c.get("step") is not None else "") + "]"
+                           if c.get("custom") else "")
+                    )
+                if self.context_check:
+                    out.append("  Context check:")
+                    out += [f"    {k}: {v}" for k, v in self.context_check]
+                out.append("")
         if self.models:
             out.append("ALL EXIT MODELS (same setup)")
             for m in self.models:
@@ -131,6 +155,7 @@ class TradeExplanation:
             "th{background:#F1F3F4;text-align:left}"
             "td.k{color:#5F6368;white-space:nowrap}"
             ".ok{color:#188038;font-weight:700}.bad{color:#D93025;font-weight:700}"
+            ".warn{color:#E37400;font-weight:700}"
             "</style>"
         )
         parts = [css, "<h3>Why this result</h3>",
@@ -152,6 +177,44 @@ class TradeExplanation:
             for k, v in rows:
                 parts.append(f"<tr><td class='k'>{escape(k)}</td><td>{escape(str(v))}</td></tr>")
             parts.append("</table>")
+            if title == "Signal" and self.context:
+                show_step = any(c.get("step") is not None for c in self.context)
+                parts.append(
+                    f"<h3><span style='background:{CONTEXT_BG};padding:1px 6px'>Context candles</span> "
+                    f"({len(self.context)} before the signal)</h3>"
+                    f"<div style='color:#5F6368;font-size:11.5px'>Rule: {escape(self.context_rule)}</div>"
+                    "<table><tr><th>Bar</th><th>Time</th><th>Open</th><th>High</th><th>Low</th>"
+                    "<th>Close</th>" + ("<th>Step</th>" if show_step else "") + "<th>Rule</th></tr>"
+                )
+                for c in self.context:
+                    tag = ("<span class='warn'>OK</span>" if c.get("allowed") else
+                           "<span class='ok'>OK</span>" if c["ok"] else "<span class='bad'>FAIL</span>")
+                    if c.get("note"):
+                        tag += f"<br><span style='font-size:10.5px'>{escape(c['note'])}</span>"
+                    if c.get("custom") and c["source"] not in ("open", "high", "low", "close"):
+                        tag += f"<br><span style='font-size:10.5px'>{c['source']} {c['price']:.2f}</span>"
+                    ink = {"green": "#188038", "red": "#D93025"}.get(c["colour"], "#202124")
+                    day, _, clock = c["time"][5:].partition(" ")
+                    cells = [str(c["offset"]), f"{day}<br>{clock}", f"{c['open']:.2f}", f"{c['high']:.2f}",
+                             f"{c['low']:.2f}", f"<b style='color:{ink}'>{c['close']:.2f}</b>", tag]
+                    if c.get("custom") and c["source"] in ("open", "high", "low", "close"):
+                        col = 2 + ("open", "high", "low", "close").index(c["source"])
+                        cells[col] = f"<u>{cells[col]}</u>"
+                    if show_step:
+                        step = c.get("step")
+                        css_cls = "ok" if c.get("step_ok") else "warn" if c.get("allowed") else "bad"
+                        cells.insert(6, "" if step is None else f"<span class='{css_cls}'>{step:+.2f}</span>")
+                    parts.append(f"<tr style='background:{CONTEXT_BG}'>"
+                                 + "".join(f"<td style='padding:2px 3px'>{v}</td>" for v in cells) + "</tr>")
+                parts.append("</table>")
+                if self.context_check:
+                    parts.append("<table>")
+                    for k, v in self.context_check:
+                        val = escape(str(v))
+                        if k == "Result":
+                            val = f"<span class='{'ok' if v.startswith('PASS') else 'bad'}'>{val}</span>"
+                        parts.append(f"<tr><td class='k'>{escape(k)}</td><td>{val}</td></tr>")
+                    parts.append("</table>")
         if self.models:
             parts.append("<h3>All exit models (same setup)</h3><table><tr>"
                          "<th>Model</th><th>Outcome</th><th>Reason</th><th>Exit</th><th>@</th>"
@@ -182,6 +245,129 @@ class TradeExplanation:
                 )
             parts.append("</table>")
         return "".join(parts)
+
+
+def context_candles(rows: Sequence[dict], signal_idx: Optional[int], lookback: int,
+                    is_buy: bool, config: Any = None) -> Tuple[str, List[Dict[str, Any]]]:
+    """The `lookback` candles before the signal (oldest first) and the Context rule they were
+    checked with. Standard: BUY close ≥ signal low, SELL close ≤ signal high. With a Custom-mode
+    config, the same hammer_context_custom.evaluate() the engine used decides each candle.
+    rows: dicts with datetime/open/high/low/close; 'index' in the result indexes rows."""
+    if lookback <= 0 or signal_idx is None or not 0 <= signal_idx < len(rows):
+        return "", []
+    level = float(rows[signal_idx]["low"] if is_buy else rows[signal_idx]["high"])
+    is_custom, side_rule, ev = _context_eval(rows, signal_idx, lookback, is_buy, config)
+    if is_custom:
+        rule = f"{hc_custom.describe_side(config, is_buy)} — {hc_custom.summary(ev)}"
+    else:
+        rule = (f"BUY: every close ≥ signal low {_px(level)}" if is_buy
+                else f"SELL: every close ≤ signal high {_px(level)}")
+    hammer_bad = {off for off, _ in ev["hammer_fails"]}
+    step_into = {b: ok for _a, b, _pa, _pb, ok in ev["steps"]}
+    step_move = {b: pb - pa for _a, b, pa, pb, _ok in ev["steps"]}
+    strict_bad = {b for _a, b, _pa, _pb, _ok in ev["last_k_fails"]}
+    within_allowed = ev["violations"] <= side_rule.max_violations
+    out = []
+    for j, off, price in zip(ev["indices"], ev["offsets"], ev["prices"]):
+        r = rows[j]
+        o, c = float(r["open"]), float(r["close"])
+        notes = []
+        allowed = False
+        if off in hammer_bad:
+            notes.append(f"{side_rule.source} {'below low' if is_buy else 'above high'}")
+        if step_into.get(off) is False:
+            step_note = "step " + ("up" if is_buy else "down")
+            if off in strict_bad:
+                step_note += " in the strict last steps"
+            elif within_allowed:
+                step_note += f" — allowed: {ev['violations']} of {side_rule.max_violations} wrong-way"
+                allowed = off not in hammer_bad
+            notes.append(step_note)
+        out.append({
+            "index": j, "offset": off, "time": _ts(r["datetime"]),
+            "open": o, "high": float(r["high"]), "low": float(r["low"]), "close": c,
+            "colour": "green" if c > o else "red" if c < o else "doji",
+            "ok": not notes or allowed, "allowed": allowed,
+            "level": level, "price": price, "source": side_rule.source,
+            "note": ", ".join(notes), "custom": is_custom,
+            "step": step_move.get(off), "step_ok": step_into.get(off),
+        })
+    return rule, out
+
+
+def _context_eval(rows: Sequence[dict], signal_idx: int, lookback: int, is_buy: bool, config: Any):
+    """(is_custom, side rule, hammer_context_custom.evaluate result). Standard = default SideRule
+    (close, hammer check on, chain off), which is exactly Standard's close ≥ low / ≤ high rule."""
+    is_custom = config is not None and hc_custom.is_custom(config)
+    side_rule = hc_custom.side_rule(config, is_buy) if is_custom else hc_custom.SideRule()
+    bars = [SimpleNamespace(open=float(r["open"]), high=float(r["high"]), low=float(r["low"]),
+                            close=float(r["close"])) for r in rows]
+    return is_custom, side_rule, hc_custom.evaluate(bars, signal_idx, lookback, side_rule, is_buy)
+
+
+def context_check(rows: Sequence[dict], signal_idx: Optional[int], lookback: int, is_buy: bool,
+                  config: Any = None) -> Tuple[Optional[bool], List[Tuple[str, str]]]:
+    """Each Context check with its numbers, and whether the rule passes on these candles.
+    (None, []) when there is no context to check."""
+    if lookback <= 0 or signal_idx is None or not 0 <= signal_idx < len(rows):
+        return None, []
+    is_custom, r, ev = _context_eval(rows, signal_idx, lookback, is_buy, config)
+    side, word = ("BUY", "low") if is_buy else ("SELL", "high")
+    src, n, level = r.source, ev["lookback"], ev["level"]
+    out: List[Tuple[str, str]] = [("Mode", f"Custom — {side} settings" if is_custom else "Standard")]
+    if n < lookback:
+        out.append(("Candles available", f"{n} of {lookback} (start of the loaded data)"))
+    if is_custom:
+        settings = (f"price source {hc_custom.PRICE_SOURCE_LABELS.get(src, src)} · "
+                    f"hammer {word} check {'on' if r.hammer_check else 'off'} · chain {'on' if r.chain else 'off'}")
+        if r.chain:
+            settings += (f" · wrong-way steps allowed {r.max_violations} · last K strict "
+                         f"{r.last_k_strict or 'off'} · min net move {f'{r.min_net_move:g}' if r.min_net_move else 'off'}")
+        out.append(("Settings", settings))
+    name = f"Hammer {word} check" if is_custom else f"Every close {'≥ signal low' if is_buy else '≤ signal high'}"
+    if r.hammer_check and n:
+        k = (min if is_buy else max)(range(n), key=lambda q: ev["prices"][q])
+        p, off = ev["prices"][k], ev["offsets"][k]
+        ok = not ev["hammer_fails"]
+        cmp = ("≥" if ok else "<") if is_buy else ("≤" if ok else ">")
+        extreme = "lowest" if is_buy else "highest"
+        out.append((name, f"{extreme} {src} {_px(p)} at {off} {cmp} signal {word} {_px(level)} "
+                          f"(by {abs(p - level):.2f}) → {'OK' if ok else 'FAIL'}"
+                          + ("" if ok else f" — {len(ev['hammer_fails'])} candle(s) beyond")))
+    elif is_custom:
+        out.append((name, "off"))
+    if is_custom:
+        trend = "lower and lower" if is_buy else "higher and higher"
+        if not r.chain:
+            out.append((f"Chain ({trend})", "off"))
+        else:
+            bad = [f"{a}→{b} {pa:.2f}→{pb:.2f}" for a, b, pa, pb, ok in ev["steps"] if not ok]
+            v = ev["violations"]
+            out.append((f"Chain ({trend})",
+                        f"{v} wrong-way of {len(ev['steps'])} step(s)" + (f" ({', '.join(bad)})" if bad else "")
+                        + f", allowed {r.max_violations} → {'OK' if v <= r.max_violations else 'FAIL'}"))
+            if ev["last_k"]:
+                lk = [f"{a}→{b}" for a, b, _pa, _pb, _ok in ev["last_k_fails"]]
+                out.append(("Last K steps strict", f"last {ev['last_k']} step(s): "
+                            + (f"wrong-way {', '.join(lk)} → FAIL" if lk else "no wrong-way step → OK")))
+            else:
+                out.append(("Last K steps strict", "off"))
+            if n:
+                (o0, p0), (o1, p1) = (ev["offsets"][0], ev["prices"][0]), (ev["offsets"][-1], ev["prices"][-1])
+                expr = (f"{src}({o0}) {_px(p0)} − {src}({o1}) {_px(p1)}" if is_buy
+                        else f"{src}({o1}) {_px(p1)} − {src}({o0}) {_px(p0)}")
+                if r.min_net_move > 0:
+                    ok = ev["net_move"] + hc_custom.EPS >= r.min_net_move
+                    out.append(("Net move", f"{expr} = {ev['net_move']:.2f} {'≥' if ok else '<'} "
+                                            f"{r.min_net_move:g} → {'OK' if ok else 'FAIL'}"))
+                else:
+                    out.append(("Net move", f"{expr} = {ev['net_move']:.2f} (no minimum)"))
+    if n == 0:
+        out.append(("Result", "PASS — no prior candles to check"))
+    else:
+        out.append(("Result", "PASS — the Context rule allows this signal" if ev["ok"]
+                    else "FAIL — " + "; ".join(ev["failures"])))
+    return ev["ok"], out
 
 
 def _index_at_or_after(times: Sequence[datetime], ts: Optional[datetime]) -> Optional[int]:
@@ -231,7 +417,10 @@ def explain_trade(
     ledger_rows: Optional[Sequence[dict]] = None,
     max_sl: Optional[float] = None,
     commission_per_trade: float = 0.0,
+    min_sl: Optional[float] = None,
     slippage_usd: float = 0.0,
+    context_lookback: int = 0,
+    context_config: Any = None,
 ) -> TradeExplanation:
     """
     trade: one ledger row (dict). candles: Polars frame (datetime/open/high/low/close)
@@ -300,6 +489,8 @@ def explain_trade(
             signal_rows.append(("Range", _px(rng)))
             signal_rows.append(("Body / upper wick / lower wick", f"{body:.1f}% / {upper:.1f}% / {lower:.1f}%"))
     ex.sections.append(("Signal", signal_rows))
+    ex.context_rule, ex.context = context_candles(rows, signal_idx, context_lookback, is_buy, context_config)
+    context_ok, ex.context_check = context_check(rows, signal_idx, context_lookback, is_buy, context_config)
 
     entry_rows: List[Tuple[str, str]] = [
         ("Entry rule", rule or "—"),
@@ -332,10 +523,15 @@ def explain_trade(
         ("Risk distance (entry → SL)", _px(risk)),
         ("RR target", "—" if rr is None else f"{rr:g}"),
     ]
+    tp_buffer = _f(trade.get("tp_buffer")) or 0.0
+    if tp_buffer:
+        risk_rows.append(("Actual buffer", f"on — target leaves out the SL buffer {_px(tp_buffer)}"))
     if tp is not None and entry is not None and risk:
         risk_rows.append(("Actual RR from fill", f"{abs(tp - entry) / risk:.2f}"))
     if max_sl is not None:
         risk_rows.append(("Max SL for timeframe", _px(max_sl)))
+    if min_sl:
+        risk_rows.append(("Min SL for timeframe", _px(min_sl)))
     risk_rows += [("Position size", _px(size)), ("Risk $", _usd(risk_usd))]
     ex.sections.append(("Risk & target", risk_rows))
 
@@ -437,8 +633,12 @@ def explain_trade(
     ex.checks = _checks(
         trade, rows, entry_idx, exit_idx, live_idx, touches, is_buy, outcome, entry, sl, tp,
         signal_entry, rr, exit_px, size, pnl, risk, max_sl, commission_per_trade, slippage_usd,
-        limit_mid_fill, stop_mid_fill,
+        limit_mid_fill, stop_mid_fill, min_sl,
     )
+    if context_ok is not None:
+        mode = "Custom" if context_config is not None and hc_custom.is_custom(context_config) else "Standard"
+        ex.checks.insert(0, (context_ok, f"Context rule ({mode}, {context_lookback} candles) passes on the "
+                                         f"candles before the signal — required for any trade in the ledger"))
     return ex
 
 
@@ -524,7 +724,7 @@ def _verdict(trade, rows, entry_idx, exit_idx, live_idx, touches, is_buy, model,
 
 def _checks(trade, rows, entry_idx, exit_idx, live_idx, touches, is_buy, outcome, entry, sl, tp,
             signal_entry, rr, exit_px, size, pnl, risk, max_sl, commission, slippage,
-            limit_mid_fill, stop_mid_fill) -> List[Tuple[bool, str]]:
+            limit_mid_fill, stop_mid_fill, min_sl=None) -> List[Tuple[bool, str]]:
     out: List[Tuple[bool, str]] = []
     ledger_risk = _f(trade.get("risk_price_distance"))
     if risk is not None:
@@ -535,12 +735,17 @@ def _checks(trade, rows, entry_idx, exit_idx, live_idx, touches, is_buy, outcome
     if max_sl is not None and risk is not None:
         base_risk = abs((signal_entry if signal_entry is not None else entry) - sl)
         out.append((base_risk <= max_sl + 1e-9, f"Signal risk {_px(base_risk)} ≤ max SL {_px(max_sl)}"))
+    if min_sl and risk is not None:
+        out.append((risk >= min_sl - 1e-9, f"SL distance {_px(risk)} ≥ min SL {_px(min_sl)}"))
     if None not in (tp, sl, rr):
         base = signal_entry if signal_entry is not None else entry
-        want = base + rr * (base - sl) if is_buy else base - rr * (sl - base)
+        tp_buffer = _f(trade.get("tp_buffer")) or 0.0
+        tp_risk = abs(base - sl) - tp_buffer
+        want = base + rr * tp_risk if is_buy else base - rr * tp_risk
+        buffer_note = f" (SL distance minus buffer {_px(tp_buffer)})" if tp_buffer else ""
         out.append((_close(want, tp, 1e-7),
                     f"Target = entry {_px(base)} {'+' if is_buy else '−'} {rr:g} × risk "
-                    f"{_px(abs(base - sl))} = {_px(want)} (ledger {_px(tp)})"))
+                    f"{_px(tp_risk)}{buffer_note} = {_px(want)} (ledger {_px(tp)})"))
     if outcome in ("WIN", "LOSS") and exit_px is not None:
         exit_bar = rows[exit_idx] if exit_idx is not None and exit_idx < len(rows) else None
         if outcome == "WIN":

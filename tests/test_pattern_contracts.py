@@ -429,6 +429,55 @@ def test_max_sl_limit_rejects_exactly_the_signals_above_it(label):
 
 
 @pytest.mark.parametrize("label", PATTERNS)
+def test_min_sl_limit_rejects_exactly_the_signals_below_it_and_zero_changes_nothing(label):
+    c = CONTRACTS[label]
+    free_list = backtest_signals(c.pattern_type, c.make_config(0.0, 0.0))
+    free = {(s["signal_ts"], s["direction"]): s for s in free_list if not s["ignored"]}
+
+    def risk(s):
+        return abs(s["entry"] - s["sl"])
+
+    def with_limits(min_sl):
+        cfg = copy.deepcopy(c.make_config(0.0, 0.0))
+        cfg.enable_risk_limit = True
+        cfg.timeframe_settings = {TF_LABEL: logic.TimeframeSetting(rr_multiple=RR, max_sl_usd=1e9, min_sl_usd=min_sl)}
+        return cfg
+
+    zero = backtest_signals(c.pattern_type, with_limits(0.0))
+    def key_fields(sigs):
+        return [(s["signal_ts"], s["direction"], s["entry"], s["sl"], s["tp"], s["ignored"]) for s in sigs]
+
+    assert key_fields(zero) == key_fields(free_list), f"{label}: Min SL 0 changed the signals"
+
+    limit = sorted(risk(s) for s in free.values())[len(free) // 2]
+    limited = {(s["signal_ts"], s["direction"]): s for s in backtest_signals(c.pattern_type, with_limits(limit))}
+    rejected = kept = 0
+    for key, s in free.items():
+        got = limited.get(key)
+        assert got is not None, f"{label}: signal at {key[0]} vanished instead of being ignored"
+        if risk(s) < limit - 1e-9:
+            assert got["ignored"] and "below min SL" in got["reason"], (
+                f"{label}: risk {risk(s):.2f} < min SL {limit:.2f} but {_describe(got)}"
+            )
+            rejected += 1
+        elif risk(s) > limit + 1e-9:
+            assert not got["ignored"], f"{label}: risk {risk(s):.2f} > min SL {limit:.2f} but {_describe(got)}"
+            kept += 1
+    assert rejected >= 3 and kept >= 3, f"{label}: limit not exercised (rejected {rejected}, kept {kept})"
+
+    off = with_limits(limit)
+    off.enable_risk_limit = False
+    assert not any(s["ignored"] and "min SL" in s["reason"] for s in backtest_signals(c.pattern_type, off))
+
+    live_hits = 0
+    for i in range(30, N_BARS - 1):
+        _act, ign = live_bar(c.pattern_type, with_limits(limit), i)
+        if ign is not None and "below min SL" in str(ign.ignore_reason or ""):
+            live_hits += 1
+    assert live_hits >= 1, f"{label}: Live never applied the Min SL"
+
+
+@pytest.mark.parametrize("label", PATTERNS)
 def test_entry_offset_moves_entry_by_exactly_the_row_value(label):
     c = CONTRACTS[label]
     o_buy, o_sell = 1.25, -0.75

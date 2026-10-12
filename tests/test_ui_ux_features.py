@@ -191,7 +191,7 @@ def test_run_parameter_rows_cover_run_details_timeframes_and_visible_fields(dash
     assert by_label[("Run", "End date")] == "2026-09-19 (included)"
     assert ("Run", "Timeframes tested") in by_label
     tf_rows = [r for r in rows if r["section"] == "Timeframes"]
-    assert len(tf_rows) == 2 * len(cfg.timeframes_to_test)
+    assert len(tf_rows) == 3 * len(cfg.timeframes_to_test)  # RR, Max SL, Min SL
     keys = {r["key"] for r in rows}
     assert "field|body_pct" in keys
     assert "field|symbol" not in keys and "field|start_date" not in keys

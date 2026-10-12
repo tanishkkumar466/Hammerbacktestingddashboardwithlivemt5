@@ -53,6 +53,7 @@ REQUIREMENTS
 
 import dataclasses
 import hashlib
+import itertools
 import json
 import os
 import random
@@ -92,11 +93,13 @@ import sessions
 from indicators.config import (
     IndicatorCombineMode,
     IndicatorStackConfig,
+    MACDConfig,
     RollingVWAPConfig,
     RSIConfig,
     SuperTrendConfig,
     VWAPConfig,
 )
+from indicators import macd as macd_ind
 from indicators.registry import INDICATOR_REGISTRY, INDICATOR_COMBINE_HELP, INDICATOR_FILTER_LOGIC_FILE
 import live as live_trading
 from notification import TelegramTestWorker
@@ -154,6 +157,7 @@ import run_manifest
 import session_state
 import field_checks
 import results_views
+import trade_explain
 from arrange_dialog import ArrangeDialog, ArrangeList
 
 
@@ -266,6 +270,114 @@ def _config_to_dict(backtest_config) -> dict:
 def _compute_param_hash(backtest_config) -> str:
     canonical = json.dumps(_config_to_dict(backtest_config), sort_keys=True, default=str)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+# Config keys added after older History runs were saved. A run saved before a feature existed
+# was hashed without its keys; with the feature switched off the engine behaves as before it existed.
+LATER_CONFIG_FEATURES = ("Custom context", "Actual buffer", "Min SL", "MACD")
+
+
+def _drop_feature_keys(cd: dict, feature: str) -> bool:
+    """Remove one later feature's keys from a config dict in place; False when it is switched on."""
+    sc = cd.get("strategy_config") or {}
+    if feature == "Custom context":
+        if str(sc.get("context_mode", "standard")) != "standard":
+            return False
+        for k in [k for k in sc if k == "context_mode" or k.startswith(("buy_ctx_", "sell_ctx_"))]:
+            sc.pop(k)
+    elif feature == "Actual buffer":
+        if sc.get("actual_buffer") or sc.get("inverted_actual_buffer"):
+            return False
+        sc.pop("actual_buffer", None)
+        sc.pop("inverted_actual_buffer", None)
+    elif feature == "Min SL":
+        tfs = [v for v in (sc.get("timeframe_settings") or {}).values() if isinstance(v, dict)]
+        if any(float(v.get("min_sl_usd") or 0) for v in tfs):
+            return False
+        for v in tfs:
+            v.pop("min_sl_usd", None)
+    elif feature == "MACD":
+        stack = cd.get("indicator_stack") or {}
+        if (stack.get("macd") or {}).get("enabled"):
+            return False
+        stack.pop("macd", None)
+    return True
+
+
+def _param_hash_match(backtest_config, stored_hash: str) -> Optional[List[str]]:
+    """[] when the config hashes to stored_hash; the later features (all switched off) that had
+    to be left out to match a run saved before they existed; None when it does not match."""
+    base = json.loads(json.dumps(_config_to_dict(backtest_config), default=str))
+    for n in range(len(LATER_CONFIG_FEATURES) + 1):
+        for combo in itertools.combinations(LATER_CONFIG_FEATURES, n):
+            cd = json.loads(json.dumps(base))
+            if not all(_drop_feature_keys(cd, f) for f in combo):
+                continue
+            canonical = json.dumps(cd, sort_keys=True, default=str)
+            if hashlib.sha256(canonical.encode("utf-8")).hexdigest() == stored_hash:
+                return list(combo)
+    return None
+
+
+def _same_metric(a, b) -> bool:
+    def num(v):
+        if isinstance(v, bool) or v is None or v == "":
+            return None
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return None if f != f else f
+    fa, fb = num(a), num(b)
+    if fa is not None and fb is not None:
+        return abs(fa - fb) <= 1e-6 * max(1.0, abs(fa), abs(fb))
+    blank = lambda v: v is None or v == "" or (isinstance(v, float) and v != v)
+    if blank(a) and blank(b):
+        return True
+    return str(a) == str(b)
+
+
+def _history_results_diff(saved: Dict[str, dict], tables) -> List[str]:
+    """Metrics that differ between a saved History result ({exit_model: metrics}) and a
+    fresh run's tables — [] when every metric of every exit model is identical."""
+    fresh = {
+        str(r.get("exit_model", "")): _metrics_from_row(r)
+        for r in _rows_from_metrics_table((tables or {}).get("overall"))
+    }
+    out: List[str] = []
+    for model in sorted(set(saved) | set(fresh)):
+        a, b = saved.get(model), fresh.get(model)
+        if a is None or b is None:
+            out.append(f"{model}: {'not in this run' if b is None else 'not in the saved run'}")
+            continue
+        for col in BACKTEST_RESULT_METRIC_COLUMNS:
+            if not _same_metric(a.get(col), b.get(col)):
+                out.append(f"{model} {col}: saved {a.get(col)} · now {b.get(col)}")
+    return out
+
+
+def _is_run_files_dir(path: str) -> bool:
+    """Only folders the app makes per run: output/dashboard_run_* and plots/dashboard_run_*."""
+    if not path:
+        return False
+    real = os.path.realpath(path)
+    roots = {os.path.realpath(DEFAULT_OUTPUT_DIR), os.path.realpath(DEFAULT_PLOTS_DIR)}
+    return os.path.basename(real).startswith("dashboard_run_") and os.path.dirname(real) in roots
+
+
+def _dir_size(path: str) -> int:
+    total = 0
+    for root, _dirs, files in os.walk(path or ""):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+def _mb(n: int) -> str:
+    return f"{n / 1e6:,.1f} MB"
 
 
 def _rows_from_metrics_table(df):
@@ -571,6 +683,8 @@ class RunDatabase:
                 "TfListMode": "TEXT",
                 # Results -> Metrics parameter snapshot (run_parameters.json rows)
                 "ParamsJson": "TEXT",
+                # Full screen settings at Run (Results -> History -> Re-run)
+                "PresetJson": "TEXT",
             })
             _migrate_table_columns(conn, "Backtest_Results", {
                 col: "REAL" if col not in ("Verdict",) else "TEXT"
@@ -633,7 +747,7 @@ class RunDatabase:
             )
 
     def save_run(self, backtest_config, tables: dict, output_dir: str, plots_dir: str,
-                 params_rows: Optional[List[dict]] = None):
+                 params_rows: Optional[List[dict]] = None, preset_json: Optional[str] = None):
         """
         Saves this run unless an identical parameter set (ParamHash) has
         already been saved. Returns (strategy_id, was_duplicate, existing_run_info).
@@ -780,6 +894,7 @@ class RunDatabase:
             if existing is not None:
                 strategy_id = existing[0]
                 self._fill_params_json(cur, strategy_id, params_json)
+                self._fill_preset_json(cur, strategy_id, preset_json)
                 cur.execute(
                     "SELECT TestDate FROM Backtest_Results WHERE StrategyID = ? ORDER BY rowid DESC LIMIT 1",
                     (strategy_id,),
@@ -829,6 +944,7 @@ class RunDatabase:
                 )
                 strategy_id = cur.lastrowid
                 self._fill_params_json(cur, strategy_id, params_json)
+                self._fill_preset_json(cur, strategy_id, preset_json)
 
                 cur.execute(
                     """INSERT INTO Tester_Config (
@@ -869,6 +985,74 @@ class RunDatabase:
             "WHERE StrategyID = ? AND (ParamsJson IS NULL OR ParamsJson = '')",
             (params_json, strategy_id),
         )
+
+    @staticmethod
+    def _fill_preset_json(cur, strategy_id, preset_json) -> None:
+        if not preset_json:
+            return
+        cur.execute(
+            "UPDATE Strategies_Master SET PresetJson = ? "
+            "WHERE StrategyID = ? AND (PresetJson IS NULL OR PresetJson = '')",
+            (preset_json, strategy_id),
+        )
+
+    def fill_preset_json(self, strategy_id: int, preset_json: Optional[str]) -> None:
+        with self._connect() as conn:
+            self._fill_preset_json(conn.cursor(), int(strategy_id), preset_json)
+            conn.commit()
+
+    def latest_results(self, strategy_id: int) -> Tuple[Dict[str, dict], str, str]:
+        """({exit_model: metrics}, OutputDir, PlotsDir) of a run's newest saved result."""
+        cols = ", ".join(BACKTEST_RESULT_METRIC_COLUMNS)
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            last = conn.execute(
+                "SELECT TestDate FROM Backtest_Results WHERE StrategyID = ? "
+                "ORDER BY TestDate DESC, rowid DESC LIMIT 1",
+                (int(strategy_id),),
+            ).fetchone()
+            if last is None:
+                return {}, "", ""
+            rows = conn.execute(
+                f"SELECT ExitModel, OutputDir, PlotsDir, {cols} FROM Backtest_Results "
+                "WHERE StrategyID = ? AND TestDate = ? ORDER BY rowid",
+                (int(strategy_id), last["TestDate"]),
+            ).fetchall()
+        saved = {r["ExitModel"]: {c: r[c] for c in BACKTEST_RESULT_METRIC_COLUMNS} for r in rows}
+        return saved, rows[0]["OutputDir"] or "", rows[0]["PlotsDir"] or ""
+
+    def result_folders(self) -> List[Tuple[int, str, str]]:
+        """Every (StrategyID, OutputDir, PlotsDir) History points at."""
+        with self._connect() as conn:
+            return [
+                (int(sid), out or "", plots or "")
+                for sid, out, plots in conn.execute(
+                    "SELECT DISTINCT StrategyID, OutputDir, PlotsDir FROM Backtest_Results"
+                ).fetchall()
+            ]
+
+    def point_results_to(self, strategy_id: int, output_dir: str, plots_dir: str) -> None:
+        """A re-run with identical results: the newest saved result now opens these folders."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE Backtest_Results SET OutputDir = ?, PlotsDir = ? WHERE StrategyID = ? AND TestDate = "
+                "(SELECT MAX(TestDate) FROM Backtest_Results WHERE StrategyID = ?)",
+                (output_dir, plots_dir, int(strategy_id), int(strategy_id)),
+            )
+            conn.commit()
+
+    def add_results(self, strategy_id: int, tables: dict, output_dir: str, plots_dir: str) -> None:
+        """A re-run with the same settings but different results: kept as the run's newest
+        result (History shows the newest); the older result rows stay in the database."""
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            cur = conn.cursor()
+            for row_dict in _rows_from_metrics_table((tables or {}).get("overall")):
+                self._insert_backtest_result(
+                    cur, int(strategy_id), now, row_dict.get("exit_model", ""), output_dir, plots_dir, row_dict,
+                )
+            self._insert_metrics_breakdown(cur, int(strategy_id), now, tables)
+            conn.commit()
 
     HISTORY_EDITABLE_COLUMNS = ("Notes", "StrategyName")
 
@@ -927,7 +1111,7 @@ class RunDatabase:
             f"""LEFT JOIN Backtest_Results {suffix.lower()} ON {suffix.lower()}.rowid = (
                     SELECT rowid FROM Backtest_Results
                     WHERE StrategyID = s.StrategyID AND ExitModel = '{model}'
-                    ORDER BY TestDate DESC LIMIT 1
+                    ORDER BY TestDate DESC, rowid DESC LIMIT 1
                 )"""
             for suffix, model, _tag in results_views.HISTORY_EXIT_MODELS
             if suffix != "WC"
@@ -954,7 +1138,7 @@ class RunDatabase:
                 LEFT JOIN Backtest_Results wc ON wc.rowid = (
                     SELECT rowid FROM Backtest_Results
                     WHERE StrategyID = s.StrategyID AND ExitModel = 'worst_case'
-                    ORDER BY TestDate DESC
+                    ORDER BY TestDate DESC, rowid DESC
                     LIMIT 1
                 )
                 {model_joins}
@@ -1262,6 +1446,7 @@ CONTEXT_UI_ATTR_OVERRIDES = {
     "context_enable_sell": "enable_sell",
     "entry_pullback_pct": "entry_pullback_pct",
 }
+CONTEXT_UI_ATTR_OVERRIDES.update(hammer_context_logic.custom.PRESET_FIELDS)
 
 # Per-indicator parameter widgets (field name -> label, type). Registry keys = dropdown ids.
 INDICATOR_WIDGET_GROUPS: Dict[str, List[tuple]] = {
@@ -1282,6 +1467,15 @@ INDICATOR_WIDGET_GROUPS: Dict[str, List[tuple]] = {
         ("indicators_rsi_buy_above", "BUY if RSI above", FIELD_TYPE_TEXT, None),
         ("indicators_rsi_sell_below", "SELL if RSI below", FIELD_TYPE_TEXT, None),
         ("indicators_rsi_apply_filter", "Apply trade filter (backtest + live)", FIELD_TYPE_CHECK, None),
+    ],
+    "macd": [
+        ("indicators_macd_fast", "Fast EMA period", FIELD_TYPE_TEXT, None),
+        ("indicators_macd_slow", "Slow EMA period", FIELD_TYPE_TEXT, None),
+        ("indicators_macd_signal", "Signal period", FIELD_TYPE_TEXT, None),
+        ("indicators_macd_rule", "Filter rule", FIELD_TYPE_DROPDOWN, macd_ind.RULE_CHOICES),
+        ("indicators_macd_cross_bars", "Crossover within last N candles", FIELD_TYPE_TEXT, None),
+        ("indicators_macd_source", "Calculate like", FIELD_TYPE_DROPDOWN, macd_ind.SOURCE_CHOICES),
+        ("indicators_macd_apply_filter", "Apply trade filter (backtest + live)", FIELD_TYPE_CHECK, None),
     ],
 }
 
@@ -1330,7 +1524,9 @@ DIRECTION_FIELDS = [
 
 DIRECTION_FIELD_NAMES = {f[0] for f in DIRECTION_FIELDS}
 
+CONTEXT_MODE_CHOICES = [("standard", "Standard"), ("custom", "Custom")]
 CONTEXT_PATTERN_FIELDS = [
+    ("context_mode", "Context mode", FIELD_TYPE_DROPDOWN, CONTEXT_MODE_CHOICES),
     ("context_lookback_candles", "Prior candles to check (count)", FIELD_TYPE_TEXT, None),
     ("context_enable_buy", "Enable BUY (classic green hammer)", FIELD_TYPE_CHECK, None),
     ("context_enable_sell", "Enable SELL (inverted red hammer)", FIELD_TYPE_CHECK, None),
@@ -1341,7 +1537,35 @@ CONTEXT_PATTERN_FIELDS = [
         None,
     ),
 ]
-CONTEXT_PATTERN_FIELD_NAMES = {f[0] for f in CONTEXT_PATTERN_FIELDS}
+_CTX_SOURCE_CHOICES = [
+    (s, hammer_context_logic.custom.PRICE_SOURCE_LABELS[s]) for s in hammer_context_logic.custom.PRICE_SOURCES
+]
+CONTEXT_CUSTOM_SIDE_FIELDS = {
+    side: [
+        (f"context_{side}_price_source", "Price source", FIELD_TYPE_DROPDOWN, _CTX_SOURCE_CHOICES),
+        (f"context_{side}_hammer_check",
+         "Hammer low check (price ≥ signal low)" if side == "buy" else "Hammer high check (price ≤ signal high)",
+         FIELD_TYPE_CHECK, None),
+        (f"context_{side}_chain",
+         "Chain: lower and lower into the signal" if side == "buy" else "Chain: higher and higher into the signal",
+         FIELD_TYPE_CHECK, None),
+        (f"context_{side}_max_violations", "Chain: wrong-way steps allowed", FIELD_TYPE_TEXT, None),
+        (f"context_{side}_last_k_strict", "Chain: last K steps strict", FIELD_TYPE_TEXT, None),
+        (f"context_{side}_min_net_move", "Chain: min net move (price)", FIELD_TYPE_TEXT, None),
+    ]
+    for side in ("buy", "sell")
+}
+CONTEXT_CUSTOM_FIELDS = CONTEXT_CUSTOM_SIDE_FIELDS["buy"] + CONTEXT_CUSTOM_SIDE_FIELDS["sell"]
+CONTEXT_CUSTOM_CHAIN_TOLERANCE = ("max_violations", "last_k_strict", "min_net_move")
+# Old presets have none of these keys: they load as Standard with the defaults below.
+CONTEXT_CUSTOM_PRESET_DEFAULTS = {
+    key: (value if isinstance(value, bool) else str(value))
+    for key, value in (
+        (k, getattr(hammer_context_logic.HammerContextConfig(), a))
+        for k, a in hammer_context_logic.custom.PRESET_FIELDS.items()
+    )
+}
+CONTEXT_PATTERN_FIELD_NAMES = {f[0] for f in CONTEXT_PATTERN_FIELDS + CONTEXT_CUSTOM_FIELDS}
 ENTRY_PULLBACK_FIELD_NAMES = {"entry_pullback_pct"}
 
 INDICATOR_UI_DEFAULTS = {
@@ -1355,6 +1579,13 @@ INDICATOR_UI_DEFAULTS = {
     "indicators_rsi_buy_above": 50.0,
     "indicators_rsi_sell_below": 60.0,
     "indicators_rsi_apply_filter": True,
+    "indicators_macd_fast": macd_ind.DEFAULT_FAST,
+    "indicators_macd_slow": macd_ind.DEFAULT_SLOW,
+    "indicators_macd_signal": macd_ind.DEFAULT_SIGNAL,
+    "indicators_macd_rule": macd_ind.RULE_SIGNAL,
+    "indicators_macd_cross_bars": macd_ind.DEFAULT_CROSS_BARS,
+    "indicators_macd_source": macd_ind.SOURCE_TRADINGVIEW,
+    "indicators_macd_apply_filter": True,
     "indicators_combine_mode": IndicatorCombineMode.ALL.value,
 }
 
@@ -1362,7 +1593,10 @@ INDICATOR_UI_DEFAULTS = {
 INVERTED_ENTRY_EXIT_FIELD_NAMES = {
     "inverted_entry_rule", "inverted_entry_offset",
     "inverted_buffer_mode", "inverted_sl_buffer_pct", "inverted_sl_buffer_flat",
+    "inverted_actual_buffer",
 }
+# Check fields that get an ℹ button with a worked example next to the box.
+INFO_ICON_FIELD_NAMES = {"actual_buffer", "inverted_actual_buffer", "context_buy_chain", "context_sell_chain"}
 HAMMER_ONLY_FIELD_NAMES = {
     f[0] for f in HAMMER_SHAPE_FIELDS + DIRECTION_FIELDS
 } | INVERTED_ENTRY_EXIT_FIELD_NAMES
@@ -1419,6 +1653,7 @@ CLASSIC_ENTRY_EXIT_FIELDS = [
     ("buffer_mode", "Buffer Mode (candle SL)", FIELD_TYPE_DROPDOWN, enum_choices(logic.BufferMode)),
     ("sl_buffer_pct", "SL Buffer %", FIELD_TYPE_TEXT, None),
     ("sl_buffer_flat", "SL Buffer Flat ($)", FIELD_TYPE_TEXT, None),
+    ("actual_buffer", "Actual Buffer (TP ignores buffer)", FIELD_TYPE_CHECK, None),
 ]
 
 INVERTED_ENTRY_EXIT_FIELDS = [
@@ -1429,6 +1664,7 @@ INVERTED_ENTRY_EXIT_FIELDS = [
     ("inverted_buffer_mode", "Buffer Mode (candle SL)", FIELD_TYPE_DROPDOWN, enum_choices(logic.BufferMode)),
     ("inverted_sl_buffer_pct", "SL Buffer %", FIELD_TYPE_TEXT, None),
     ("inverted_sl_buffer_flat", "SL Buffer Flat ($)", FIELD_TYPE_TEXT, None),
+    ("inverted_actual_buffer", "Actual Buffer (TP ignores buffer)", FIELD_TYPE_CHECK, None),
 ]
 
 ENTRY_EXIT_FIELDS = CLASSIC_ENTRY_EXIT_FIELDS + INVERTED_ENTRY_EXIT_FIELDS
@@ -1441,6 +1677,7 @@ DOJI_ENTRY_EXIT_FIELDS = [
     ("buffer_mode", "Buffer Mode (candle SL)", FIELD_TYPE_DROPDOWN, enum_choices(logic.BufferMode)),
     ("sl_buffer_pct", "SL Buffer %", FIELD_TYPE_TEXT, None),
     ("sl_buffer_flat", "SL Buffer Flat ($)", FIELD_TYPE_TEXT, None),
+    ("actual_buffer", "Actual Buffer (TP ignores buffer)", FIELD_TYPE_CHECK, None),
 ]
 
 RISK_CONTROL_FIELDS = [
@@ -1490,7 +1727,7 @@ HISTORY_COLUMN_DEFS = [
     ("StopLossValue", "SL Buffer", False),
     ("SlFixedDistance", "Fixed SL $", False),
     ("RiskRewardRatio", "RR (first TF)", False),
-    ("TimeframeSettingsJson", "RR / Max SL per TF", False),
+    ("TimeframeSettingsJson", "RR / Max SL / Min SL per TF", False),
     ("SmallWickPct", "Small Wick %", False),
     ("WickSide", "Wick Side", False),
     ("BodyTolerance", "Body Tol", False),
@@ -1642,6 +1879,15 @@ def _timeframe_sort_key(folder: str) -> Tuple[int, str]:
     return (mins if mins is not None else 10 ** 6, folder)
 
 
+def _positive_number(value) -> Optional[float]:
+    """Positive number from text/number, else None (blank, 0, invalid)."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
 def _default_custom_tf_setting(minutes: int) -> logic.TimeframeSetting:
     m = int(minutes)
     if m >= 20:
@@ -1680,11 +1926,13 @@ BACKTEST_FIELDS = [
     ("fixed_risk_usd", "Fixed Risk per Trade ($)", FIELD_TYPE_TEXT, None),
     ("risk_pct_of_equity", "Risk per Trade (% of Equity)", FIELD_TYPE_TEXT, None),
     ("starting_capital", "Starting Capital ($)", FIELD_TYPE_TEXT, None),
+    ("usd_per_price_unit", "USD per Price Unit (per position unit)", FIELD_TYPE_TEXT, None),
     ("equity_floor_usd", "Equity Floor ($) -- halt below this", FIELD_TYPE_TEXT, None),
     ("max_equity_multiple", "Max Equity Multiple (compounding cap)", FIELD_TYPE_TEXT, None),
     ("allow_overlapping_trades", "Allow Overlapping Trades?", FIELD_TYPE_CHECK, None),
     ("commission_per_trade", "Commission per Trade ($)", FIELD_TYPE_TEXT, None),
-    ("slippage_usd", "Slippage ($)", FIELD_TYPE_TEXT, None),
+    ("slippage_usd", "Slippage (price units, per side)", FIELD_TYPE_TEXT, None),
+    ("spread_price_units", "Spread (price units, round turn)", FIELD_TYPE_TEXT, None),
 ]
 
 
@@ -1744,6 +1992,61 @@ FIELD_HELP: Dict[str, str] = {
         "Changing 1→2 only changes trades when that older candle’s close pierces "
         "the hammer low/high — deep-wick hammers often look the same on 1 and 2. "
         "Re-run Backtest after editing; check the run log line for lookback=N."
+    ),
+    "context_mode": (
+        "Standard = the original rule: every prior close stays at/above the signal low (BUY) "
+        "or at/below the signal high (SELL). "
+        "Custom = choose the price (open/high/low/close/HL2/body mid) per side, switch the "
+        "hammer low/high check on or off, and add the chain rule (prices step toward the "
+        "signal candle) with tolerances. Old presets load as Standard."
+    ),
+    **{f"context_{side}_price_source": (
+        f"Custom {side.upper()}: which price of each prior candle the checks use "
+        "(replaces 'close'). HL2 = (high + low) / 2, body mid = (open + close) / 2."
+    ) for side in ("buy", "sell")},
+    "context_buy_hammer_check": (
+        "Custom BUY: every prior candle's chosen price must be at or above the signal "
+        "candle low (Standard's rule, with your price source). Use it alone, with the chain, or both."
+    ),
+    "context_sell_hammer_check": (
+        "Custom SELL: every prior candle's chosen price must be at or below the signal "
+        "candle high. Use it alone, with the chain, or both."
+    ),
+    "context_buy_chain": (
+        "BUY chain: the chosen price should fall step by step toward the signal candle — "
+        "price(-N) ≥ price(-N+1) ≥ … ≥ price(-1). A step that goes UP is a wrong-way step "
+        "(an equal price is fine).\n\n"
+        "Example (N=5, close, wrong-way steps allowed 1, min net move 3):\n"
+        "closes -5..-1 = 4340, 4338, 4339, 4334, 4331\n"
+        "-4→-3 goes up (4338→4339) = 1 wrong-way step ≤ 1 → chain passes\n"
+        "net move 4340 − 4331 = 9 ≥ 3 → passes\n"
+        "With wrong-way steps allowed 0 the same candles fail."
+    ),
+    "context_sell_chain": (
+        "SELL chain: the chosen price should rise step by step toward the signal candle — "
+        "price(-N) ≤ price(-N+1) ≤ … ≤ price(-1). A step that goes DOWN is a wrong-way step "
+        "(an equal price is fine).\n\n"
+        "Example (N=5, close, wrong-way steps allowed 1, min net move 3):\n"
+        "closes -5..-1 = 4331, 4334, 4333, 4338, 4340\n"
+        "-3→-2 goes down (4334→4333) = 1 wrong-way step ≤ 1 → chain passes\n"
+        "net move 4340 − 4331 = 9 ≥ 3 → passes\n"
+        "With wrong-way steps allowed 0 the same candles fail."
+    ),
+    **{f"context_{side}_max_violations": (
+        f"Custom {side.upper()} chain: how many of the N−1 steps may go the wrong way and still pass. "
+        "0 = every step must follow the chain."
+    ) for side in ("buy", "sell")},
+    **{f"context_{side}_last_k_strict": (
+        f"Custom {side.upper()} chain: the last K steps before the signal candle may not go the wrong way "
+        "at all (even if wrong-way steps are allowed earlier). 0 = off. K above N−1 = every step."
+    ) for side in ("buy", "sell")},
+    "context_buy_min_net_move": (
+        "Custom BUY chain: price(-N) − price(-1) must be at least this price distance (not dollars). "
+        "0 = off. Example: -5 close 4340, -1 close 4331 → net move 9."
+    ),
+    "context_sell_min_net_move": (
+        "Custom SELL chain: price(-1) − price(-N) must be at least this price distance (not dollars). "
+        "0 = off. Example: -5 close 4331, -1 close 4340 → net move 9."
     ),
     "context_enable_buy": (
         "Turn BUY setups on. Wick on = classic green hammer. "
@@ -1825,6 +2128,26 @@ FIELD_HELP: Dict[str, str] = {
     "indicators_rsi_apply_filter": (
         "On: block BUY when RSI is at or below the buy level, and block SELL when RSI is at or above the sell level."
     ),
+    "indicators_macd_fast": "Fast EMA length on close. Default 12. Must be smaller than the slow period.",
+    "indicators_macd_slow": "Slow EMA length on close. Default 26. MACD line = fast EMA − slow EMA.",
+    "indicators_macd_signal": "Length of the signal line (average of the MACD line). Default 9.",
+    "indicators_macd_rule": (
+        "Line vs signal: BUY if MACD > signal, SELL if MACD < signal. "
+        "Line vs zero: BUY if MACD > 0, SELL if MACD < 0. "
+        "Signal AND zero: both. "
+        "Crossed recently: BUY only if MACD crossed above signal within the last N candles (SELL: crossed below)."
+    ),
+    "indicators_macd_cross_bars": (
+        "Only for the rule “Crossed signal line recently”: the crossover must be on the signal candle "
+        "or one of the N − 1 candles before it. 1 = crossover on the signal candle itself."
+    ),
+    "indicators_macd_source": (
+        "TradingView: signal line is an EMA of MACD (TradingView MACD). "
+        "MT5: signal line is a simple average of MACD (MT5 built-in MACD). Values differ slightly."
+    ),
+    "indicators_macd_apply_filter": (
+        "On: block trades that fail the chosen MACD rule (backtest + live). Off: MACD is computed and logged only."
+    ),
     "entry_rule": (
         "Classic hammer entry: next candle open/close, or this candle’s close / high / low. "
         "Backtest: a close / high / low price only fills once price trades there "
@@ -1862,7 +2185,28 @@ FIELD_HELP: Dict[str, str] = {
     "inverted_buffer_mode": "Inverted hammer stop-loss buffer type.",
     "inverted_sl_buffer_pct": "Inverted hammer: extra SL room as % (when inverted Buffer Mode is percent-based).",
     "inverted_sl_buffer_flat": "Inverted hammer: extra SL room as a flat $ (when inverted Buffer Mode is flat).",
-    "enable_risk_limit": "On: trades that would risk more than the configured limit are skipped.",
+    "actual_buffer": (
+        "Actual Buffer: the buffer protects the stop but does not stretch the target.\n\n"
+        "Off (normal): Target = Entry + RR × (Entry → SL, buffer included).\n"
+        "On: Target = Entry + RR × (Entry → candle low). The SL still includes the buffer.\n\n"
+        "Example BUY, RR 2: entry 4040, candle low 4000 (40 points), buffer 10 → SL 3990 (50 points).\n"
+        "• Off: target 4040 + 2 × 50 = 4140 (100 points).\n"
+        "• On: target 4040 + 2 × 40 = 4120 (80 points). SL stays 3990, so you risk 50 to make 80.\n\n"
+        "Max SL / Min SL and position size still use the full 50-point SL. "
+        "Only works with Stop Loss Mode 'Signal candle low/high + buffer' (a fixed SL has no buffer)."
+    ),
+    "inverted_actual_buffer": (
+        "Actual Buffer: the buffer protects the stop but does not stretch the target.\n\n"
+        "Off (normal): Target = Entry − RR × (Entry → SL, buffer included).\n"
+        "On: Target = Entry − RR × (Entry → candle high). The SL still includes the buffer.\n\n"
+        "Example SELL, RR 2: entry 4000, candle high 4040 (40 points), buffer 10 → SL 4050 (50 points).\n"
+        "• Off: target 4000 − 2 × 50 = 3900 (100 points).\n"
+        "• On: target 4000 − 2 × 40 = 3920 (80 points). SL stays 4050, so you risk 50 to make 80.\n\n"
+        "Max SL / Min SL and position size still use the full 50-point SL. "
+        "Only works with Stop Loss Mode 'Signal candle low/high + buffer' (a fixed SL has no buffer)."
+    ),
+    "enable_risk_limit": ("On: trades whose stop-loss distance is above the timeframe's Max SL, or below its "
+                          "Min SL (0 = no minimum), are skipped."),
     "reject_zero_or_negative_risk": "On: skip any trade where entry and stop-loss end up on the same side (zero or negative risk).",
     "symbol": "Instrument folder name under the Data Folder to backtest (e.g. EURUSD).",
     "data_root": (
@@ -1890,12 +2234,14 @@ FIELD_HELP: Dict[str, str] = {
     "position_size": "Units/lots per trade when Position Sizing Mode is Fixed Units. Same size on every trade.",
     "fixed_risk_usd": "$ risked per trade when mode is Fixed Risk. Size = this $ / (entry − stop). Does not grow with wins.",
     "risk_pct_of_equity": "% of current equity risked per trade (Percent of Equity mode only). This is the compounding mode.",
+    "usd_per_price_unit": "Dollar P/L for one price-unit move of one position unit. Read this from the broker contract specification; it is 1 only when one unit of price movement is worth $1 per unit.",
     "starting_capital": "Account the equity curve starts from. Used for % of equity sizing and for return % / drawdown.",
     "equity_floor_usd": "Percent of Equity only: stop taking new trades if equity falls to/below this.",
     "max_equity_multiple": "Percent of Equity only: never size off more than this × Starting Capital (stops runaway compounding).",
     "allow_overlapping_trades": "On: a new signal can open a trade while a previous one is still open.",
     "commission_per_trade": "Flat $ commission charged per trade, subtracted from P&L.",
-    "slippage_usd": "Flat $ slippage assumed on entry and exit, subtracted from P&L.",
+    "slippage_usd": "Price movement applied against you on each side of the trade. It is converted to dollars using USD per Price Unit.",
+    "spread_price_units": "Bid/ask spread paid across the round trip, in price units. It is converted to dollars using USD per Price Unit.",
 }
 
 # Hammer with candles: same tooltips as plain hammer fields, per BUY/SELL side.
@@ -2528,6 +2874,7 @@ class PatternContextChart(QWidget):
         self.sl_mode = logic.StopLossMode.CANDLE_EXTREME.value
         self.sl_fixed_distance = 5.0
         self.entry_pullback_pct = 0.0
+        self.actual_buffer = False
         self._context_trade_side = None
         self._overlays = []
         self._lead_candles = []
@@ -2550,7 +2897,8 @@ class PatternContextChart(QWidget):
                  sl_buffer_flat=0.0,
                  sl_mode=logic.StopLossMode.CANDLE_EXTREME.value,
                  sl_fixed_distance=5.0,
-                 entry_pullback_pct=0.0):
+                 entry_pullback_pct=0.0,
+                 actual_buffer=False):
         self.body_pct = body_pct
         self.dominant_pct = dominant_pct
         self.small_pct = small_pct
@@ -2598,6 +2946,7 @@ class PatternContextChart(QWidget):
             self.entry_pullback_pct = max(0.0, min(100.0, float(entry_pullback_pct or 0.0)))
         except (TypeError, ValueError):
             self.entry_pullback_pct = 0.0
+        self.actual_buffer = bool(actual_buffer)
         self.rr_multiple = rr_multiple
         self.max_sl_usd = max_sl_usd
         self.timeframe_label = timeframe_label
@@ -2948,7 +3297,10 @@ class PatternContextChart(QWidget):
                 entry_y = entry_y - shift
             entry_flag = f"ENTRY −{pull_pct:g}% SL" if is_buy else f"ENTRY +{pull_pct:g}% SL"
 
-        reward_y_dist = signal_risk_y * max(self.rr_multiple, 0.1)
+        tp_risk_y = signal_risk_y
+        if self.actual_buffer and sl_mode != logic.StopLossMode.FIXED_FROM_ENTRY.value:
+            tp_risk_y = max(0.0, signal_risk_y - buffer_px)
+        reward_y_dist = tp_risk_y * max(self.rr_multiple, 0.1)
         if is_buy:
             target_y = max(signal_entry_y - reward_y_dist, resistance_y)
         else:
@@ -5305,7 +5657,8 @@ class PresetManagerDialog(QDialog):
                 continue
             tf_lines.append(
                 f"{tf}: RR {cfg.get('rr', '—')} SL {cfg.get('sl', '—')} "
-                f"{'on' if cfg.get('enabled', True) else 'off'}"
+                + (f"min SL {cfg.get('min_sl')} " if _positive_number(cfg.get("min_sl")) else "")
+                + f"{'on' if cfg.get('enabled', True) else 'off'}"
             )
         used = []
         for slot in self._dash._live_desk.slots:
@@ -6469,7 +6822,7 @@ class BacktestDashboard(QMainWindow):
         return box.clickedButton() is exit_btn
 
     def closeEvent(self, event):
-        if not self._confirm_exit():
+        if not getattr(self, "_skip_exit_confirm", False) and not self._confirm_exit():
             event.ignore()
             return
         self._save_session_state(force=True)
@@ -7262,6 +7615,14 @@ class BacktestDashboard(QMainWindow):
         guide_action.triggered.connect(self._show_parameters_guide)
         help_menu.addAction(guide_action)
 
+        license_watch = getattr(QApplication.instance(), "_hammer_license_watch", None)
+        if license_watch is not None:
+            help_menu.addSeparator()
+            logout_action = QAction("Log out…", self)
+            logout_action.setToolTip("End this login and show the login screen. Live trading keeps running.")
+            logout_action.triggered.connect(lambda: license_watch.logout(self))
+            help_menu.addAction(logout_action)
+
         # Keep references so the actions (and their shortcuts) aren't
         # garbage-collected once this method returns.
         self._shortcut_actions = [
@@ -7500,13 +7861,22 @@ class BacktestDashboard(QMainWindow):
             "Hammer with candle 35%: same context, plus entry pullback % toward SL "
             "(TP still from signal entry × RR)."
         )
+        self._context_tip_standard = context_tip
         ctx_tab = self.parameter_tabs.widget(self._param_tab_context)
         if isinstance(ctx_tab, QScrollArea):
             inner = ctx_tab.widget()
             if inner is not None and inner.layout() is not None:
-                inner.layout().addWidget(
-                    self._make_info_icon(context_tip, label="How Context works")
-                )
+                lay = inner.layout()
+                self._context_info = self._make_info_icon(context_tip, label="How Context works")
+                lay.addWidget(self._context_info)
+                self._context_custom_box = self._make_context_custom_box(defaults_context)
+                if isinstance(lay, QGridLayout):
+                    for r in range(lay.rowCount()):
+                        lay.setRowStretch(r, 0)
+                    lay.addWidget(self._context_custom_box, lay.rowCount(), 0, 1, lay.columnCount() or 1)
+                    lay.setRowStretch(lay.rowCount(), 1)
+                else:
+                    lay.addWidget(self._context_custom_box)
         self._param_tab_hammer_direction = tabs.count()
         tabs.addTab(self._make_field_tab(
             DIRECTION_FIELDS,
@@ -7560,6 +7930,7 @@ class BacktestDashboard(QMainWindow):
         QTimer.singleShot(0, self._wire_symmetric_tolerance_fields)
         QTimer.singleShot(0, self._wire_wick_requirement_fields)
         QTimer.singleShot(0, self._wire_sl_mode_fields)
+        QTimer.singleShot(0, self._wire_context_mode_fields)
         # Scroll wrapper keeps the panel resizable below its natural width
         # (the wide tab bar otherwise locks the dock divider in place).
         scroll = QScrollArea()
@@ -7998,6 +8369,89 @@ class BacktestDashboard(QMainWindow):
                     wick_bits.append("SELL: body only — Entry Rule shows Signal candle …")
                 self._set_info_tip(self._entry_exit_hint, " ".join(wick_bits))
 
+    def _make_context_custom_box(self, defaults_context) -> QWidget:
+        """Context tab → Custom: BUY and SELL settings side by side (shown only in Custom mode)."""
+        box = QWidget()
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(0, 8, 0, 0)
+        lay.setSpacing(14)
+        for side, title in (("buy", "Custom — BUY (price falls into the signal)"),
+                            ("sell", "Custom — SELL (price rises into the signal)")):
+            group = QGroupBox(title)
+            grid = QGridLayout(group)
+            grid.setContentsMargins(12, 16, 12, 12)
+            grid.setHorizontalSpacing(16)
+            grid.setVerticalSpacing(10)
+            self._add_fields_to_grid(
+                grid, CONTEXT_CUSTOM_SIDE_FIELDS[side], defaults_context, live_preview=True, columns_per_row=1,
+            )
+            lay.addWidget(group, 1)
+        return box
+
+    def _context_mode_is_custom(self) -> bool:
+        return self._read_ui_field("context_mode", "standard", FIELD_TYPE_DROPDOWN) == "custom"
+
+    def _wire_context_mode_fields(self):
+        """Custom settings only in Custom mode; chain tolerances only with that side's chain on."""
+        if not getattr(self, "_context_mode_wired", False):
+            self._context_mode_wired = True
+            names = list(hammer_context_logic.custom.PRESET_FIELDS) + ["context_lookback_candles"]
+            for name in names:
+                w = self.field_widgets.get(name)
+                if isinstance(w, QComboBox):
+                    w.currentTextChanged.connect(lambda _t: self._refresh_context_mode_fields())
+                elif isinstance(w, QCheckBox):
+                    w.stateChanged.connect(lambda _s: self._refresh_context_mode_fields())
+                elif isinstance(w, QLineEdit):
+                    w.textChanged.connect(lambda _t: self._refresh_context_mode_fields())
+        self._refresh_context_mode_fields()
+
+    def _refresh_context_mode_fields(self):
+        custom_on = self._context_mode_is_custom()
+        box = getattr(self, "_context_custom_box", None)
+        if box is not None and _qt_widget_valid(box):
+            box.setVisible(custom_on)
+        for side in ("buy", "sell"):
+            chain_on = bool(self._read_ui_field(f"context_{side}_chain", False, FIELD_TYPE_CHECK))
+            for part in CONTEXT_CUSTOM_CHAIN_TOLERANCE:
+                for store in (self.field_widgets, self.field_labels):
+                    w = store.get(f"context_{side}_{part}")
+                    if w is not None and _qt_widget_valid(w):
+                        w.setEnabled(chain_on)
+        info = getattr(self, "_context_info", None)
+        btn = getattr(info, "_info_button", None) if info is not None else None
+        if btn is not None and _qt_widget_valid(btn):
+            btn.setToolTip(self._context_info_text())
+
+    def _context_info_text(self) -> str:
+        """'How Context works' for the active mode."""
+        base = getattr(self, "_context_tip_standard", "")
+        if not self._context_mode_is_custom():
+            return "Active mode: STANDARD\n" + base
+        try:
+            cfg = self._build_hammer_context_strategy_config()
+            buy = hammer_context_logic.custom.describe_side(cfg, True)
+            sell = hammer_context_logic.custom.describe_side(cfg, False)
+        except Exception:
+            buy = sell = "(fix the red fields to see the rule)"
+        return (
+            "Active mode: CUSTOM — prior candles -N … -1 (N = Prior candles to check)\n"
+            f"• BUY now: {buy}\n"
+            f"• SELL now: {sell}\n\n"
+            "Price source replaces 'close' in every check for that side.\n"
+            "Hammer low/high check: every chosen price ≥ signal low (BUY) / ≤ signal high (SELL).\n"
+            "Chain: BUY prices fall step by step toward the signal (lower and lower); SELL prices "
+            "rise (higher and higher). Equal is fine; a wrong-way step is a violation.\n"
+            "  wrong-way steps allowed = violations that still pass (0 = strict)\n"
+            "  last K strict = the last K steps may not go the wrong way\n"
+            "  min net move = BUY price(-N) − price(-1) / SELL price(-1) − price(-N) ≥ this price distance\n\n"
+            "Example BUY, N=5, close, 1 wrong-way step allowed, min net move 3:\n"
+            "  closes 4340, 4338, 4339, 4334, 4331 → one wrong-way step (4338→4339) ≤ 1, "
+            "net move 9 ≥ 3 → PASS. With 0 allowed → FAIL.\n"
+            "N = 0: no prior-candle check (same as Standard). Rejected signals are listed in "
+            "ignored_signals with the numbers."
+        )
+
     def _wire_sl_mode_fields(self):
         """Enable buffer fields for candle SL; fixed distance for fixed-from-entry SL."""
         if getattr(self, "_sl_mode_wired", False):
@@ -8057,11 +8511,12 @@ class BacktestDashboard(QMainWindow):
         if side == "classic":
             mode_name = "sl_mode"
             fixed_name = "sl_fixed_distance"
-            buffer_names = ("buffer_mode", "sl_buffer_pct", "sl_buffer_flat")
+            buffer_names = ("buffer_mode", "sl_buffer_pct", "sl_buffer_flat", "actual_buffer")
         else:
             mode_name = "inverted_sl_mode"
             fixed_name = "inverted_sl_fixed_distance"
-            buffer_names = ("inverted_buffer_mode", "inverted_sl_buffer_pct", "inverted_sl_buffer_flat")
+            buffer_names = ("inverted_buffer_mode", "inverted_sl_buffer_pct", "inverted_sl_buffer_flat",
+                            "inverted_actual_buffer")
         fixed_on = self._sl_mode_is_fixed(mode_name)
         for name in buffer_names:
             widget = self.field_widgets.get(name)
@@ -8252,7 +8707,16 @@ class BacktestDashboard(QMainWindow):
                 widget.setToolTip(help_text)
                 if live_preview:
                     widget.stateChanged.connect(self._redraw_candle_preview)
-                grid.addWidget(widget, row, col_base + 1)
+                if name in INFO_ICON_FIELD_NAMES:
+                    holder = QWidget()
+                    hold_lay = QHBoxLayout(holder)
+                    hold_lay.setContentsMargins(0, 0, 0, 0)
+                    hold_lay.setSpacing(6)
+                    hold_lay.addWidget(widget)
+                    hold_lay.addWidget(self._make_info_icon(help_text))
+                    grid.addWidget(holder, row, col_base + 1)
+                else:
+                    grid.addWidget(widget, row, col_base + 1)
             elif ftype == FIELD_TYPE_DROPDOWN:
                 widget = QComboBox()
                 _populate_enum_combo(widget, choices, default_val)
@@ -8815,8 +9279,8 @@ class BacktestDashboard(QMainWindow):
         return scroll
 
     def _build_standard_timeframe_table(self) -> QTableWidget:
-        table = QTableWidget(len(TIMEFRAME_LABELS), 4)
-        table.setHorizontalHeaderLabels(["Include", "Timeframe", "RR Multiple", "Max SL ($)"])
+        table = QTableWidget(len(TIMEFRAME_LABELS), 5)
+        table.setHorizontalHeaderLabels(["Include", "Timeframe", "RR Multiple", "Max SL ($)", "Min SL ($)"])
         table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         table.verticalHeader().setVisible(False)
         table.setAlternatingRowColors(True)
@@ -8856,18 +9320,20 @@ class BacktestDashboard(QMainWindow):
             sl_edit.setAlignment(Qt.AlignCenter)
             sl_edit.setToolTip(f"Maximum $ stop-loss distance allowed on {tf}; wider signals are skipped.")
             sl_edit.textChanged.connect(self._redraw_candle_preview)
+            min_edit = self._min_sl_edit(tf, defaults[tf].min_sl_usd)
 
             table.setCellWidget(i, 2, rr_edit)
             table.setCellWidget(i, 3, sl_edit)
-            self.timeframe_widgets[tf] = {"rr": rr_edit, "sl": sl_edit}
-            self._attach_timeframe_checks(tf, folder, rr_edit, sl_edit)
+            table.setCellWidget(i, 4, min_edit)
+            self.timeframe_widgets[tf] = {"rr": rr_edit, "sl": sl_edit, "min_sl": min_edit}
+            self._attach_timeframe_checks(tf, folder, rr_edit, sl_edit, min_edit)
 
         table.setMinimumHeight(340)
         return table
 
     def _build_custom_timeframe_table(self) -> QTableWidget:
-        table = QTableWidget(0, 4)
-        table.setHorizontalHeaderLabels(["Include", "Timeframe", "RR Multiple", "Max SL ($)"])
+        table = QTableWidget(0, 5)
+        table.setHorizontalHeaderLabels(["Include", "Timeframe", "RR Multiple", "Max SL ($)", "Min SL ($)"])
         table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         table.verticalHeader().setVisible(False)
         table.setAlternatingRowColors(True)
@@ -8885,6 +9351,7 @@ class BacktestDashboard(QMainWindow):
         checked: bool = True,
         rr: Optional[float] = None,
         sl: Optional[float] = None,
+        min_sl: Optional[float] = None,
     ) -> None:
         from candle_resample import folder_for_minutes, logic_label_for_minutes
 
@@ -8933,16 +9400,43 @@ class BacktestDashboard(QMainWindow):
         sl_edit.setAlignment(Qt.AlignCenter)
         sl_edit.setToolTip(f"Maximum $ stop-loss for custom {label}.")
         sl_edit.textChanged.connect(self._redraw_candle_preview)
+        min_edit = self._min_sl_edit(label, defaults.min_sl_usd if min_sl is None else float(min_sl))
 
         table.setCellWidget(row, 2, rr_edit)
         table.setCellWidget(row, 3, sl_edit)
-        self.custom_timeframe_widgets[label] = {"rr": rr_edit, "sl": sl_edit}
-        self._attach_timeframe_checks(label, folder, rr_edit, sl_edit)
+        table.setCellWidget(row, 4, min_edit)
+        self.custom_timeframe_widgets[label] = {"rr": rr_edit, "sl": sl_edit, "min_sl": min_edit}
+        self._attach_timeframe_checks(label, folder, rr_edit, sl_edit, min_edit)
 
-    def _attach_timeframe_checks(self, tf: str, folder: str, rr_edit: QLineEdit, sl_edit: QLineEdit) -> None:
+    def _min_sl_edit(self, tf: str, value: float) -> QLineEdit:
+        edit = QLineEdit(f"{float(value or 0.0):g}")
+        edit.setObjectName("tableNumberInput")
+        edit.setAlignment(Qt.AlignCenter)
+        edit.setToolTip(
+            f"Minimum $ stop-loss distance on {tf}; tighter signals are skipped. "
+            "0 = no minimum. Uses the Enable Risk Limit switch, like Max SL."
+        )
+        return edit
+
+    def _attach_timeframe_checks(self, tf: str, folder: str, rr_edit: QLineEdit, sl_edit: QLineEdit,
+                                 min_edit: Optional[QLineEdit] = None) -> None:
         check = lambda text: field_checks.number_problem(text, positive=True)  # noqa: E731
         self._attach_field_check(rr_edit, check, label=f"{tf} RR Multiple", folder=folder)
         self._attach_field_check(sl_edit, check, label=f"{tf} Max SL ($)", folder=folder)
+        if min_edit is not None:
+            def min_check(text: str) -> str:
+                problem = field_checks.number_problem(text)
+                if problem:
+                    return problem
+                try:
+                    if float(text) > float(sl_edit.text()):
+                        return "Min SL is above Max SL — every signal on this timeframe would be skipped."
+                except ValueError:
+                    pass
+                return ""
+
+            self._attach_field_check(min_edit, min_check, label=f"{tf} Min SL ($)", folder=folder)
+            sl_edit.textChanged.connect(lambda _t, w=min_edit: self._show_field_check(w, live=True))
 
     def _add_custom_timeframe_row(self):
         mins = int(self.custom_tf_add_spin.value()) if hasattr(self, "custom_tf_add_spin") else 0
@@ -8988,7 +9482,7 @@ class BacktestDashboard(QMainWindow):
         """RR/SL for every Standard + Custom row currently on the Timeframes tab."""
         out: Dict[str, logic.TimeframeSetting] = {
             tf: logic.TimeframeSetting(
-                rr_multiple=s.rr_multiple, max_sl_usd=s.max_sl_usd,
+                rr_multiple=s.rr_multiple, max_sl_usd=s.max_sl_usd, min_sl_usd=s.min_sl_usd,
             )
             for tf, s in logic.DEFAULT_TIMEFRAME_SETTINGS.items()
         }
@@ -9003,7 +9497,11 @@ class BacktestDashboard(QMainWindow):
                         rr, sl = defaults_tf.rr_multiple, defaults_tf.max_sl_usd
                     else:
                         rr, sl = 2.0, 12.0
-                out[tf] = logic.TimeframeSetting(rr_multiple=rr, max_sl_usd=sl)
+                try:
+                    min_sl = max(0.0, float(tw["min_sl"].text()))
+                except (ValueError, AttributeError, KeyError, TypeError):
+                    min_sl = 0.0
+                out[tf] = logic.TimeframeSetting(rr_multiple=rr, max_sl_usd=sl, min_sl_usd=min_sl)
         return out
 
     # ------------------------------------------------------------------
@@ -9537,8 +10035,11 @@ class BacktestDashboard(QMainWindow):
                 if pull > 0 else ""
             )
             self._set_tolerance_hint(
-                f"{pattern_label} — preview {trade_side}. Prior {n} candle(s) must respect hammer "
-                f"{'low' if is_buy else 'high'}. BUY/SELL each have own Body/Wicks rows.{pull_note} {det}"
+                f"{pattern_label} — preview {trade_side}. "
+                + (f"Context CUSTOM: {hammer_context_logic.custom.describe_side(cfg, is_buy)}. "
+                   if hammer_context_logic.custom.is_custom(cfg)
+                   else f"Prior {n} candle(s) must respect hammer {'low' if is_buy else 'high'}. ")
+                + f"BUY/SELL each have own Body/Wicks rows.{pull_note} {det}"
             )
 
         self._update_preview_summary_label(
@@ -9773,6 +10274,7 @@ class BacktestDashboard(QMainWindow):
                     "sl_buffer_pct": cfg.inverted_sl_buffer_pct,
                     "sl_buffer_flat": cfg.inverted_sl_buffer_flat,
                     "entry_pullback_pct": float(getattr(cfg, "entry_pullback_pct", 0.0) or 0.0),
+                    "actual_buffer": bool(cfg.inverted_actual_buffer),
                 }
             return {
                 "entry_rule": cfg.entry_rule,
@@ -9783,6 +10285,7 @@ class BacktestDashboard(QMainWindow):
                 "sl_buffer_pct": cfg.sl_buffer_pct,
                 "sl_buffer_flat": cfg.sl_buffer_flat,
                 "entry_pullback_pct": float(getattr(cfg, "entry_pullback_pct", 0.0) or 0.0),
+                "actual_buffer": bool(cfg.actual_buffer),
             }
         use_inverted = (not is_doji) and str(hammer_variant).upper() == "INVERTED"
         defaults = logic.StrategyConfig()
@@ -9808,6 +10311,9 @@ class BacktestDashboard(QMainWindow):
             flat = self._read_ui_field(
                 "inverted_sl_buffer_flat", defaults.inverted_sl_buffer_flat, FIELD_TYPE_TEXT,
             )
+            actual = self._read_ui_field(
+                "inverted_actual_buffer", defaults.inverted_actual_buffer, FIELD_TYPE_CHECK,
+            )
         else:
             rule = self._read_ui_field("entry_rule", defaults.entry_rule, FIELD_TYPE_DROPDOWN)
             offset = self._read_ui_field("entry_offset", defaults.entry_offset, FIELD_TYPE_TEXT)
@@ -9816,6 +10322,7 @@ class BacktestDashboard(QMainWindow):
             buf = self._read_ui_field("buffer_mode", defaults.buffer_mode, FIELD_TYPE_DROPDOWN)
             pct = self._read_ui_field("sl_buffer_pct", defaults.sl_buffer_pct, FIELD_TYPE_TEXT)
             flat = self._read_ui_field("sl_buffer_flat", defaults.sl_buffer_flat, FIELD_TYPE_TEXT)
+            actual = self._read_ui_field("actual_buffer", defaults.actual_buffer, FIELD_TYPE_CHECK)
         sl_mode_val = sl_mode.value if isinstance(sl_mode, logic.StopLossMode) else str(sl_mode)
         return {
             "entry_rule": rule.value if hasattr(rule, "value") else rule,
@@ -9826,6 +10333,7 @@ class BacktestDashboard(QMainWindow):
             "sl_buffer_pct": float(pct or 0.0),
             "sl_buffer_flat": float(flat or 0.0),
             "entry_pullback_pct": 0.0,
+            "actual_buffer": bool(actual),
         }
 
     def _update_context_charts(
@@ -10065,7 +10573,7 @@ class BacktestDashboard(QMainWindow):
         outer.addWidget(self._make_info_icon(
             "Add indicators from the dropdown (required — adding alone enables them), tune parameters, "
             "and keep “Apply trade filter (backtest + live)” checked to block trades that fail "
-            "SuperTrend / VWAP / Rolling VWAP / RSI on the same timeframe as live trading. "
+            "SuperTrend / VWAP / Rolling VWAP / RSI / MACD on the same timeframe as live trading. "
             "Stop and Start live after changes.",
             label="How Indicators works",
         ))
@@ -10078,7 +10586,7 @@ class BacktestDashboard(QMainWindow):
         open_code_btn = QPushButton("Open filter logic file")
         open_code_btn.setObjectName("secondaryButton")
         open_code_btn.setToolTip(
-            f"Opens {INDICATOR_FILTER_LOGIC_FILE} in your editor — edit _supertrend_passes / _vwap_passes / _rolling_vwap_passes / _rsi_passes to change behavior."
+            f"Opens {INDICATOR_FILTER_LOGIC_FILE} in your editor — edit _supertrend_passes / _vwap_passes / _rolling_vwap_passes / _rsi_passes / _macd_passes to change behavior."
         )
         open_code_btn.clicked.connect(self._open_indicator_filter_logic_file)
         logic_row.addWidget(rules_btn)
@@ -11978,7 +12486,7 @@ class BacktestDashboard(QMainWindow):
         if not enabled:
             lines.append(
                 "⚠ No indicators added (Parameters → Indicators → Add). "
-                "SuperTrend / VWAP / Rolling VWAP / RSI will NOT block trades until you add them and restart live."
+                "SuperTrend / VWAP / Rolling VWAP / RSI / MACD will NOT block trades until you add them and restart live."
             )
             return lines
         if stack.supertrend.enabled:
@@ -12002,6 +12510,14 @@ class BacktestDashboard(QMainWindow):
                 f"RSI({stack.rsi.period}) filter {filt} "
                 f"(BUY if > {stack.rsi.buy_above:g}, SELL if < {stack.rsi.sell_below:g}) "
                 "on live timeframe only."
+            )
+        if stack.macd.enabled:
+            m = stack.macd
+            filt = "ON" if m.apply_trade_filter else "OFF — will NOT block trades"
+            cross = f" within {m.cross_within_bars} candle(s)" if m.rule == macd_ind.RULE_CROSS else ""
+            lines.append(
+                f"MACD({m.fast_period},{m.slow_period},{m.signal_period}) filter {filt} "
+                f"(rule: {m.rule}{cross}; {m.source}) on live timeframe only."
             )
         if len(enabled) >= 2:
             lines.append(f"Combine mode: {stack.combine_mode.value}")
@@ -12180,6 +12696,9 @@ class BacktestDashboard(QMainWindow):
                     if n <= 0
                     else f"{n} prior close(s) not above hammer high"
                 )
+                if hammer_context_logic.custom.is_custom(cfg):
+                    buy_ctx = hammer_context_logic.custom.describe_side(cfg, True)
+                    sell_ctx = hammer_context_logic.custom.describe_side(cfg, False)
                 if getattr(cfg, "enable_buy", True):
                     if getattr(cfg, "buy_require_wick", True):
                         buy_shape = "classic green hammer"
@@ -14607,8 +15126,8 @@ class BacktestDashboard(QMainWindow):
             '30m often has more skips than 1h because signals are denser while a trade is still open.'
             '<br><b>By Session</b>: Asian 00:00–07:59 · London 08:00–15:59 · US 16:00–23:59 '
             f'({sessions.BROKER_TIME_LABEL} or IST — Timeframes tab). Filter sessions / IST window there. '
-            'Session <b>Net PnL / wins / losses</b> sum to Overall; session Max DD and Return % are '
-            '<b>as if that session alone</b> (not additive across sessions).'
+            'Breakdown <b>Net PnL / wins / losses</b> sum to Overall. Account-only fields '
+            '(starting/ending capital, return, drawdown) appear only for Overall and separate market accounts.'
             + RESULTS_MAX_SL_NOTE
         )
         self.results_color_legend.setTextFormat(Qt.RichText)
@@ -14836,7 +15355,11 @@ class BacktestDashboard(QMainWindow):
             "Columns… lists every setting, every metric (worst / bias / best) and every\n"
             "strategy parameter; tick, untick and reorder them (or drag a header).\n"
             "Notes and Name are editable: double-click the cell, type, press Enter.\n"
-            "Double-click any other cell to open that run’s output folder.",
+            "Double-click any other cell to open that run’s output folder.\n"
+            "Re-run selected: loads that run’s exact settings onto the tabs and runs it again.\n"
+            "If every result matches, the run gets its files (output + plots) back.\n"
+            "Free disk space…: deletes run folders but keeps History (metrics + settings);\n"
+            "Re-run rebuilds any of them later.",
             label="How History works",
         )
         history_layout.addWidget(history_hint)
@@ -14902,8 +15425,23 @@ class BacktestDashboard(QMainWindow):
         export_history_btn = QPushButton("Export to Excel")
         export_history_btn.setObjectName("secondaryButton")
         export_history_btn.clicked.connect(self._export_run_history_to_excel)
+        rerun_history_btn = QPushButton("Re-run selected")
+        rerun_history_btn.setToolTip(
+            "Load the selected run’s exact settings and run it again — rebuilds its output and "
+            "plots folders (History keeps the same Strategy ID when the results match)."
+        )
+        rerun_history_btn.clicked.connect(self._rerun_history_run)
+        free_space_btn = QPushButton("Free disk space…")
+        free_space_btn.setObjectName("secondaryButton")
+        free_space_btn.setToolTip(
+            "Delete run folders (output + plots). History rows, metrics and settings stay — "
+            "Re-run selected brings any run back."
+        )
+        free_space_btn.clicked.connect(self._free_history_disk_space)
         history_button_row.addWidget(refresh_history_btn)
         history_button_row.addWidget(export_history_btn)
+        history_button_row.addWidget(rerun_history_btn)
+        history_button_row.addWidget(free_space_btn)
         history_button_row.addStretch()
         history_layout.addLayout(history_button_row)
 
@@ -15090,6 +15628,7 @@ class BacktestDashboard(QMainWindow):
     _POSITIVE_FIELDS = (
         "max_forward_candles", "starting_capital", "indicators_rsi_period",
         "indicators_st_atr_period", "indicators_st_multiplier", "indicators_rolling_vwap_period",
+        "indicators_macd_fast", "indicators_macd_slow", "indicators_macd_signal", "indicators_macd_cross_bars",
     )
 
     def _field_value_check(self, name: str, sources: List[Any]):
@@ -15137,7 +15676,7 @@ class BacktestDashboard(QMainWindow):
         out = [w for w in self.field_widgets.values() if isinstance(w, QLineEdit)]
         for store in (getattr(self, "timeframe_widgets", {}), getattr(self, "custom_timeframe_widgets", {})):
             for tw in store.values():
-                out += [tw[k] for k in ("rr", "sl") if isinstance(tw.get(k), QLineEdit)]
+                out += [tw[k] for k in ("rr", "sl", "min_sl") if isinstance(tw.get(k), QLineEdit)]
         out += [getattr(self, a) for a in ("ist_time_start_edit", "ist_time_end_edit")
                 if isinstance(getattr(self, a, None), QLineEdit)]
         return [w for w in out if _qt_widget_valid(w) and getattr(w, "_value_check", None)]
@@ -15425,6 +15964,11 @@ class BacktestDashboard(QMainWindow):
         from indicators.rolling_vwap import coerce_rolling_period
         from indicators.rsi import coerce_rsi_level, coerce_rsi_period
 
+        def _choice(name, choices, default):
+            w = self.field_widgets.get(name)
+            text = w.currentText() if isinstance(w, QComboBox) else default
+            return macd_ind.coerce_choice(text, choices, default)
+
         combine_raw = "ALL"
         w = self.field_widgets.get("indicators_combine_mode")
         if isinstance(w, QComboBox):
@@ -15453,6 +15997,17 @@ class BacktestDashboard(QMainWindow):
                 buy_above=coerce_rsi_level(_txt("indicators_rsi_buy_above", 50.0), 50.0),
                 sell_below=coerce_rsi_level(_txt("indicators_rsi_sell_below", 60.0), 60.0),
                 apply_trade_filter=_chk("indicators_rsi_apply_filter", True),
+            ),
+            macd=MACDConfig(
+                enabled="macd" in self.added_indicator_ids,
+                fast_period=macd_ind.coerce_macd_period(_txt("indicators_macd_fast", 12), macd_ind.DEFAULT_FAST),
+                slow_period=macd_ind.coerce_macd_period(_txt("indicators_macd_slow", 26), macd_ind.DEFAULT_SLOW),
+                signal_period=macd_ind.coerce_macd_period(
+                    _txt("indicators_macd_signal", 9), macd_ind.DEFAULT_SIGNAL),
+                rule=_choice("indicators_macd_rule", macd_ind.RULE_CHOICES, macd_ind.RULE_SIGNAL),
+                cross_within_bars=macd_ind.coerce_cross_bars(_txt("indicators_macd_cross_bars", 3)),
+                source=_choice("indicators_macd_source", macd_ind.SOURCE_CHOICES, macd_ind.SOURCE_TRADINGVIEW),
+                apply_trade_filter=_chk("indicators_macd_apply_filter", True),
             ),
         )
 
@@ -15516,7 +16071,7 @@ class BacktestDashboard(QMainWindow):
         for name, _, ftype, _ in BUY_MIN_WICK_FIELDS + SELL_MIN_WICK_FIELDS:
             kwargs[name] = self._read_ui_field(name, getattr(defaults, name), ftype)
 
-        for name, _, ftype, _ in CONTEXT_PATTERN_FIELDS:
+        for name, _, ftype, _ in CONTEXT_PATTERN_FIELDS + CONTEXT_CUSTOM_FIELDS:
             attr = CONTEXT_UI_ATTR_OVERRIDES.get(name, name)
             default_val = getattr(defaults, attr)
             kwargs[attr] = self._read_ui_field(name, default_val, ftype)
@@ -15780,6 +16335,14 @@ class BacktestDashboard(QMainWindow):
         except Exception as e:
             print(f"[params] could not build run summary: {e}")
             self._pending_run_summary = []
+        try:
+            snap = self._collect_preset_snapshot()
+            acc_combo = getattr(self, "data_account_combo", None)
+            snap["data_account"] = acc_combo.currentText() if acc_combo is not None else ""
+            self._pending_preset_json = json.dumps(snap, default=str)
+        except Exception as e:
+            print(f"[params] could not snapshot settings for History re-run: {e}")
+            self._pending_preset_json = None
 
         combo = getattr(self, "data_account_combo", None)
         manifest_extra = {
@@ -15940,20 +16503,45 @@ class BacktestDashboard(QMainWindow):
         if backtest_config is None:
             return "Not saved to history.", "Could not identify this run's parameters -- not saved to history."
 
+        preset_json = getattr(self, "_pending_preset_json", None) or None
+        self._pending_preset_json = None
+        target = getattr(self, "_rerun_target", None)
+        self._rerun_target = None
+        rerun_sid = None
+        if target is not None:
+            try:
+                if _param_hash_match(backtest_config, target[1]) is not None:
+                    rerun_sid = target[0]
+            except Exception:
+                rerun_sid = None
+        if rerun_sid is not None:
+            try:
+                self.run_db.fill_preset_json(rerun_sid, preset_json)
+                result = self._reattach_history_files(rerun_sid, tables, output_dir, plots_dir, True)
+            except Exception as e:
+                result = ("History save failed.", f"Could not update run #{rerun_sid}: {e}")
+            self._refresh_run_history_table()
+            return result
         try:
             strategy_id, was_duplicate, existing = self.run_db.save_run(
                 backtest_config, tables, output_dir, plots_dir,
                 params_rows=getattr(self, "_run_parameter_rows_shown", None) or None,
+                preset_json=preset_json,
             )
         except Exception as e:
             return "History save failed.", f"Could not save to run history: {e}"
 
-        self._refresh_run_history_table()
-
         if was_duplicate:
-            detail = (f"Identical parameters already saved as StrategyID #{existing['run_id']} "
-                      f"({existing['run_timestamp']}) -- not duplicated.")
-            return f"Matches StrategyID #{existing['run_id']} -- not duplicated.", detail
+            sid = existing["run_id"]
+            try:
+                result = self._reattach_history_files(sid, tables, output_dir, plots_dir, False)
+            except Exception as e:
+                result = (f"Matches StrategyID #{sid} -- not duplicated.",
+                          f"Identical parameters already saved as StrategyID #{sid}; "
+                          f"could not compare results: {e}")
+            self._refresh_run_history_table()
+            return result
+        self._refresh_run_history_table()
         return f"Saved as StrategyID #{strategy_id}.", f"Saved to run history as StrategyID #{strategy_id}."
 
     # ------------------------------------------------------------------
@@ -16022,13 +16610,15 @@ class BacktestDashboard(QMainWindow):
         parts = []
         for tf, st in data.items():
             if isinstance(st, dict):
-                rr, sl = st.get("rr_multiple"), st.get("max_sl_usd")
+                rr, sl, min_sl = st.get("rr_multiple"), st.get("max_sl_usd"), st.get("min_sl_usd")
             else:
                 m_rr = re.search(r"rr_multiple=([-\d.]+)", str(st))
                 m_sl = re.search(r"max_sl_usd=([-\d.]+)", str(st))
+                m_min = re.search(r"min_sl_usd=([-\d.]+)", str(st))
                 rr = m_rr.group(1) if m_rr else "?"
                 sl = m_sl.group(1) if m_sl else "?"
-            parts.append(f"{tf} RR {rr} / SL {sl}")
+                min_sl = m_min.group(1) if m_min else None
+            parts.append(f"{tf} RR {rr} / SL {sl}" + (f" (min {min_sl})" if _positive_number(min_sl) else ""))
         return "; ".join(parts)
 
     def _history_sort_value(self, key: str, row: dict):
@@ -16050,6 +16640,10 @@ class BacktestDashboard(QMainWindow):
             return results_views.format_history_metric(metric, val)
         if key == "TimeframeSettingsJson":
             return self._history_tf_settings_text(val)
+        if key == "OutputDir":
+            if val and os.path.isdir(str(val)):
+                return str(val)
+            return f"(files cleared — Re-run to restore) {val or ''}".strip()
         if key == "MarketData":
             return str(val or "spot")
         if key == "AllowOverlappingTrades":
@@ -16307,7 +16901,378 @@ class BacktestDashboard(QMainWindow):
             return
         if item.data(_HistoryItem.KEY_ROLE) in RunDatabase.HISTORY_EDITABLE_COLUMNS:
             return
-        self._open_folder(item.data(Qt.UserRole))
+        path = item.data(Qt.UserRole)
+        if path and not os.path.isdir(path):
+            QMessageBox.information(
+                self, "Files cleared",
+                f"Run #{item.data(_HistoryItem.SID_ROLE)}'s files are no longer on disk:\n{path}\n\n"
+                "Select the run and press Re-run selected to rebuild them.",
+            )
+            return
+        self._open_folder(path)
+
+    # ------------------------------------------------------------------
+    # Results -> History: re-run a saved run / free disk space
+    # ------------------------------------------------------------------
+    def _selected_history_row(self) -> Optional[dict]:
+        table = getattr(self, "history_table", None)
+        if table is None:
+            return None
+        row = table.currentRow()
+        item = table.item(row, 0) if row >= 0 else None
+        sid = item.data(_HistoryItem.SID_ROLE) if item is not None else None
+        if sid is None:
+            return None
+        return next((r for r in self._history_rows_all if r.get("StrategyID") == sid), None)
+
+    def _history_run_snapshot(self, r: dict) -> Tuple[Optional[dict], str]:
+        """(settings snapshot, source) of a History run: the screen saved at Run ("saved"), or
+        rebuilt from its parameter list + RR/SL map for runs saved before that ("rebuilt")."""
+        raw = r.get("PresetJson")
+        if raw:
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                data = None
+            if isinstance(data, dict):
+                return data, "saved"
+        params = {p.get("key"): str(p.get("value", "")) for p in results_views.rows_from_json(r.get("ParamsJson"))}
+        if not params.get("Run|Strategy"):
+            return None, ""
+        snap = self._collect_preset_snapshot()
+        snap["pattern"] = params["Run|Strategy"]
+        fields, run_settings = snap["fields"], snap.get("backtest") or {}
+
+        def put(name, value):
+            fields[name] = value
+            if name in run_settings:
+                run_settings[name] = value
+
+        for key, value in params.items():
+            if key.startswith("field|"):
+                put(key[len("field|"):], value)
+        for name, off in (("actual_buffer", False), ("inverted_actual_buffer", False),
+                          ("context_mode", "standard")):
+            if f"field|{name}" not in params:
+                put(name, off)
+        for name, key in (("symbol", "Run|Symbol"), ("market_data", "Run|Market data"),
+                          ("data_root", "Run|Data folder")):
+            if key in params:
+                put(name, params[key])
+        for name, key in (("start_date", "Run|Start date"), ("end_date", "Run|End date")):
+            value = params.get(key, "")
+            put(name, "" if value.startswith("(") else value.replace("(included)", "").strip())
+
+        tested = [t.strip() for t in params.get("Run|Timeframes tested", "").split(",") if t.strip()]
+        try:
+            tf_map = json.loads(r.get("TimeframeSettingsJson") or "{}") or {}
+        except ValueError:
+            tf_map = {}
+
+        def tf_values(label, folder, current):
+            saved = tf_map.get(label) or {}
+            out = dict(current)
+            for k, attr in (("rr", "rr_multiple"), ("sl", "max_sl_usd"), ("min_sl", "min_sl_usd")):
+                value = params.get(f"tf|{folder}|{k}")
+                if value is None and saved.get(attr) is not None:
+                    value = f"{float(saved[attr]):g}"
+                if value is None and k == "min_sl":
+                    value = "0"
+                if value is not None:
+                    out[k] = value
+            out["enabled"] = folder in tested
+            return out
+
+        standard = set(TIMEFRAME_TO_FOLDER.values())
+        for label, cur in list(snap["timeframes"].items()):
+            snap["timeframes"][label] = tf_values(label, _folder_for_logic_label(label), cur)
+        custom: Dict[str, dict] = {}
+        for label, cur in snap["custom_timeframes"].items():
+            folder = cur.get("folder") or _folder_for_logic_label(label)
+            custom[label] = dict(tf_values(label, folder, cur), folder=folder)
+        for label in list(tf_map) + [_logic_label_for_folder(f) for f in tested]:
+            folder = _folder_for_logic_label(label)
+            if folder not in standard and label not in custom:
+                custom[label] = dict(tf_values(label, folder, {}), folder=folder)
+        snap["custom_timeframes"] = custom
+        snap["tf_list_mode"] = "custom" if any(f not in standard for f in tested) else "standard"
+
+        sess = snap["sessions"]
+        if params.get("Run|Time filter", "").startswith("Indian"):
+            sess["time_filter_mode"] = "ist"
+            start, _sep, end = params.get("Run|IST window", "").partition(" - ")
+            if start.strip():
+                sess["ist_time_start"] = start.strip()
+            if end.strip():
+                sess["ist_time_end"] = end.strip()
+        elif "Run|Sessions" in params:
+            sess["time_filter_mode"] = "sessions"
+            chosen = {s.strip() for s in params["Run|Sessions"].split(",")}
+            for name in sessions.SESSION_ORDER:
+                sess[name] = name in chosen
+        added = params.get("Indicators|Indicators added")
+        if added is not None:
+            snap["indicators_added"] = [] if added in ("", "None") else [
+                s.strip() for s in added.split(",") if s.strip()
+            ]
+        snap["data_account"] = params.get("Run|Data from account", "")
+        return snap, "rebuilt"
+
+    def _match_unlisted_indicator_settings(self, r: dict, stored_hash: str) -> Optional[List[str]]:
+        """A rebuilt run's switched-off indicators are not in its parameter list, yet their settings
+        are part of its fingerprint: try the values those fields had on screen now, in other
+        History runs and in saved presets. Same return as _param_hash_match."""
+        listed = {p.get("key") for p in results_views.rows_from_json(r.get("ParamsJson"))}
+        sources = [other.get("_params") or {} for other in self._history_rows_all]
+        if os.path.isdir(PRESETS_DIR):
+            for name in sorted(os.listdir(PRESETS_DIR)):
+                try:
+                    with open(os.path.join(PRESETS_DIR, name), encoding="utf-8") as f:
+                        fields = (json.load(f) or {}).get("fields") or {}
+                except (OSError, ValueError, AttributeError):
+                    continue
+                sources.append({f"field|{k}": v for k, v in fields.items()})
+        groups = []
+        for ind_id, entries in INDICATOR_WIDGET_GROUPS.items():
+            if ind_id in self.added_indicator_ids:
+                continue
+            names = [e[0] for e in entries if e[0] in self.field_widgets and f"field|{e[0]}" not in listed]
+            if not names:
+                continue
+            options = [{n: self._widget_value(self.field_widgets[n]) for n in names}]
+            for src in sources:
+                vals = {n: src[f"field|{n}"] for n in names if f"field|{n}" in src}
+                if len(vals) == len(names) and vals not in options:
+                    options.append(vals)
+            groups.append(options)
+        tried = 0
+        for combo in itertools.product(*groups):
+            tried += 1
+            if tried > 2000:
+                break
+            for values in combo:
+                for n, v in values.items():
+                    self._set_field_widget_value(n, v)
+            later = _param_hash_match(self._build_backtest_config(self._build_strategy_config()), stored_hash)
+            if later is not None:
+                return later
+        for options in groups:
+            for n, v in options[0].items():
+                self._set_field_widget_value(n, v)
+        return None
+
+    def _apply_history_snapshot(self, snap: dict) -> None:
+        combo = getattr(self, "data_account_combo", None)
+        account = str(snap.get("data_account") or "")
+        if combo is not None and account and combo.findText(account) >= 0:
+            combo.setCurrentIndex(combo.findText(account))
+        self._apply_preset_snapshot(snap)
+        self._on_data_account_combo_changed()
+
+    def _history_param_differences(self, r: dict, backtest_config) -> List[str]:
+        saved = {p.get("key"): p for p in results_views.rows_from_json(r.get("ParamsJson"))}
+        now = {p.get("key"): p for p in self._run_parameter_rows(backtest_config)}
+        out = []
+        for key, p in saved.items():
+            if key == "Run|App version":
+                continue
+            n = now.get(key)
+            if n is None:
+                out.append(f"{p.get('label')}: run had {p.get('value')!r} · not on screen now")
+            elif n.get("value") != p.get("value"):
+                out.append(f"{p.get('label')}: run had {p.get('value')!r} · now {n.get('value')!r}")
+        out += [f"{n.get('label')}: not in the run · now {n.get('value')!r}"
+                for key, n in now.items() if key not in saved and key != "Run|App version"]
+        return out or ["Every listed parameter matches; a setting outside the list differs "
+                       "(for example RR / SL of a timeframe the run did not test)."]
+
+    def _rerun_history_run(self) -> None:
+        r = self._selected_history_row()
+        if r is None:
+            QMessageBox.information(self, "Re-run", "Click a run in the History table first.")
+            return
+        thread = getattr(self, "_worker_thread", None)
+        if thread is not None and thread.is_alive():
+            QMessageBox.information(self, "Re-run", "A backtest is already running — wait for it to finish.")
+            return
+        sid = r.get("StrategyID")
+        snap, source = self._history_run_snapshot(r)
+        if snap is None:
+            QMessageBox.information(
+                self, "Re-run",
+                f"Run #{sid} was saved by an older version without its settings, so it cannot be re-run.",
+            )
+            return
+        ask = QMessageBox.question(
+            self, f"Re-run #{sid}",
+            f"Load run #{sid}'s settings onto the parameter tabs and run it again?\n\n"
+            "The settings on screen now are replaced (save them as a preset first if you need them).\n"
+            f"If every result matches, History #{sid} gets its output and plots folders back.",
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes,
+        )
+        if ask != QMessageBox.Yes:
+            return
+        self._apply_history_snapshot(snap)
+        try:
+            stored_hash = str(r.get("ParamHash") or "")
+            backtest_config = self._build_backtest_config(self._build_strategy_config())
+            later = _param_hash_match(backtest_config, stored_hash)
+            if later is None and source == "rebuilt":
+                later = self._match_unlisted_indicator_settings(r, stored_hash)
+                backtest_config = self._build_backtest_config(self._build_strategy_config())
+        except Exception as e:
+            QMessageBox.critical(self, "Re-run", f"Run #{sid}'s settings could not be built:\n{e}")
+            return
+        self._rerun_target = None
+        if later is None:
+            diffs = self._history_param_differences(r, backtest_config)
+            more = f"\n… and {len(diffs) - 15} more" if len(diffs) > 15 else ""
+            ans = QMessageBox.warning(
+                self, f"Re-run #{sid}: settings differ",
+                f"Run #{sid}'s settings could not be restored exactly ({source} from History):\n\n"
+                + "\n".join(f"• {d}" for d in diffs[:15]) + more
+                + "\n\nRun anyway? The result is saved as a new run, not as "
+                f"#{sid}.",
+                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel,
+            )
+            if ans != QMessageBox.Yes:
+                return
+        else:
+            self._rerun_target = (sid, str(r.get("ParamHash") or ""))
+        self._set_app_status(
+            f"Re-running #{sid} with its exact settings"
+            + (f" ({', '.join(later)} off — added after this run was saved)" if later else "") + "…"
+        )
+        self._on_run_clicked()
+
+    def _reattach_history_files(self, sid: int, tables, output_dir: str, plots_dir: str,
+                                rerun: bool) -> Tuple[str, str]:
+        """An identical-settings run of History #sid: give #sid its files back when the results
+        match, or keep the new results as its newest when a re-run gives different numbers."""
+        saved, old_out, _old_plots = self.run_db.latest_results(sid)
+        diffs = _history_results_diff(saved, tables)
+        cleared = not (old_out and os.path.isdir(old_out))
+        if not diffs and cleared:
+            self.run_db.point_results_to(sid, output_dir, plots_dir)
+            return (f"Recovered run #{sid} — every result identical, files restored.",
+                    f"Same settings as #{sid} and every saved metric matches (all exit models). "
+                    f"History #{sid} now opens {output_dir}.")
+        if not diffs:
+            return (f"Matches StrategyID #{sid} -- not duplicated.",
+                    f"Same settings and identical results as #{sid}; its files are still at {old_out}.")
+        if rerun:
+            self.run_db.add_results(sid, tables, output_dir, plots_dir)
+            more = f"\n… and {len(diffs) - 12} more" if len(diffs) > 12 else ""
+            QMessageBox.information(
+                self, f"Re-run #{sid}: results differ",
+                f"Same settings as #{sid}, but the results are not the same as the saved ones:\n\n"
+                + "\n".join(f"• {d}" for d in diffs[:12]) + more
+                + "\n\nUsually the candle data changed since (new candles fetched, or End date = all data). "
+                f"The new results are now #{sid}'s newest (shown in History); the old numbers stay in the database.",
+            )
+            return (f"Re-ran #{sid}: same settings, different results — saved as its newest result.",
+                    "; ".join(diffs[:6]))
+        return (f"Matches StrategyID #{sid} -- not duplicated.",
+                f"Identical parameters already saved as StrategyID #{sid} -- not duplicated.")
+
+    def _free_history_disk_space(self) -> None:
+        if self.run_db is None:
+            QMessageBox.information(self, "Free disk space", "The run history database isn't available.")
+            return
+        rows = {r.get("StrategyID"): r for r in self._history_rows_all}
+        keep = {os.path.realpath(p) for p in (getattr(self, "last_output_dir", None),
+                                              getattr(self, "last_plots_dir", None)) if p}
+        by_sid: Dict[int, set] = {}
+        referenced = set()
+        for sid, out_dir, plots_dir in self.run_db.result_folders():
+            for p in (out_dir, plots_dir):
+                if not p:
+                    continue
+                real = os.path.realpath(p)
+                referenced.add(real)
+                if real not in keep and _is_run_files_dir(real) and os.path.isdir(real):
+                    by_sid.setdefault(sid, set()).add(real)
+        recoverable = {sid for sid in by_sid
+                       if (rows.get(sid) or {}).get("PresetJson") or (rows.get(sid) or {}).get("ParamsJson")}
+        no_settings = sorted(set(by_sid) - recoverable)
+        orphans = []
+        for root in (DEFAULT_OUTPUT_DIR, DEFAULT_PLOTS_DIR):
+            if not os.path.isdir(root):
+                continue
+            for name in os.listdir(root):
+                real = os.path.realpath(os.path.join(root, name))
+                if real not in referenced and real not in keep and _is_run_files_dir(real) and os.path.isdir(real):
+                    orphans.append(real)
+        sizes = {p: _dir_size(p) for s in recoverable for p in by_sid[s]}
+        sizes.update({p: _dir_size(p) for p in orphans})
+        selected = self._selected_history_row()
+        sel_sid = selected.get("StrategyID") if selected else None
+        sel_paths = sorted(by_sid.get(sel_sid, set())) if sel_sid in recoverable else []
+        all_paths = sorted(p for s in recoverable for p in by_sid[s])
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Free disk space")
+        lay = QVBoxLayout(dlg)
+        intro = QLabel(
+            "Deletes run folders (output CSVs + plots). History keeps every run’s metrics and settings — "
+            "select a run and press <b>Re-run selected</b> to rebuild its files."
+        )
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        one = QRadioButton(
+            f"Selected run #{sel_sid} — {_mb(sum(sizes[p] for p in sel_paths))}" if sel_paths
+            else "Selected run — nothing on disk to delete"
+        )
+        one.setEnabled(bool(sel_paths))
+        every = QRadioButton(f"All {len(recoverable)} runs in History that have files — "
+                             f"{_mb(sum(sizes[p] for p in all_paths))}")
+        every.setEnabled(bool(all_paths))
+        (one if sel_paths else every).setChecked(True)
+        lay.addWidget(one)
+        lay.addWidget(every)
+        extra = QCheckBox(f"Also delete {len(orphans)} folders that are not in History — "
+                          f"{_mb(sum(sizes[p] for p in orphans))} (duplicate or unsaved runs; "
+                          "they cannot be re-run from History)")
+        extra.setEnabled(bool(orphans))
+        lay.addWidget(extra)
+        notes = ["Kept: the run shown in Results now. A re-run reads the candle files again — "
+                 "runs with End date = all data also include candles fetched since."]
+        if no_settings:
+            notes.append(f"Never deleted: runs {', '.join('#' + str(s) for s in no_settings)} "
+                         "(saved without settings, so they cannot be re-run).")
+        note = QLabel(" ".join(notes))
+        note.setObjectName("sectionHint")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
+        delete_btn = buttons.addButton("Delete", QDialogButtonBox.DestructiveRole)
+        delete_btn.setEnabled(bool(all_paths or orphans))
+        delete_btn.clicked.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        targets = list(sel_paths if one.isChecked() else all_paths if every.isChecked() else [])
+        if extra.isChecked():
+            targets += orphans
+        import shutil
+
+        freed, failed = 0, []
+        for p in targets:
+            if not _is_run_files_dir(p):
+                continue
+            try:
+                shutil.rmtree(p)
+                freed += sizes.get(p, 0)
+            except OSError as e:
+                failed.append(f"{p}: {e}")
+        self._refresh_run_history_table()
+        self._set_app_status(
+            f"Freed {_mb(freed)} ({len(targets) - len(failed)} folders). Re-run selected restores any History run.",
+            tooltip="\n".join(failed) if failed else None,
+        )
+        if failed:
+            QMessageBox.warning(self, "Free disk space", "Some folders could not be deleted:\n" + "\n".join(failed[:10]))
 
     def _export_run_history_to_excel(self):
         if self.run_db is None:
@@ -16512,6 +17477,10 @@ class BacktestDashboard(QMainWindow):
                     continue
                 rows.append(row("Timeframes", f"{tf} RR multiple", rr_edit.text().strip(), key=f"tf|{folder}|rr"))
                 rows.append(row("Timeframes", f"{tf} Max SL ($)", sl_edit.text().strip(), key=f"tf|{folder}|sl"))
+                min_edit = tw.get("min_sl")
+                if min_edit is not None:
+                    rows.append(row("Timeframes", f"{tf} Min SL ($)", min_edit.text().strip(),
+                                    key=f"tf|{folder}|min_sl"))
 
         enabled_ind = set()
         try:
@@ -16596,7 +17565,11 @@ class BacktestDashboard(QMainWindow):
                 if rr_edit is None or sl_edit is None or not _qt_widget_valid(rr_edit):
                     continue
                 if str(rr_edit.property("checkFolder") or "") in selected:
-                    tf_parts.append(f"{tf} RR {rr_edit.text().strip()} / SL ${sl_edit.text().strip()}")
+                    part = f"{tf} RR {rr_edit.text().strip()} / SL ${sl_edit.text().strip()}"
+                    min_text = tw["min_sl"].text().strip() if tw.get("min_sl") is not None else ""
+                    if _positive_number(min_text):
+                        part += f" (min ${min_text})"
+                    tf_parts.append(part)
         rows.append(["Timeframes", " \u00b7 ".join(tf_parts) or ", ".join(sorted(selected))])
         if self._time_filter_mode() == "ist":
             rows.append(["Time filter", f"IST {self.ist_time_start_edit.text().strip()}"
@@ -17780,8 +18753,10 @@ class BacktestDashboard(QMainWindow):
                 ra, rb = rows_a.get(m, {}), rows_b.get(m, {})
                 row_bg = result_tint_for_row({"exit_model": m})
                 col = 1 + n * 3
-                table.setItem(i, col, _table_item(results_views.format_metric(key, ra.get(key)), row_bg))
-                table.setItem(i, col + 1, _table_item(results_views.format_metric(key, rb.get(key)), row_bg))
+                a_value = (results_views.format_metric(key, ra.get(key)) if m in rows_a else "Unavailable")
+                b_value = (results_views.format_metric(key, rb.get(key)) if m in rows_b else "Unavailable")
+                table.setItem(i, col, _table_item(a_value, row_bg))
+                table.setItem(i, col + 1, _table_item(b_value, row_bg))
                 table.setItem(i, col + 2, _table_item(
                     results_views.difference(key, ra.get(key), rb.get(key)), diff_bg))
         table.resizeColumnsToContents()
@@ -17814,8 +18789,10 @@ class BacktestDashboard(QMainWindow):
             ra, rb = sess_a.get(sess, {}), sess_b.get(sess, {})
             stable.setItem(i, 0, _table_item(sess))
             for n, key in enumerate(metrics):
-                stable.setItem(i, 1 + n * 2, _table_item(results_views.format_metric(key, ra.get(key))))
-                stable.setItem(i, 2 + n * 2, _table_item(results_views.format_metric(key, rb.get(key))))
+                a_value = results_views.format_metric(key, ra.get(key)) if sess in sess_a else "Unavailable"
+                b_value = results_views.format_metric(key, rb.get(key)) if sess in sess_b else "Unavailable"
+                stable.setItem(i, 1 + n * 2, _table_item(a_value))
+                stable.setItem(i, 2 + n * 2, _table_item(b_value))
         stable.resizeColumnsToContents()
         self.compare_session_box.setTitle(
             f"By session \u2014 {model_names.get(session_model, session_model)} case"
@@ -17952,6 +18929,9 @@ class BacktestDashboard(QMainWindow):
                 "sell_min_upper_wick_enabled": cfg.sell_min_upper_wick_enabled,
                 "sell_min_upper_wick_pct": cfg.sell_min_upper_wick_pct,
                 "entry_pullback_pct": cfg.entry_pullback_pct,
+                "context": hammer_context_logic.custom.manifest_label(
+                    hammer_context_logic.custom.manifest_block(cfg)
+                ),
                 "buy_body_pct": buy.body_pct,
                 "buy_dominant_wick_pct": buy.dominant_wick_pct,
                 "sell_body_pct": sell.body_pct,
@@ -17992,6 +18972,9 @@ class BacktestDashboard(QMainWindow):
             "rsi_filter": (
                 stack.rsi.apply_trade_filter if "rsi" in inds else None
             ),
+            "macd_filter": (
+                stack.macd.apply_trade_filter if "macd" in inds else None
+            ),
             "plain_english": (
                 f"{logic.describe_hammer_direction_matrix(cfg)}. "
                 f"{logic.describe_hammer_entry_exit(cfg)}. "
@@ -18014,6 +18997,7 @@ class BacktestDashboard(QMainWindow):
             timeframes[tf] = {
                 "rr": edits["rr"].text(),
                 "sl": edits["sl"].text(),
+                "min_sl": edits["min_sl"].text(),
                 "enabled": cb.isChecked() if cb else True,
             }
         custom_timeframes = {}
@@ -18023,6 +19007,7 @@ class BacktestDashboard(QMainWindow):
             custom_timeframes[tf] = {
                 "rr": edits["rr"].text(),
                 "sl": edits["sl"].text(),
+                "min_sl": edits["min_sl"].text(),
                 "enabled": cb.isChecked() if cb else True,
                 "folder": folder,
             }
@@ -18075,6 +19060,16 @@ class BacktestDashboard(QMainWindow):
                     "buy_above": fields.get("indicators_rsi_buy_above", "50"),
                     "sell_below": fields.get("indicators_rsi_sell_below", "60"),
                     "apply_trade_filter": fields.get("indicators_rsi_apply_filter", True),
+                },
+                "macd": {
+                    "enabled": "macd" in self.added_indicator_ids,
+                    "fast_period": fields.get("indicators_macd_fast", "12"),
+                    "slow_period": fields.get("indicators_macd_slow", "26"),
+                    "signal_period": fields.get("indicators_macd_signal", "9"),
+                    "rule": fields.get("indicators_macd_rule", macd_ind.RULE_SIGNAL),
+                    "cross_within_bars": fields.get("indicators_macd_cross_bars", "3"),
+                    "source": fields.get("indicators_macd_source", macd_ind.SOURCE_TRADINGVIEW),
+                    "apply_trade_filter": fields.get("indicators_macd_apply_filter", True),
                 },
             },
         }
@@ -18134,6 +19129,10 @@ class BacktestDashboard(QMainWindow):
             fields["inverted_buffer_mode"] = fields.get("buffer_mode")
             fields["inverted_sl_buffer_pct"] = fields.get("sl_buffer_pct")
             fields["inverted_sl_buffer_flat"] = fields.get("sl_buffer_flat")
+        fields.setdefault("actual_buffer", False)
+        fields.setdefault("inverted_actual_buffer", False)
+        for key, value in CONTEXT_CUSTOM_PRESET_DEFAULTS.items():
+            fields.setdefault(key, value)
         for name, value in fields.items():
             self._set_field_widget_value(name, value)
         # Only fill blank/0 after an old preset — never overwrite a real % the user saved.
@@ -18147,6 +19146,7 @@ class BacktestDashboard(QMainWindow):
                 edits["rr"].setText(str(cfg["rr"]))
             if "sl" in cfg:
                 edits["sl"].setText(str(cfg["sl"]))
+            edits["min_sl"].setText(str(cfg.get("min_sl") or "0"))
             folder = TIMEFRAME_TO_FOLDER.get(tf) or _folder_for_logic_label(tf)
             if folder and folder in self.timeframe_enabled_widgets and "enabled" in cfg:
                 self.timeframe_enabled_widgets[folder].setChecked(bool(cfg["enabled"]))
@@ -18181,6 +19181,7 @@ class BacktestDashboard(QMainWindow):
                     edits["rr"].setText(str(cfg["rr"]))
                 if "sl" in cfg:
                     edits["sl"].setText(str(cfg["sl"]))
+                edits["min_sl"].setText(str(cfg.get("min_sl") or "0"))
             cb = self.custom_timeframe_enabled_widgets.get(folder)
             if cb is not None and "enabled" in cfg:
                 cb.setChecked(bool(cfg["enabled"]))
@@ -18228,6 +19229,7 @@ class BacktestDashboard(QMainWindow):
         self._wire_symmetric_tolerance_fields()
         self._wire_wick_requirement_fields()
         self._wire_sl_mode_fields()
+        self._wire_context_mode_fields()
         self._redraw_candle_preview()
         self._refresh_sizing_field_highlights()
         self._refresh_live_strategy_summary()
@@ -18591,9 +19593,16 @@ class TradeInspectDialog(QDialog):
                     f"({int(stack.rsi.period)}; BUY&gt;{stack.rsi.buy_above:g} "
                     f"SELL&lt;{stack.rsi.sell_below:g})"
                 )
+        context_legend = (
+            f"<span style='background:{trade_explain.CONTEXT_BG}; padding:1px 6px;'>context candles</span> "
+            f"(<span style='color:#188038'>●</span>/<span style='color:#D93025'>●</span> close passes/fails, "
+            f"<span style='color:#7E57C2'>- -</span> rule line) &nbsp; "
+            if self._context_lookback() else ""
+        )
         legend = QLabel(
             "<span style='color:#188038'>■</span> BUY / green &nbsp; "
             "<span style='color:#D93025'>■</span> SELL / red &nbsp; "
+            + context_legend +
             "<span style='background:#FFF2A8; padding:1px 6px;'>signal bar</span> &nbsp; "
             "<span style='background:#D2E3FC; padding:1px 6px;'>fill bar</span> &nbsp; "
             "<span style='color:#E37400'>- - Signal entry</span> (pre-pullback) &nbsp; "
@@ -18821,7 +19830,16 @@ class TradeInspectDialog(QDialog):
             table.selectRow(index)
             table.setCurrentCell(index, 0)
 
-    def _max_sl_for(self, timeframe) -> Optional[float]:
+    def _context_lookback(self) -> int:
+        """Prior candles the Hammer with candles rule checked; 0 for other patterns."""
+        if not hammer_context_logic.is_context_pattern_type(getattr(self._cfg, "pattern_type", "")):
+            return 0
+        try:
+            return max(0, int(getattr(self._cfg.strategy_config, "lookback_candles", 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _max_sl_for(self, timeframe, attr: str = "max_sl_usd") -> Optional[float]:
         settings = getattr(getattr(self._cfg, "strategy_config", None), "timeframe_settings", None) or {}
         if not timeframe or not settings:
             return None
@@ -18832,7 +19850,7 @@ class TradeInspectDialog(QDialog):
         except Exception:
             pass
         tf_setting = settings.get(key) or settings.get(str(timeframe))
-        value = getattr(tf_setting, "max_sl_usd", None)
+        value = getattr(tf_setting, attr, None)
         return float(value) if value is not None else None
 
     def _refresh_details(self, trade: dict) -> None:
@@ -18846,8 +19864,11 @@ class TradeInspectDialog(QDialog):
                 trade, self._candles_df,
                 ledger_rows=self._ledger_rows,
                 max_sl=self._max_sl_for(trade.get("timeframe")),
+                min_sl=self._max_sl_for(trade.get("timeframe"), "min_sl_usd"),
                 commission_per_trade=float(getattr(self._cfg, "commission_per_trade", 0.0) or 0.0),
                 slippage_usd=float(getattr(self._cfg, "slippage_usd", 0.0) or 0.0),
+                context_lookback=self._context_lookback(),
+                context_config=getattr(self._cfg, "strategy_config", None),
             )
             self._details_text = explanation.to_text()
             panel.setHtml(explanation.to_html())
@@ -19333,12 +20354,19 @@ class TradeInspectDialog(QDialog):
             entry_idx = len(times) - 1
 
         signal_idx = max(0, entry_idx - 1)
+        signal_time = trade_explain._dt(trade.get("signal_time"))
+        if signal_time is not None:
+            for i in range(entry_idx, -1, -1):
+                if times[i] == signal_time:
+                    signal_idx = i
+                    break
+        lookback = self._context_lookback()
         bars_held = trade.get("bars_held") or 0
         try:
             bars_held = int(bars_held)
         except (TypeError, ValueError):
             bars_held = 0
-        start = max(0, signal_idx - self.BARS_BEFORE)
+        start = max(0, signal_idx - max(self.BARS_BEFORE, lookback + 3))
         end = min(len(times), entry_idx + max(self.BARS_AFTER, bars_held + 3) + 1)
         window = df.slice(start, end - start)
         if window.height == 0:
@@ -19471,6 +20499,41 @@ class TradeInspectDialog(QDialog):
         if 0 <= local_entry < len(x):
             ax.axvspan(local_entry - 0.45, local_entry + 0.45, color="#D2E3FC", alpha=0.55, zorder=1)
             ax.text(local_entry, y1 + pad * 0.55, "fill", ha="center", fontsize=8, color="#1967D2")
+        ctx_rows = [{"datetime": t, "open": o, "high": h, "low": lo, "close": c}
+                    for t, o, h, lo, c in zip(w_times, opens, highs, lows, closes)]
+        ctx_is_buy = str(trade.get("direction") or "").upper() == "BUY"
+        ctx_cfg = getattr(self._cfg, "strategy_config", None)
+        ctx_rule, ctx = trade_explain.context_candles(ctx_rows, local_signal, lookback, ctx_is_buy, ctx_cfg)
+        for cc in ctx:
+            i = cc["index"]
+            ax.axvspan(i - 0.45, i + 0.45, color=trade_explain.CONTEXT_BG, alpha=0.8, zorder=1)
+            ax.text(i, cc["low"] - pad * 0.3, str(cc["offset"]), ha="center", va="top", fontsize=8,
+                    fontweight="bold", color="#5E35B1", zorder=9)
+            ax.scatter([i], [cc["price"]], s=26, zorder=8, edgecolors="white", linewidths=0.8,
+                       color="#E37400" if cc.get("allowed") else "#188038" if cc["ok"] else "#D93025")
+        if ctx:
+            custom_rule = hammer_context_logic.custom.side_rule(ctx_cfg, ctx_is_buy) if ctx[0]["custom"] else None
+            if custom_rule is None:
+                ax.hlines(ctx[0]["level"], ctx[0]["index"] - 0.45, local_signal + 0.45, colors="#7E57C2",
+                          linestyles="--", linewidth=1.3, zorder=7, label=f"Context: {ctx_rule}")
+            else:
+                if custom_rule.hammer_check:
+                    ax.hlines(ctx[0]["level"], ctx[0]["index"] - 0.45, local_signal + 0.45, colors="#7E57C2",
+                              linestyles="--", linewidth=1.3, zorder=7,
+                              label=f"Custom: {custom_rule.source} {'≥ signal low' if ctx_is_buy else '≤ signal high'} "
+                                    f"{ctx[0]['level']:,.2f}")
+                if custom_rule.chain:
+                    ax.plot([c["index"] for c in ctx], [c["price"] for c in ctx], color="#7E57C2",
+                            linewidth=1.4, zorder=7,
+                            label=f"Custom chain ({custom_rule.source}, "
+                                  f"{'lower and lower' if ctx_is_buy else 'higher and higher'})")
+                    for a, b in zip(ctx, ctx[1:]):
+                        if b.get("step_ok") is False:
+                            ax.plot([a["index"], b["index"]], [a["price"], b["price"]], zorder=7.5,
+                                    color="#E37400" if b.get("allowed") else "#D93025", linewidth=2.2)
+            ctx_ok, ctx_check = trade_explain.context_check(ctx_rows, local_signal, lookback, ctx_is_buy, ctx_cfg)
+            if ctx_check:
+                ax.plot([], [], " ", label=f"Context result: {ctx_check[-1][1].split(' — ')[0]}")
 
         if is_pullback and signal_e is not None and abs(signal_e - (fill_e or signal_e)) > 1e-9:
             ax.axhline(
