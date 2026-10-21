@@ -25,6 +25,7 @@ import hammer_context_logic
 import logic
 from strategy import hammer_with_candles_35_logic as hwc35_logic
 from strategy import hammer_with_candles_logic as hwc_logic
+from strategy import marubozu_candle as marubozu_logic
 import sessions
 from notification import telegram as telegram_notify
 from broker import MT5Broker, TIMEFRAME_MT5_MAP
@@ -71,6 +72,12 @@ def summarize_strategy_params(strategy_config, timeframe_label: str, pattern_typ
     if pattern_type == "doji":
         parts.append(doji_logic.describe_doji_detection(strategy_config))
         parts.append(doji_logic.describe_doji_entry_exit(strategy_config))
+    elif pattern_type == "bullish_engulfing":
+        parts.append(doji_logic.describe_bullish_engulfing(strategy_config))
+    elif pattern_type == "bearish_engulfing":
+        parts.append(doji_logic.describe_bearish_engulfing(strategy_config))
+    elif pattern_type == "marubozu":
+        parts.append(marubozu_logic.describe_marubozu(strategy_config))
     elif hammer_context_logic.is_context_pattern_type(pattern_type):
         parts.append(hammer_context_logic.describe_hammer_context_rules(strategy_config))
         parts.append(hammer_context_logic.describe_hammer_context_entry_exit(strategy_config))
@@ -133,6 +140,10 @@ class LiveRunConfig:
     slot_name: str = ""
     # Preset file the slot trades with (shown in History); empty = Parameters panel
     preset_name: str = ""
+    trailing_stop_enabled: bool = False
+    trailing_break_even_rr: float = 1.0
+    trailing_lock_rr: float = 0.0
+    trailing_distance_rr: float = 1.0
 
 
 def reanchor_sl_tp_to_fill(
@@ -180,6 +191,13 @@ def reanchor_sl_tp_to_fill(
 
 def validate_risk_config(cfg: LiveRunConfig, *, real_money: bool) -> Optional[str]:
     """Return error message if risk settings are insufficient for real orders."""
+    if cfg.trailing_stop_enabled:
+        if cfg.trailing_break_even_rr < 0:
+            return "RR trailing stop: break-even trigger must be zero or greater."
+        if cfg.trailing_lock_rr < 0:
+            return "RR trailing stop: locked RR must be zero or greater."
+        if cfg.trailing_distance_rr < 0:
+            return "RR trailing stop: trailing distance must be zero or greater."
     if cfg.dry_run or not real_money:
         return None
     if cfg.max_daily_trades <= 0:
@@ -316,6 +334,20 @@ def indicator_snapshot_text(
                 parts.append(
                     f"{name}={m:.4f} signal={s:.4f} hist={m - s:.4f} "
                     f"[{macd_cfg.rule}; {macd_cfg.source}]"
+                )
+
+        adx_cfg = indicator_stack.adx
+        if adx_cfg.enabled:
+            from indicators.adx import compute_adx
+
+            adx, pdi, mdi = compute_adx(high, low, close, adx_cfg.period)
+            a, p, m = float(adx[idx]), float(pdi[idx]), float(mdi[idx])
+            if np.isnan(a) or np.isnan(p) or np.isnan(m):
+                parts.append(f"ADX({adx_cfg.period}): warmup (not enough bars)")
+            else:
+                parts.append(
+                    f"ADX({adx_cfg.period})={a:.2f} +DI={p:.2f} −DI={m:.2f} "
+                    f"[min {adx_cfg.min_adx:g}, max {adx_cfg.max_adx:g} (0 = off); DI {adx_cfg.di_rule}]"
                 )
 
         return " | ".join(parts)
@@ -605,10 +637,12 @@ def find_bar_signal_outcome(
         return None, None
 
     extended = closed + [forming]
-    if pattern_type == "doji":
+    if pattern_type in ("doji", "bullish_engulfing", "bearish_engulfing"):
         signals = doji_logic.run_strategy(
             extended, timeframe=timeframe_logic_label, config=strategy_config,
         )
+    elif pattern_type == "marubozu":
+        signals = marubozu_logic.run_strategy(extended, timeframe=timeframe_logic_label, config=strategy_config)
     elif hwc35_logic.is_pattern_type(pattern_type):
         strategy_config = hwc35_logic.prepare_config(strategy_config)
         signals = hwc35_logic.run_strategy(
@@ -649,7 +683,7 @@ def find_bar_signal_outcome(
         if sig.ignored:
             ignored_match = sig
             continue
-        if pattern_type != "doji" and not hammer_context_logic.is_context_pattern_type(pattern_type):
+        if pattern_type not in ("doji", "bullish_engulfing", "bearish_engulfing", "marubozu") and not hammer_context_logic.is_context_pattern_type(pattern_type):
             ok, vmsg = logic.verify_hammer_trade_signal(sig, strategy_config)
             if not ok:
                 sig = logic.TradeSignal(
@@ -780,6 +814,12 @@ class LiveTradingEngine:
             self._telegram = NotificationManager.from_snapshot(bots, log=log)
         else:
             self._telegram = telegram_notify.TelegramNotifier.from_live_config(live_config, log)
+        if live_config.trailing_stop_enabled:
+            self.log(
+                "[TRAIL] Enabled: break-even at "
+                f"{live_config.trailing_break_even_rr:g}R, lock {live_config.trailing_lock_rr:g}R, "
+                f"trail distance {live_config.trailing_distance_rr:g}R."
+            )
 
     def _try_init_ray(self):
         if _is_frozen_build():
@@ -1598,6 +1638,34 @@ class LiveTradingEngine:
             self.log(f"[WARN] Exit check skipped: {e}")
             return
         open_tickets = {int(r["ticket"]) for r in open_rows if r.get("ticket")}
+        if cfg.trailing_stop_enabled:
+            for row in open_rows:
+                ticket = int(row.get("ticket") or 0)
+                snap = self._tracked_positions.get(ticket)
+                if not snap:
+                    continue
+                risk = float(snap.get("risk") or 0)
+                entry = float(snap.get("entry_price") or 0)
+                current = float(row.get("price_current") or row.get("price_open") or 0)
+                old_sl = float(row.get("sl") or snap.get("stop_loss") or 0)
+                is_buy = str(snap.get("direction")) == "BUY"
+                if risk <= 0 or current <= 0:
+                    continue
+                trigger = entry + (1 if is_buy else -1) * risk * float(cfg.trailing_break_even_rr)
+                if (current < trigger if is_buy else current > trigger):
+                    continue
+                candidate = current - risk * float(cfg.trailing_distance_rr) if is_buy else current + risk * float(cfg.trailing_distance_rr)
+                lock = entry + (1 if is_buy else -1) * risk * float(cfg.trailing_lock_rr)
+                new_sl = max(old_sl, lock, candidate) if is_buy else min(old_sl, lock, candidate)
+                if abs(new_sl - old_sl) <= 1e-8:
+                    continue
+                with self._broker_lock:
+                    ok, msg = self.broker.modify_position_stops(ticket, sym, new_sl, float(row.get("tp") or snap.get("target") or 0))
+                if ok:
+                    snap["stop_loss"] = new_sl
+                    self.log(f"[TRAIL] Position #{ticket}: SL → {new_sl:.2f} ({float(cfg.trailing_break_even_rr):g}R trigger).")
+                else:
+                    self.log(f"[WARN] Trailing SL update for #{ticket} failed: {msg}")
         closed_tickets = [
             t for t, snap in self._tracked_positions.items()
             if snap.get("symbol") == sym and t not in open_tickets
@@ -1749,7 +1817,7 @@ class LiveTradingEngine:
         inds = ", ".join(enabled_inds) or "none"
         if not enabled_inds:
             self.log(
-                "[WARN] No indicator filters active — SuperTrend / VWAP / Rolling VWAP / RSI / MACD will NOT gate trades. "
+                "[WARN] No indicator filters active — SuperTrend / VWAP / Rolling VWAP / RSI / MACD / ADX will NOT gate trades. "
                 "To use them: Backtest Parameters → Indicators → Add, then Stop and Start live again."
             )
         if self.indicator_stack.supertrend.enabled and not self.indicator_stack.supertrend.apply_trade_filter:

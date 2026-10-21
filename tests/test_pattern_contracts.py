@@ -40,6 +40,7 @@ import backtest as bt
 import dashboard
 import doji_logic
 import hammer_context_logic as hc
+from strategy import marubozu_candle as marubozu_logic
 import live
 import live_history
 import logic
@@ -82,6 +83,32 @@ def _doji_cfg(o_buy: float, _o_sell: float):
     )
 
 
+def _engulfing_cfg(o_buy: float, _o_sell: float):
+    return doji_logic.BullishEngulfingConfig(
+        lookback_candles=0, entry_offset=o_buy,
+        buffer_mode=logic.BufferMode.FLAT_AMOUNT, sl_buffer_flat=0.3,
+        enable_risk_limit=False, timeframe_settings=_tf(),
+    )
+
+
+def _bearish_engulfing_cfg(_o_buy: float, o_sell: float):
+    return doji_logic.BearishEngulfingConfig(
+        lookback_candles=0, entry_offset=o_sell,
+        buffer_mode=logic.BufferMode.FLAT_AMOUNT, sl_buffer_flat=0.3,
+        enable_risk_limit=False, timeframe_settings=_tf(),
+    )
+
+
+def _marubozu_cfg(o_buy: float, o_sell: float):
+    return marubozu_logic.MarubozuConfig(
+        min_body_pct=40.0, max_upper_wick_pct=30.0, max_lower_wick_pct=30.0,
+        lookback_candles=0, entry_offset=o_buy, inverted_entry_offset=o_sell,
+        buffer_mode=logic.BufferMode.FLAT_AMOUNT, sl_buffer_flat=0.3,
+        inverted_buffer_mode=logic.BufferMode.FLAT_AMOUNT, inverted_sl_buffer_flat=0.3,
+        enable_risk_limit=False, timeframe_settings=_tf(),
+    )
+
+
 def _hwc_cfg(pullback: float):
     def make(o_buy: float, o_sell: float):
         return hc.HammerContextConfig(
@@ -111,6 +138,10 @@ def _single_row(_sig, o_buy, _o_sell):
     return o_buy
 
 
+def _bearish_single_row(_sig, _o_buy, o_sell):
+    return o_sell
+
+
 @dataclass(frozen=True)
 class Contract:
     pattern_type: str
@@ -119,11 +150,23 @@ class Contract:
     make_config: Callable           # (buy/classic row offset, sell/inverted row offset) -> config
     offset_for: Callable            # (signal, o_buy, o_sell) -> offset that built this signal
     pullback_pct: float = 0.0
+    directions: Tuple[logic.TradeDirection, ...] = (BUY, SELL)
+    min_actionable: int = 5
+    requires_overlap_case: bool = True
 
 
 CONTRACTS: Dict[str, Contract] = {
     "Hammer": Contract("hammer", "logic", "Hammer", _hammer_cfg, _row_by_variant),
     "Doji": Contract("doji", "doji_logic", "Doji", _doji_cfg, _single_row),
+    "Bullish Engulfing": Contract(
+        "bullish_engulfing", "doji_logic", "Bull Engulf", _engulfing_cfg, _single_row,
+        directions=(BUY,),
+    ),
+    "Bearish Engulfing": Contract(
+        "bearish_engulfing", "doji_logic", "Bear Engulf", _bearish_engulfing_cfg, _bearish_single_row,
+        directions=(SELL,), min_actionable=3, requires_overlap_case=False,
+    ),
+    "Marubozu": Contract("marubozu", "marubozu_logic", "Marubozu", _marubozu_cfg, _row_by_direction),
     "Hammer with candles": Contract(
         hc.PATTERN_TYPE, "hwc_logic", "HWC", _hwc_cfg(0.0), _row_by_direction,
     ),
@@ -131,7 +174,7 @@ CONTRACTS: Dict[str, Contract] = {
         hc.PATTERN_TYPE_35, "hwc35_logic", "HWC 35%", _hwc_cfg(35.0), _row_by_direction, 35.0,
     ),
 }
-ENGINES = ("logic", "doji_logic", "hwc_logic", "hwc35_logic")
+ENGINES = ("logic", "doji_logic", "hwc_logic", "hwc35_logic", "marubozu_logic")
 PATTERNS = list(dashboard.PATTERN_REGISTRY)
 
 
@@ -271,6 +314,50 @@ def test_every_registered_pattern_has_a_contract():
         assert dashboard.PATTERN_REGISTRY[label]["pattern_type"] == CONTRACTS[label].pattern_type
 
 
+def test_bullish_engulfing_requires_red_green_engulf_and_prior_context():
+    t0 = datetime(2024, 1, 1)
+    c = lambda i, o, h, l, close: logic.Candle(t0 + timedelta(hours=i), o, h, l, close)
+    bars = [
+        c(0, 110, 111, 99, 100), c(1, 105, 106, 94, 95),
+        c(2, 100, 101, 89, 90), c(3, 89, 106, 88, 104), c(4, 104, 105, 100, 103),
+    ]
+    cfg = doji_logic.BullishEngulfingConfig(lookback_candles=2, enable_risk_limit=False, timeframe_settings=_tf())
+    signals = doji_logic.run_strategy(bars, TF_LABEL, cfg)
+    assert len(signals) == 1
+    assert signals[0].direction == BUY and signals[0].pattern_variant == "BULLISH_ENGULFING"
+    strict = copy.deepcopy(cfg)
+    strict.min_body_ratio = 2.0
+    assert doji_logic.run_strategy(bars, TF_LABEL, strict) == []
+    broken_context = list(bars)
+    broken_context[1] = c(1, 105, 106, 94, 105)
+    assert doji_logic.run_strategy(broken_context, TF_LABEL, cfg) == []
+    no_context = copy.deepcopy(cfg)
+    no_context.require_downtrend_context = False
+    assert doji_logic.run_strategy(broken_context, TF_LABEL, no_context)
+
+
+def test_bearish_engulfing_requires_green_red_engulf_and_prior_context():
+    t0 = datetime(2024, 1, 1)
+    c = lambda i, o, h, l, close: logic.Candle(t0 + timedelta(hours=i), o, h, l, close)
+    bars = [
+        c(0, 90, 101, 89, 100), c(1, 95, 106, 94, 105),
+        c(2, 100, 111, 99, 110), c(3, 111, 112, 94, 96), c(4, 96, 98, 90, 94),
+    ]
+    cfg = doji_logic.BearishEngulfingConfig(lookback_candles=2, enable_risk_limit=False, timeframe_settings=_tf())
+    signals = doji_logic.run_strategy(bars, TF_LABEL, cfg)
+    assert len(signals) == 1
+    assert signals[0].direction == SELL and signals[0].pattern_variant == "BEARISH_ENGULFING"
+    strict = copy.deepcopy(cfg)
+    strict.min_body_ratio = 2.0
+    assert doji_logic.run_strategy(bars, TF_LABEL, strict) == []
+    broken_context = list(bars)
+    broken_context[1] = c(1, 95, 106, 94, 95)
+    assert doji_logic.run_strategy(broken_context, TF_LABEL, cfg) == []
+    no_context = copy.deepcopy(cfg)
+    no_context.require_uptrend_context = False
+    assert doji_logic.run_strategy(broken_context, TF_LABEL, no_context)
+
+
 @pytest.mark.parametrize("label", PATTERNS)
 def test_api_preset_loads_the_same_pattern(label):
     got_label, ptype, cfg, _stack = strategy_from_preset({"pattern": label, "fields": {}})
@@ -370,7 +457,9 @@ def test_live_finds_exactly_the_backtest_signals(label, scenario):
             mismatches.append(f"bar {signal_bar}: backtest none | live {_describe(_snap(ign))}")
 
     assert not mismatches, f"{label}/{scenario}: Live differs from backtest:\n" + "\n".join(mismatches[:10])
-    assert actionable >= 5, f"{label}/{scenario}: only {actionable} tradable signals — fixture too weak"
+    assert actionable >= c.min_actionable, (
+        f"{label}/{scenario}: only {actionable} tradable signals — fixture too weak"
+    )
     if scenario != "plain":
         assert filtered >= 1, f"{label}/{scenario}: filter never rejected anything — test would be vacuous"
 
@@ -381,7 +470,9 @@ def test_live_finds_exactly_the_backtest_signals(label, scenario):
 def test_signal_levels_obey_the_maths(label):
     c = CONTRACTS[label]
     sigs = [s for s in backtest_signals(c.pattern_type, c.make_config(0.0, 0.0)) if not s["ignored"]]
-    assert len({s["direction"] for s in sigs}) == 2, f"{label}: fixture must produce BUY and SELL"
+    assert {s["direction"] for s in sigs} == set(c.directions), (
+        f"{label}: unexpected trade directions"
+    )
     for s in sigs:
         base = s["signal_entry"] if s["await_fill"] else s["entry"]
         dist = abs(base - s["sl"])
@@ -498,7 +589,9 @@ def test_entry_offset_moves_entry_by_exactly_the_row_value(label):
         )
         assert abs(s["sl"] - b["sl"]) < 1e-9, f"{label}: candle-extreme SL must not move with the offset"
         matched[s["direction"]] += 1
-    assert matched[BUY] >= 3 and matched[SELL] >= 3, f"{label}: too few matched signals {matched}"
+    assert all(matched[direction] >= 3 for direction in c.directions), (
+        f"{label}: too few matched signals {matched}"
+    )
 
 
 @pytest.mark.parametrize("label", PATTERNS)
@@ -566,8 +659,10 @@ def test_stop_loss_is_rebuilt_from_the_history_row(label, setup):
             f"SL {s['sl']:.4f}, history row gives {want:.4f} ({p.sl_mode.value})"
         )
         seen[s["direction"]] += 1
-    assert seen[BUY] >= 3 and seen[SELL] >= 3, f"{label}/{setup}: too few signals {seen}"
-    if setup == "sell_row_fixed":
+    assert all(seen[direction] >= 3 for direction in c.directions), (
+        f"{label}/{setup}: too few signals {seen}"
+    )
+    if setup == "sell_row_fixed" and SELL in c.directions:
         assert fixed_used >= 3, f"{label}: fixed stop never exercised"
 
 
@@ -611,4 +706,5 @@ def test_backtest_trades_exit_at_their_levels_and_pnl_adds_up(label):
                 assert worse_or_at_sl, f"{label}: LOSS must exit at SL or a worse gap"
                 assert pnl < 0
     assert counts["WIN"] >= 3 and counts["LOSS"] >= 3, f"{label}: fixture too weak {counts}"
-    assert counts["SKIPPED_OVERLAP"] >= 1, f"{label}: overlap filter never exercised {counts}"
+    if c.requires_overlap_case:
+        assert counts["SKIPPED_OVERLAP"] >= 1, f"{label}: overlap filter never exercised {counts}"

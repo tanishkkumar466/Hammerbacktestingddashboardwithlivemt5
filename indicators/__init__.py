@@ -8,6 +8,7 @@ Add new indicators by:
 """
 
 from indicators.config import (
+    ADXConfig,
     IndicatorStackConfig,
     MACDConfig,
     RollingVWAPConfig,
@@ -25,6 +26,7 @@ __all__ = [
     "RollingVWAPConfig",
     "RSIConfig",
     "MACDConfig",
+    "ADXConfig",
     "apply_indicator_filters",
     "INDICATOR_REGISTRY",
     "list_indicator_ids",

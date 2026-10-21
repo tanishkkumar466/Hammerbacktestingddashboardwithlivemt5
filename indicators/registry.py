@@ -1,7 +1,7 @@
 """Catalog of indicators — extend this dict when adding new ones."""
 
 # Backtest filter behavior is implemented in indicators/filter.py
-# (_supertrend_passes, _vwap_passes, _rolling_vwap_passes, _rsi_passes, _macd_passes). Change rules
+# (_supertrend_passes, _vwap_passes, _rolling_vwap_passes, _rsi_passes, _macd_passes, _adx_passes). Change rules
 # there; keep this registry in sync so the dashboard shows the same text.
 
 INDICATOR_REGISTRY = {
@@ -71,6 +71,23 @@ INDICATOR_REGISTRY = {
             "Checked on the signal candle. First slow + signal − 1 bars are warmup (no MACD yet).",
         ],
         "filter_fn": "_macd_passes",
+    },
+    "adx": {
+        "label": "ADX",
+        "description": (
+            "ADX (Wilder, default 14) measures trend strength (not direction); +DI / −DI show "
+            "which side is stronger. Use it to skip hammers in strong trends, in dead markets, "
+            "or to require the trend direction."
+        ),
+        "config_key": "adx",
+        "filter_rules": [
+            "Min ADX (0 = off): the trade needs ADX at or above this (skip dead, flat markets).",
+            "Max ADX (0 = off): the trade needs ADX at or below this (skip hammers that fight a strong trend).",
+            "DI rule “With the trade”: BUY needs +DI above −DI; SELL needs −DI above +DI.",
+            "DI rule “Against the trade”: BUY needs −DI above +DI (reversal after a fall); SELL the mirror.",
+            "Checked on the signal candle. First 2 × period − 1 bars are warmup (no ADX yet).",
+        ],
+        "filter_fn": "_adx_passes",
     },
 }
 

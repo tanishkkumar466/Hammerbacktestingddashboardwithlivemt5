@@ -2,7 +2,8 @@
 Apply indicator-based filters to logic.py TradeSignal objects after pattern detection.
 
 Dashboard copy of these rules: indicators/registry.py → filter_rules on each entry.
-Edit behavior here (_supertrend_passes, _vwap_passes, _rolling_vwap_passes, _rsi_passes, _macd_passes);
+Edit behavior here (_supertrend_passes, _vwap_passes, _rolling_vwap_passes, _rsi_passes, _macd_passes,
+_adx_passes);
 keep registry text in sync.
 """
 
@@ -13,7 +14,11 @@ import numpy as np
 import polars as pl
 
 import logic
-from indicators.config import IndicatorCombineMode, IndicatorStackConfig, MACDConfig
+from indicators.adx import (
+    DI_AGAINST, DI_WITH, DEFAULT_MAX_ADX, DEFAULT_MIN_ADX, coerce_adx_level, coerce_adx_period, coerce_di_rule,
+    compute_adx,
+)
+from indicators.config import ADXConfig, IndicatorCombineMode, IndicatorStackConfig, MACDConfig
 from indicators.macd import (
     DEFAULT_FAST, DEFAULT_SIGNAL, DEFAULT_SLOW, RULE_BOTH, RULE_CHOICES, RULE_CROSS, RULE_SIGNAL, RULE_ZERO,
     coerce_choice, coerce_cross_bars, coerce_macd_period, compute_macd,
@@ -118,6 +123,17 @@ def _compute_macd_arrays(df: pl.DataFrame, stack: IndicatorStackConfig) -> Optio
         df["close"].to_numpy(), cfg.fast_period, cfg.slow_period, cfg.signal_period, cfg.source,
     )
     return line, sig
+
+
+AdxArrays = Tuple[np.ndarray, np.ndarray, np.ndarray]
+
+
+def _compute_adx_arrays(df: pl.DataFrame, stack: IndicatorStackConfig) -> Optional[AdxArrays]:
+    """(ADX, +DI, −DI) when ADX is added, else None."""
+    cfg = getattr(stack, "adx", None)
+    if cfg is None or not cfg.enabled:
+        return None
+    return compute_adx(df["high"].to_numpy(), df["low"].to_numpy(), df["close"].to_numpy(), cfg.period)
 
 
 def _supertrend_passes(
@@ -301,6 +317,49 @@ def _macd_passes(
     return True, ""
 
 
+def _adx_passes(
+    direction: logic.TradeDirection,
+    adx: float,
+    plus_di: float,
+    minus_di: float,
+    cfg: ADXConfig,
+) -> Tuple[bool, str]:
+    """
+    Min ADX (0 = off): ADX >= min.   Max ADX (0 = off): ADX <= max.
+    DI rule  with the trade    -> BUY: +DI > −DI;  SELL: −DI > +DI.
+             against the trade -> BUY: −DI > +DI;  SELL: +DI > −DI.
+    """
+    label = f"ADX({coerce_adx_period(cfg.period)})"
+    lo = coerce_adx_level(cfg.min_adx, DEFAULT_MIN_ADX)
+    hi = coerce_adx_level(cfg.max_adx, DEFAULT_MAX_ADX)
+    if lo > 0 and hi > 0 and lo > hi:
+        return False, f"{label} filter: Min ADX ({lo:g}) must not be above Max ADX ({hi:g})."
+    if np.isnan(adx) or np.isnan(plus_di) or np.isnan(minus_di):
+        return False, (
+            f"{label} filter: not enough history to compute ADX on this bar "
+            "(increase live history bars or backtest data length)."
+        )
+    values = f"(ADX={adx:.2f}, +DI={plus_di:.2f}, −DI={minus_di:.2f})"
+    if lo > 0 and adx < lo:
+        return False, f"{label} filter: needs ADX at or above {lo:g} — trend too weak {values}."
+    if hi > 0 and adx > hi:
+        return False, f"{label} filter: needs ADX at or below {hi:g} — trend too strong {values}."
+    rule = coerce_di_rule(cfg.di_rule)
+    buy = direction == logic.TradeDirection.BUY
+    sell = direction == logic.TradeDirection.SELL
+    if rule == DI_WITH:
+        if buy and not plus_di > minus_di:
+            return False, f"{label} filter: BUY needs +DI above −DI (trend with the trade) {values}."
+        if sell and not minus_di > plus_di:
+            return False, f"{label} filter: SELL needs −DI above +DI (trend with the trade) {values}."
+    elif rule == DI_AGAINST:
+        if buy and not minus_di > plus_di:
+            return False, f"{label} filter: BUY needs −DI above +DI (reversal after a fall) {values}."
+        if sell and not plus_di > minus_di:
+            return False, f"{label} filter: SELL needs +DI above −DI (reversal after a rise) {values}."
+    return True, ""
+
+
 def _indicator_checks_at_index(
     direction: logic.TradeDirection,
     idx: int,
@@ -312,6 +371,7 @@ def _indicator_checks_at_index(
     rsi: np.ndarray,
     stack: IndicatorStackConfig,
     macd: Optional[MacdArrays] = None,
+    adx: Optional[AdxArrays] = None,
 ) -> List[Tuple[bool, str]]:
     checks: List[Tuple[bool, str]] = []
     if idx < 0 or idx >= len(close):
@@ -348,6 +408,15 @@ def _indicator_checks_at_index(
         else:
             checks.append(_macd_passes(direction, idx, macd[0], macd[1], stack.macd))
 
+    adx_cfg = getattr(stack, "adx", None)
+    if adx_cfg is not None and adx_cfg.enabled and adx_cfg.apply_trade_filter:
+        if adx is None:
+            checks.append((False, "ADX filter: values were not computed — trade rejected for safety."))
+        else:
+            checks.append(_adx_passes(
+                direction, float(adx[0][idx]), float(adx[1][idx]), float(adx[2][idx]), adx_cfg,
+            ))
+
     return checks
 
 
@@ -380,7 +449,7 @@ def verify_signal_passes_indicators_at_bar(
     _, _, close, _, _, st_line, st_dir, vwap, rolling_vwap, rsi = _compute_indicator_arrays(df, stack)
     checks = _indicator_checks_at_index(
         direction, bar_index, close, st_line, st_dir, vwap, rolling_vwap, rsi, stack,
-        macd=_compute_macd_arrays(df, stack),
+        macd=_compute_macd_arrays(df, stack), adx=_compute_adx_arrays(df, stack),
     )
     ok, reason = _combine_checks(stack, checks)
     return ok, reason
@@ -421,6 +490,7 @@ def apply_indicator_filters(
     )
     ts_index = _build_timestamp_index(timestamps)
     macd = _compute_macd_arrays(df, stack)
+    adx = _compute_adx_arrays(df, stack)
 
     out: List[logic.TradeSignal] = []
     for sig in signals:
@@ -439,7 +509,7 @@ def apply_indicator_filters(
 
         checks = _indicator_checks_at_index(
             sig.direction, idx, close, st_line, st_dir, vwap, rolling_vwap, rsi, stack,
-            macd=macd,
+            macd=macd, adx=adx,
         )
         if not checks:
             out.append(sig)

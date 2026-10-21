@@ -77,7 +77,7 @@ class LiveAccount:
     # Auto Start all / Stop live at local clock (empty = off)
     schedule_start_hhmm: str = ""
     schedule_stop_hhmm: str = ""
-    # Per-account: do not mirror dry-run across other logins
+    # Read only migration value for desk files written before dry-run became per-slot.
     dry_run: bool = True
     # Optional override for data/<folder>/… (empty = derive from name)
     data_folder: str = ""
@@ -115,6 +115,14 @@ class LiveSlot:
     preset_file: str = ""
     # Telegram: when False, this slot does not send alerts (manager toggle)
     notify_enabled: bool = True
+    # Each strategy chooses its own paper/live mode. New and migrated slots are safe by default.
+    dry_run: bool = True
+    # Persisted recovery details. A process is never restarted automatically after a crash.
+    last_run_state: str = "stopped"  # stopped | running | interrupted
+    last_run_started_at: str = ""
+    last_strategy_label: str = ""
+    last_pattern_label: str = ""
+    last_journal_dir: str = ""
 
     @staticmethod
     def new(account_id: str, name: str, magic: int) -> "LiveSlot":
@@ -313,6 +321,7 @@ def desk_to_dict(desk: LiveDesk) -> Dict[str, Any]:
     for a in desk.accounts:
         row = asdict(a)
         row.pop("password", None)
+        row.pop("dry_run", None)
         accounts.append(row)
     return {
         "active_account_id": desk.active_account_id,
@@ -351,14 +360,21 @@ def desk_from_dict(raw: Optional[Dict[str, Any]]) -> LiveDesk:
             dry_run=bool(row["dry_run"]) if "dry_run" in row else True,
             data_folder=str(row.get("data_folder") or ""),
         ))
+    accounts_by_id = {a.id: a for a in desk.accounts}
     for row in raw.get("slots") or []:
         try:
             magic = int(row.get("magic") or MAGIC_BASE)
         except (TypeError, ValueError):
             magic = MAGIC_BASE
+        account_id = str(row.get("account_id") or "")
+        legacy_account = accounts_by_id.get(account_id)
+        previous_state = str(row.get("last_run_state") or "stopped")
+        # A saved running process cannot be trusted after reopening the app.
+        if previous_state == "running":
+            previous_state = "interrupted"
         desk.slots.append(LiveSlot(
             id=str(row.get("id") or uuid.uuid4())[:8],
-            account_id=str(row.get("account_id") or ""),
+            account_id=account_id,
             name=str(row.get("name") or "Slot"),
             symbol=str(row.get("symbol") or "XAUUSD"),
             timeframe=str(row.get("timeframe") or "3m"),
@@ -367,6 +383,12 @@ def desk_from_dict(raw: Optional[Dict[str, Any]]) -> LiveDesk:
             enabled=bool(row.get("enabled", True)),
             preset_file=str(row.get("preset_file") or ""),
             notify_enabled=bool(row.get("notify_enabled", True)),
+            dry_run=bool(row["dry_run"]) if "dry_run" in row else bool(getattr(legacy_account, "dry_run", True)),
+            last_run_state=previous_state,
+            last_run_started_at=str(row.get("last_run_started_at") or ""),
+            last_strategy_label=str(row.get("last_strategy_label") or ""),
+            last_pattern_label=str(row.get("last_pattern_label") or ""),
+            last_journal_dir=str(row.get("last_journal_dir") or ""),
         ))
     desk.ensure_defaults()
     if desk.slots and not desk.slots[0].account_id and desk.accounts:

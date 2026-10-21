@@ -53,7 +53,9 @@ def test_exact_settings_match_the_saved_fingerprint():
 
 
 @pytest.mark.parametrize("features", [
-    ["Custom context"], ["Actual buffer"], ["Min SL"], ["Custom context", "Actual buffer", "Min SL", "MACD"],
+    ["Custom context"], ["Actual buffer"], ["Min SL"], ["ADX"], ["MACD", "ADX"],
+    ["Custom context", "Actual buffer", "Min SL", "MACD"],
+    ["Custom context", "Actual buffer", "Min SL", "MACD", "ADX"],
 ])
 def test_run_saved_before_a_feature_existed_matches_with_that_feature_off(features):
     cfg = _config()

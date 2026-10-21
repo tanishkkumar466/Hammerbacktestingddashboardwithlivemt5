@@ -87,10 +87,12 @@ from PySide6.QtWidgets import (
 import logic
 import doji_logic
 import hammer_context_logic
+from strategy import marubozu_candle as marubozu_logic
 import backtest
 # plotting + polars are heavy (matplotlib/polars). Load lazily when plots / ledger sort run.
 import sessions
 from indicators.config import (
+    ADXConfig,
     IndicatorCombineMode,
     IndicatorStackConfig,
     MACDConfig,
@@ -99,6 +101,7 @@ from indicators.config import (
     SuperTrendConfig,
     VWAPConfig,
 )
+from indicators import adx as adx_ind
 from indicators import macd as macd_ind
 from indicators.registry import INDICATOR_REGISTRY, INDICATOR_COMBINE_HELP, INDICATOR_FILTER_LOGIC_FILE
 import live as live_trading
@@ -274,7 +277,7 @@ def _compute_param_hash(backtest_config) -> str:
 
 # Config keys added after older History runs were saved. A run saved before a feature existed
 # was hashed without its keys; with the feature switched off the engine behaves as before it existed.
-LATER_CONFIG_FEATURES = ("Custom context", "Actual buffer", "Min SL", "MACD")
+LATER_CONFIG_FEATURES = ("Custom context", "Actual buffer", "Min SL", "MACD", "ADX")
 
 
 def _drop_feature_keys(cd: dict, feature: str) -> bool:
@@ -301,6 +304,11 @@ def _drop_feature_keys(cd: dict, feature: str) -> bool:
         if (stack.get("macd") or {}).get("enabled"):
             return False
         stack.pop("macd", None)
+    elif feature == "ADX":
+        stack = cd.get("indicator_stack") or {}
+        if (stack.get("adx") or {}).get("enabled"):
+            return False
+        stack.pop("adx", None)
     return True
 
 
@@ -817,6 +825,37 @@ class RunDatabase:
             body_tol = doji.get("max_body_tol")
             dominant_wick_tol = doji.get("min_wick_tol")
             small_wick_tol = doji.get("min_wick_tol")
+        elif pattern_type == "bullish_engulfing":
+            pattern_label = "Bullish Engulfing"
+            entry_signal = "Bullish Engulfing"
+            trade_direction = doji_logic.describe_bullish_engulfing(backtest_config.strategy_config)
+            body_pct = strategy.get("min_body_ratio")
+            dominant_wick_pct = None
+            small_wick_pct = None
+            wick_side = "Green body engulfs previous red body"
+            body_tol = None
+            dominant_wick_tol = None
+            small_wick_tol = None
+        elif pattern_type == "bearish_engulfing":
+            pattern_label = "Bearish Engulfing"
+            entry_signal = "Bearish Engulfing"
+            trade_direction = doji_logic.describe_bearish_engulfing(backtest_config.strategy_config)
+            body_pct = strategy.get("min_body_ratio")
+            dominant_wick_pct = None
+            small_wick_pct = None
+            wick_side = "Red body engulfs previous green body"
+            body_tol = None
+            dominant_wick_tol = None
+            small_wick_tol = None
+        elif pattern_type == "marubozu":
+            pattern_label = "Marubozu"
+            entry_signal = "Green BUY / Red SELL Marubozu"
+            trade_direction = marubozu_logic.describe_marubozu(backtest_config.strategy_config)
+            body_pct = strategy.get("min_body_pct")
+            dominant_wick_pct = strategy.get("max_upper_wick_pct")
+            small_wick_pct = strategy.get("max_lower_wick_pct")
+            wick_side = "Upper/lower wick caps"
+            body_tol = dominant_wick_tol = small_wick_tol = None
         elif hammer_context_logic.is_context_pattern_type(pattern_type):
             if pattern_type == hammer_context_logic.PATTERN_TYPE_35:
                 pattern_label = hammer_context_logic.PATTERN_LABEL_35
@@ -1242,6 +1281,21 @@ PATTERN_REGISTRY = {
         "ratio_config_class": doji_logic.DojiRatioConfig,
         "pattern_type": "doji",
     },
+    "Bullish Engulfing": {
+        "description": "Red candle followed by a larger green candle that engulfs its body, with optional preceding downtrend context.",
+        "ratio_config_class": None,
+        "pattern_type": "bullish_engulfing",
+    },
+    "Bearish Engulfing": {
+        "description": "Green candle followed by a larger red candle that engulfs its body, with optional preceding uptrend context.",
+        "ratio_config_class": None,
+        "pattern_type": "bearish_engulfing",
+    },
+    "Marubozu": {
+        "description": "Large green BUY or red SELL candle with very small wicks and optional prior-trend context.",
+        "ratio_config_class": None,
+        "pattern_type": "marubozu",
+    },
     "Hammer with candles": {
         "description": (
             "Classic green hammer + N prior closes not below hammer low (BUY); "
@@ -1399,6 +1453,42 @@ DOJI_ONLY_FIELD_NAMES = {
     "doji_allow_green_trades", "doji_allow_red_trades",
 }
 
+ENGULFING_BODY_FIELDS = [
+    ("engulfing_min_body_ratio", "Minimum green/red body ratio", FIELD_TYPE_TEXT, None),
+    ("engulfing_require_full_body_engulf", "Require full red-body engulf?", FIELD_TYPE_CHECK, None),
+]
+ENGULFING_CONTEXT_FIELDS = [
+    ("engulfing_lookback_candles", "Prior candles in downtrend context", FIELD_TYPE_TEXT, None),
+    ("engulfing_require_downtrend_context", "Require descending prior closes?", FIELD_TYPE_CHECK, None),
+]
+ENGULFING_FIELD_NAMES = {f[0] for f in ENGULFING_BODY_FIELDS + ENGULFING_CONTEXT_FIELDS}
+
+BEARISH_ENGULFING_BODY_FIELDS = [
+    ("bearish_engulfing_min_body_ratio", "Minimum red/green body ratio", FIELD_TYPE_TEXT, None),
+    ("bearish_engulfing_require_full_body_engulf", "Require full green-body engulf?", FIELD_TYPE_CHECK, None),
+]
+BEARISH_ENGULFING_CONTEXT_FIELDS = [
+    ("bearish_engulfing_lookback_candles", "Prior candles in uptrend context", FIELD_TYPE_TEXT, None),
+    ("bearish_engulfing_require_uptrend_context", "Require ascending prior closes?", FIELD_TYPE_CHECK, None),
+]
+BEARISH_ENGULFING_FIELD_NAMES = {f[0] for f in BEARISH_ENGULFING_BODY_FIELDS + BEARISH_ENGULFING_CONTEXT_FIELDS}
+
+MARUBOZU_BODY_FIELDS = [
+    ("marubozu_min_body_pct", "Minimum body % of candle range", FIELD_TYPE_TEXT, None),
+]
+MARUBOZU_WICK_FIELDS = [
+    ("marubozu_max_upper_wick_pct", "Maximum upper wick %", FIELD_TYPE_TEXT, None),
+    ("marubozu_max_lower_wick_pct", "Maximum lower wick %", FIELD_TYPE_TEXT, None),
+]
+MARUBOZU_FIELDS = [
+    ("marubozu_lookback_candles", "Prior candles to check", FIELD_TYPE_TEXT, None),
+    ("marubozu_require_buy_downtrend_context", "BUY requires falling prior closes?", FIELD_TYPE_CHECK, None),
+    ("marubozu_require_sell_uptrend_context", "SELL requires rising prior closes?", FIELD_TYPE_CHECK, None),
+    ("marubozu_enable_buy", "Enable green BUY signals", FIELD_TYPE_CHECK, None),
+    ("marubozu_enable_sell", "Enable red SELL signals", FIELD_TYPE_CHECK, None),
+]
+MARUBOZU_FIELD_NAMES = {f[0] for f in MARUBOZU_BODY_FIELDS + MARUBOZU_WICK_FIELDS + MARUBOZU_FIELDS}
+
 DOJI_BODY_FIELDS = [
     ("doji_max_body_pct", "Max Body % (doji must be <= this)", FIELD_TYPE_TEXT, None),
     ("doji_max_body_tol", "Max Body Tolerance (+)", FIELD_TYPE_TEXT, None),
@@ -1477,6 +1567,13 @@ INDICATOR_WIDGET_GROUPS: Dict[str, List[tuple]] = {
         ("indicators_macd_source", "Calculate like", FIELD_TYPE_DROPDOWN, macd_ind.SOURCE_CHOICES),
         ("indicators_macd_apply_filter", "Apply trade filter (backtest + live)", FIELD_TYPE_CHECK, None),
     ],
+    "adx": [
+        ("indicators_adx_period", "ADX period", FIELD_TYPE_TEXT, None),
+        ("indicators_adx_min", "Min ADX (0 = off)", FIELD_TYPE_TEXT, None),
+        ("indicators_adx_max", "Max ADX (0 = off)", FIELD_TYPE_TEXT, None),
+        ("indicators_adx_di_rule", "+DI / −DI direction", FIELD_TYPE_DROPDOWN, adx_ind.DI_CHOICES),
+        ("indicators_adx_apply_filter", "Apply trade filter (backtest + live)", FIELD_TYPE_CHECK, None),
+    ],
 }
 
 
@@ -1505,6 +1602,12 @@ def default_value_for_field(name: str, sources: List) -> Any:
         attr = CONTEXT_UI_ATTR_OVERRIDES.get(name)
     if attr is None and name.startswith("doji_"):
         attr = name[len("doji_"):]
+    elif attr is None and name.startswith("engulfing_"):
+        attr = name[len("engulfing_"):]
+    elif attr is None and name.startswith("bearish_engulfing_"):
+        attr = name[len("bearish_engulfing_"):]
+    elif attr is None and name.startswith("marubozu_"):
+        attr = name[len("marubozu_"):]
     elif attr is None:
         attr = name
 
@@ -1586,6 +1689,11 @@ INDICATOR_UI_DEFAULTS = {
     "indicators_macd_cross_bars": macd_ind.DEFAULT_CROSS_BARS,
     "indicators_macd_source": macd_ind.SOURCE_TRADINGVIEW,
     "indicators_macd_apply_filter": True,
+    "indicators_adx_period": adx_ind.DEFAULT_PERIOD,
+    "indicators_adx_min": adx_ind.DEFAULT_MIN_ADX,
+    "indicators_adx_max": adx_ind.DEFAULT_MAX_ADX,
+    "indicators_adx_di_rule": adx_ind.DI_OFF,
+    "indicators_adx_apply_filter": True,
     "indicators_combine_mode": IndicatorCombineMode.ALL.value,
 }
 
@@ -1596,13 +1704,18 @@ INVERTED_ENTRY_EXIT_FIELD_NAMES = {
     "inverted_actual_buffer",
 }
 # Check fields that get an ℹ button with a worked example next to the box.
-INFO_ICON_FIELD_NAMES = {"actual_buffer", "inverted_actual_buffer", "context_buy_chain", "context_sell_chain"}
+INFO_ICON_FIELD_NAMES = {
+    "actual_buffer", "inverted_actual_buffer", "context_buy_chain", "context_sell_chain",
+    "trailing_stop_enabled",
+}
 HAMMER_ONLY_FIELD_NAMES = {
     f[0] for f in HAMMER_SHAPE_FIELDS + DIRECTION_FIELDS
 } | INVERTED_ENTRY_EXIT_FIELD_NAMES
 PATTERN_SPECIFIC_FIELD_NAMES = (
     HAMMER_ONLY_FIELD_NAMES | DOJI_ONLY_FIELD_NAMES
-    | HAMMER_WITH_CANDLES_SHAPE_FIELD_NAMES | CONTEXT_PATTERN_FIELD_NAMES
+    | HAMMER_WITH_CANDLES_SHAPE_FIELD_NAMES | CONTEXT_PATTERN_FIELD_NAMES | ENGULFING_FIELD_NAMES
+    | BEARISH_ENGULFING_FIELD_NAMES
+    | MARUBOZU_FIELD_NAMES
 )
 
 
@@ -1639,7 +1752,15 @@ def _field_visible_for_pattern(name: str, pattern: str) -> bool:
         return is_hwc
     if name in DOJI_ONLY_FIELD_NAMES:
         return pattern == "Doji"
+    if name in ENGULFING_FIELD_NAMES:
+        return pattern == "Bullish Engulfing"
+    if name in BEARISH_ENGULFING_FIELD_NAMES:
+        return pattern == "Bearish Engulfing"
+    if name in MARUBOZU_FIELD_NAMES:
+        return pattern == "Marubozu"
     if name in HAMMER_ONLY_FIELD_NAMES:
+        if name in INVERTED_ENTRY_EXIT_FIELD_NAMES and pattern == "Marubozu":
+            return True
         if name in DIRECTION_FIELD_NAMES or name in HAMMER_RATIO_FIELD_NAMES:
             return pattern == "Hammer"
         return pattern == "Hammer" or is_hwc
@@ -1678,6 +1799,13 @@ DOJI_ENTRY_EXIT_FIELDS = [
     ("sl_buffer_pct", "SL Buffer %", FIELD_TYPE_TEXT, None),
     ("sl_buffer_flat", "SL Buffer Flat ($)", FIELD_TYPE_TEXT, None),
     ("actual_buffer", "Actual Buffer (TP ignores buffer)", FIELD_TYPE_CHECK, None),
+]
+
+TRAILING_STOP_FIELDS = [
+    ("trailing_stop_enabled", "Enable RR trailing stop?", FIELD_TYPE_CHECK, None),
+    ("trailing_break_even_rr", "Move SL to break-even at RR", FIELD_TYPE_TEXT, None),
+    ("trailing_lock_rr", "RR locked in after trigger", FIELD_TYPE_TEXT, None),
+    ("trailing_distance_rr", "Trailing distance (RR)", FIELD_TYPE_TEXT, None),
 ]
 
 RISK_CONTROL_FIELDS = [
@@ -1979,6 +2107,14 @@ FIELD_HELP: Dict[str, str] = {
     "doji_red_direction": "When Direction Mode is CANDLE_COLOR: trade direction if the doji closes red.",
     "doji_allow_green_trades": "When off, green dojis never produce a trade (CANDLE_COLOR mode).",
     "doji_allow_red_trades": "When off, red dojis never produce a trade (CANDLE_COLOR mode).",
+    "engulfing_min_body_ratio": "The green candle body divided by the preceding red candle body. 1.0 means the green body must be at least as large.",
+    "engulfing_require_full_body_engulf": "When on, the green candle must open at or below the red close and close at or above the red open.",
+    "engulfing_lookback_candles": "How many candles before the red candle must form falling closes. 0 disables the prior-candle context check.",
+    "engulfing_require_downtrend_context": "When on, the configured prior candles must each close below the candle before them, leading into the red candle.",
+    "bearish_engulfing_min_body_ratio": "The red candle body divided by the preceding green candle body. 1.0 means the red body must be at least as large.",
+    "bearish_engulfing_require_full_body_engulf": "When on, the red candle must open at or above the green close and close at or below the green open.",
+    "bearish_engulfing_lookback_candles": "How many candles before the green candle must form rising closes. 0 disables the prior-candle context check.",
+    "bearish_engulfing_require_uptrend_context": "When on, the configured prior candles must each close above the candle before them, leading into the green candle.",
     "indicators_combine_mode": "When two or more indicators are added: ALL = every filter must pass; ANY = at least one.",
     "green_direction": "Legacy field — use Classic/Inverted green dropdowns on the Direction tab.",
     "red_direction": "Legacy field — use Classic/Inverted red dropdowns on the Direction tab.",
@@ -2148,6 +2284,24 @@ FIELD_HELP: Dict[str, str] = {
     "indicators_macd_apply_filter": (
         "On: block trades that fail the chosen MACD rule (backtest + live). Off: MACD is computed and logged only."
     ),
+    "indicators_adx_period": (
+        "Wilder ADX length (TradingView “ADX and DI” / MT5 “ADX Wilder”). Default 14. "
+        "ADX measures trend STRENGTH, not direction."
+    ),
+    "indicators_adx_min": (
+        "Trade only when ADX is at or above this (example 15 = skip dead, flat markets). 0 = off."
+    ),
+    "indicators_adx_max": (
+        "Trade only when ADX is at or below this (example 25 = skip hammers that fight a strong trend). 0 = off."
+    ),
+    "indicators_adx_di_rule": (
+        "Off: direction not checked. "
+        "With the trade: BUY needs +DI > −DI, SELL needs −DI > +DI (trade with the trend). "
+        "Against the trade: BUY needs −DI > +DI, SELL needs +DI > −DI (reversal after the move)."
+    ),
+    "indicators_adx_apply_filter": (
+        "On: block trades that fail Min / Max ADX or the DI rule (backtest + live). Off: ADX is computed and logged only."
+    ),
     "entry_rule": (
         "Classic hammer entry: next candle open/close, or this candle’s close / high / low. "
         "Backtest: a close / high / low price only fills once price trades there "
@@ -2204,6 +2358,19 @@ FIELD_HELP: Dict[str, str] = {
         "• On: target 4000 − 2 × 40 = 3920 (80 points). SL stays 4050, so you risk 50 to make 80.\n\n"
         "Max SL / Min SL and position size still use the full 50-point SL. "
         "Only works with Stop Loss Mode 'Signal candle low/high + buffer' (a fixed SL has no buffer)."
+    ),
+    "trailing_stop_enabled": (
+        "RR trailing stop: turn this on to raise the stop loss after price moves in your favour. "
+        "It applies to both BUY and SELL trades, while the original take-profit stays in place.\n\n"
+        "1. Move SL to break-even at RR: the profit multiple that activates trailing.\n"
+        "2. RR locked in after trigger: the minimum profit protected once trailing starts (0 = entry/break-even).\n"
+        "3. Trailing distance (RR): how far the stop stays behind the best price after activation.\n\n"
+        "Example BUY: entry 100, SL 90 means 1R = 10. With trigger 1R, lock 0R and distance 0.5R, "
+        "a candle reaching 110 activates trailing; the next candle uses SL 105. If price later reaches 120, "
+        "the stop can rise to 115. A SELL works in the opposite direction.\n\n"
+        "Backtest changes the stop only after a candle reaches the trigger, so it does not assume a favourable "
+        "price order inside one candle. Live trading uses the current broker price and records each stop update "
+        "in the Live log."
     ),
     "enable_risk_limit": ("On: trades whose stop-loss distance is above the timeframe's Max SL, or below its "
                           "Min SL (0 = no minimum), are skipped."),
@@ -2757,15 +2924,22 @@ class CandleWidget(QWidget):
         self.small_pct = 20.0
         self.wick_side = "LOWER"
         self.is_green = True
+        self.engulfing_pair = None
         self.setMinimumSize(120, 160)
 
     def set_shape(self, body_pct, dominant_pct, small_pct, wick_side, is_green):
+        self.engulfing_pair = None
         self.body_pct = body_pct
         self.dominant_pct = dominant_pct
         self.small_pct = small_pct
         self.wick_side = wick_side
         self.is_green = is_green
         self.update()  # triggers a repaint
+
+    def set_engulfing_pair(self, previous_is_green: bool, current_is_green: bool, body_ratio: float):
+        """Draw the two bodies used by an engulfing pattern, not a substitute candle."""
+        self.engulfing_pair = (previous_is_green, current_is_green, max(1.0, float(body_ratio)))
+        self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -2775,6 +2949,22 @@ class CandleWidget(QWidget):
         painter.fillRect(0, 0, w, h, QColor("#FFFFFF"))
         painter.setPen(QPen(QColor("#CCCCCC"), 1))
         painter.drawRect(0, 0, w - 1, h - 1)
+
+        if self.engulfing_pair is not None:
+            previous_green, current_green, ratio = self.engulfing_pair
+            center_y, span = h / 2, max(28.0, h * 0.48)
+            previous_h = max(18.0, min(span * 0.62, span / ratio))
+            current_h = min(span, max(previous_h * ratio, previous_h + 12.0))
+            for x, body_h, is_green in (
+                (w * 0.34, previous_h, previous_green), (w * 0.66, current_h, current_green),
+            ):
+                top, bottom = center_y - body_h / 2, center_y + body_h / 2
+                painter.setPen(QPen(QColor("#555555"), 2))
+                painter.drawLine(int(x), int(top - 20), int(x), int(bottom + 20))
+                painter.setPen(QPen(QColor("#333333"), 1.5))
+                painter.setBrush(QBrush(QColor("#2ECC71") if is_green else QColor("#E74C3C")))
+                painter.drawRect(int(x - w * 0.12), int(top), int(w * 0.24), int(body_h))
+            return
 
         total = self.body_pct + self.dominant_pct + self.small_pct
         if total <= 0:
@@ -5423,7 +5613,8 @@ class LiveSlotDialog(QDialog):
             "the Strategy column shows that name so you always know what is running. "
             "<b>Timeframe list only shows TFs enabled in that preset</b> "
             "(or currently checked on the Timeframes tab if you use Parameters panel). "
-            "Leave preset empty only if you want whatever is currently on Backtest Parameters."
+            "Leave preset empty only if you want whatever is currently on Backtest Parameters. "
+            "Dry run is also per slot, so one strategy can paper-trade while another is live."
         )
         hint.setWordWrap(True)
         hint.setTextFormat(Qt.RichText)
@@ -5438,6 +5629,9 @@ class LiveSlotDialog(QDialog):
         self.tf_hint.setWordWrap(True)
         self.lots_edit = QLineEdit(str(slot.volume if slot else "0.01"))
         self.magic_edit = QLineEdit(str(slot.magic if slot else live_accounts.MAGIC_BASE))
+        self.dry_run_cb = QCheckBox("Dry run (no real orders)")
+        self.dry_run_cb.setChecked(True if slot is None else bool(getattr(slot, "dry_run", True)))
+        self.dry_run_cb.setToolTip("This setting belongs to this slot only. Uncheck only when this strategy may send real MT5 orders.")
         self.preset_combo = QComboBox()
         self.preset_combo.addItem("Parameters panel (no saved preset)", "")
         for label, filename in (preset_choices or []):
@@ -5454,6 +5648,17 @@ class LiveSlotDialog(QDialog):
         form.addRow("", self.tf_hint)
         form.addRow("Lots", self.lots_edit)
         form.addRow("Magic", self.magic_edit)
+        form.addRow("Order safety", self.dry_run_cb)
+        if slot and getattr(slot, "last_run_started_at", ""):
+            last = (
+                f"Last state: {getattr(slot, 'last_run_state', 'stopped')} · "
+                f"{slot.last_strategy_label or slot.preset_file or 'Parameters panel'} · "
+                f"started {slot.last_run_started_at}"
+            )
+            recovered = QLabel(last)
+            recovered.setObjectName("sectionHint")
+            recovered.setWordWrap(True)
+            form.addRow("Recovered live state", recovered)
         layout.addLayout(form)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
@@ -5527,6 +5732,7 @@ class LiveSlotDialog(QDialog):
             "volume": self.lots_edit.text().strip() or "0.01",
             "magic": magic,
             "preset_file": str(self.preset_combo.currentData() or ""),
+            "dry_run": self.dry_run_cb.isChecked(),
         }
 
 
@@ -6058,6 +6264,8 @@ class LiveManagerDialog(QDialog):
                     if slot.id in getattr(dash, "_live_stopping_slots", set())
                     else "RUNNING"
                 )
+            elif getattr(slot, "last_run_state", "") == "interrupted":
+                status = "recovery needed"
             else:
                 status = "stopped"
             values = [
@@ -6160,7 +6368,7 @@ class LiveSettingsDialog(QDialog):
             "<b>Strategy</b> comes from Backtest Parameters. "
             "<b>MT5 login</b> is on the Live panel (Active account / Add account) — not here.<br>"
             "This dialog is order type, safety caps, and poll/history. "
-            "<b>Dry run</b> is on the Live panel. Click <b>Save</b> when done."
+            "<b>Dry run</b> is set in Edit slot. Click <b>Save</b> when done."
         )
         intro.setWordWrap(True)
         intro.setTextFormat(Qt.RichText)
@@ -7269,15 +7477,6 @@ class BacktestDashboard(QMainWindow):
         live_menu.addSeparator()
         perf_menu = live_menu.addMenu("Performance")
 
-        self._live_action_dry_run = QAction("Dry run (log signals only — no orders)", self)
-        self._live_action_dry_run.setCheckable(True)
-        self._live_action_dry_run.setChecked(True)
-        self._live_action_dry_run.setToolTip(
-            "Leave on while testing. Turn off only when you intend to send real orders to MT5."
-        )
-        self._live_action_dry_run.triggered.connect(self._on_live_performance_menu_changed)
-        perf_menu.addAction(self._live_action_dry_run)
-
         self._live_action_thread_pool = QAction("Thread pool for signal CPU", self)
         self._live_action_thread_pool.setCheckable(True)
         self._live_action_thread_pool.setChecked(True)
@@ -7383,11 +7582,9 @@ class BacktestDashboard(QMainWindow):
         self._open_folder(path)
 
     def _live_dry_run_checked(self) -> bool:
-        """Dry-run for the focused account (not a global flag across all logins)."""
-        acc_id = getattr(self, "_focused_live_account_id", None) or (
-            self._live_desk.active_account_id if getattr(self, "_live_desk", None) else ""
-        )
-        return self._account_dry_run_checked(str(acc_id or ""))
+        """Dry-run belongs to the selected strategy slot, never the whole account."""
+        slot = self._selected_live_slot()
+        return bool(getattr(slot, "dry_run", True)) if slot is not None else True
 
     def _account_dry_run_checked(self, account_id: str) -> bool:
         boxes = getattr(self, "_live_account_dry", None) or {}
@@ -7417,17 +7614,6 @@ class BacktestDashboard(QMainWindow):
         return False
 
     def _on_live_performance_menu_changed(self):
-        if hasattr(self, "live_dry_run_cb") and hasattr(self, "_live_action_dry_run"):
-            self.live_dry_run_cb.blockSignals(True)
-            self.live_dry_run_cb.setChecked(self._live_action_dry_run.isChecked())
-            self.live_dry_run_cb.blockSignals(False)
-        # Toolbar dry-run applies only to the focused account
-        if hasattr(self, "_live_action_dry_run"):
-            self._set_account_dry_run(
-                getattr(self, "_focused_live_account_id", None)
-                or self._live_desk.active_account_id,
-                self._live_action_dry_run.isChecked(),
-            )
         self._save_live_settings()
         self._refresh_live_perf_hint()
 
@@ -7834,6 +8020,9 @@ class BacktestDashboard(QMainWindow):
         defaults_doji_shape = doji_logic.DojiRatioConfig()
         defaults_strategy = logic.StrategyConfig()
         defaults_doji_strategy = doji_logic.DojiStrategyConfig()
+        defaults_engulfing = doji_logic.BullishEngulfingConfig()
+        defaults_bearish_engulfing = doji_logic.BearishEngulfingConfig()
+        defaults_marubozu = marubozu_logic.MarubozuConfig()
         defaults_backtest = backtest.BacktestConfig()
         defaults_backtest.data_root = DEFAULT_DATA_DIR
         defaults_context = hammer_context_logic.HammerContextConfig()
@@ -7877,6 +8066,16 @@ class BacktestDashboard(QMainWindow):
                     lay.setRowStretch(lay.rowCount(), 1)
                 else:
                     lay.addWidget(self._context_custom_box)
+        self._param_tab_engulfing_context = tabs.count()
+        engulf_tab = self._make_field_tab(ENGULFING_CONTEXT_FIELDS, defaults_engulfing, live_preview=True)
+        tabs.addTab(engulf_tab, "Engulfing Context")
+        self._param_tab_bearish_engulfing_context = tabs.count()
+        bearish_engulf_tab = self._make_field_tab(
+            BEARISH_ENGULFING_CONTEXT_FIELDS, defaults_bearish_engulfing, live_preview=True,
+        )
+        tabs.addTab(bearish_engulf_tab, "Bearish Engulfing Context")
+        self._param_tab_marubozu = tabs.count()
+        tabs.addTab(self._make_field_tab(MARUBOZU_FIELDS, defaults_marubozu, live_preview=True), "Marubozu")
         self._param_tab_hammer_direction = tabs.count()
         tabs.addTab(self._make_field_tab(
             DIRECTION_FIELDS,
@@ -7981,6 +8180,9 @@ class BacktestDashboard(QMainWindow):
         """Show hammer / doji / hammer-context fields depending on the selected pattern."""
         pattern = self.pattern_combo.currentText() if hasattr(self, "pattern_combo") else "Hammer"
         is_doji = pattern == "Doji"
+        is_engulfing = pattern == "Bullish Engulfing"
+        is_bearish_engulfing = pattern == "Bearish Engulfing"
+        is_marubozu = pattern == "Marubozu"
         is_hammer_with_candles = hammer_context_logic.is_context_pattern_label(pattern)
         is_plain_hammer = pattern == "Hammer"
 
@@ -7996,6 +8198,16 @@ class BacktestDashboard(QMainWindow):
                 self._set_tolerance_hint(
                     "Loosest and tightest candles your current doji tolerance "
                     "settings will still accept."
+                )
+            elif is_engulfing:
+                self._set_tolerance_hint(
+                    "The green candle must engulf the preceding red body; the Engulfing Context tab "
+                    "optionally requires falling closes before that red candle."
+                )
+            elif is_bearish_engulfing:
+                self._set_tolerance_hint(
+                    "The red candle must engulf the preceding green body; the Bearish Engulfing Context tab "
+                    "optionally requires rising closes before that green candle."
                 )
             elif is_hammer_with_candles:
                 self._set_tolerance_hint(
@@ -8014,11 +8226,22 @@ class BacktestDashboard(QMainWindow):
             self.parameter_tabs.setTabVisible(self._param_tab_doji_direction, is_doji)
             if hasattr(self, "_param_tab_context"):
                 self.parameter_tabs.setTabVisible(self._param_tab_context, is_hammer_with_candles)
+            if hasattr(self, "_param_tab_engulfing_context"):
+                self.parameter_tabs.setTabVisible(self._param_tab_engulfing_context, is_engulfing)
+            if hasattr(self, "_param_tab_bearish_engulfing_context"):
+                self.parameter_tabs.setTabVisible(
+                    self._param_tab_bearish_engulfing_context, is_bearish_engulfing,
+                )
+            if hasattr(self, "_param_tab_marubozu"):
+                self.parameter_tabs.setTabVisible(self._param_tab_marubozu, is_marubozu)
         if hasattr(self, "_entry_exit_inverted_box"):
-            self._entry_exit_inverted_box.setVisible(is_plain_hammer or is_hammer_with_candles)
+            self._entry_exit_inverted_box.setVisible(is_plain_hammer or is_hammer_with_candles or is_marubozu)
         if hasattr(self, "_entry_exit_classic_box"):
-            if is_doji:
+            if is_doji or is_engulfing or is_bearish_engulfing or is_marubozu:
                 self._entry_exit_classic_box.setTitle("Entry / stop")
+                if is_marubozu:
+                    self._entry_exit_classic_box.setTitle("BUY — green Marubozu")
+                    self._entry_exit_inverted_box.setTitle("SELL — red Marubozu")
             elif not is_hammer_with_candles:
                 self._entry_exit_classic_box.setTitle("Classic hammer")
                 self._entry_exit_inverted_box.setTitle("Inverted hammer")
@@ -8028,6 +8251,18 @@ class BacktestDashboard(QMainWindow):
                     self._entry_exit_hint,
                     "Doji uses these entry and stop settings for every signal.",
                 )
+            elif is_engulfing:
+                self._set_info_tip(
+                    self._entry_exit_hint,
+                    "Bullish Engulfing uses these entry and stop settings for every BUY signal.",
+                )
+            elif is_bearish_engulfing:
+                self._set_info_tip(
+                    self._entry_exit_hint,
+                    "Bearish Engulfing uses these entry and stop settings for every SELL signal.",
+                )
+            elif is_marubozu:
+                self._set_info_tip(self._entry_exit_hint, "Marubozu uses these entry and stop settings for BUY and SELL signals.")
             elif not is_hammer_with_candles:
                 self._set_info_tip(
                     self._entry_exit_hint,
@@ -8056,6 +8291,12 @@ class BacktestDashboard(QMainWindow):
             self._plain_body_box.setVisible(is_plain_hammer or is_doji)
         if hasattr(self, "_plain_wicks_box"):
             self._plain_wicks_box.setVisible(is_plain_hammer or is_doji)
+        if hasattr(self, "_engulf_body_box"):
+            self._engulf_body_box.setVisible(is_engulfing or is_bearish_engulfing)
+        if hasattr(self, "_marubozu_body_box"):
+            self._marubozu_body_box.setVisible(is_marubozu)
+        if hasattr(self, "_marubozu_wicks_box"):
+            self._marubozu_wicks_box.setVisible(is_marubozu)
 
     def _make_body_tab(self, defaults_shape, defaults_doji_shape, defaults_context) -> QWidget:
         """Body tab: separate BUY/SELL boxes for Hammer with candles; plain fields for Hammer/Doji."""
@@ -8113,6 +8354,19 @@ class BacktestDashboard(QMainWindow):
         )
         layout.addWidget(plain_box)
         self._plain_body_box = plain_box
+
+        engulf_body_box = QGroupBox("Bullish / Bearish Engulfing body rules")
+        engulf_body_grid = QGridLayout(engulf_body_box)
+        self._add_fields_to_grid(engulf_body_grid, ENGULFING_BODY_FIELDS + BEARISH_ENGULFING_BODY_FIELDS,
+                                 doji_logic.BullishEngulfingConfig(), doji_logic.BearishEngulfingConfig(), live_preview=True, columns_per_row=2)
+        layout.addWidget(engulf_body_box)
+        self._engulf_body_box = engulf_body_box
+
+        marubozu_body_box = QGroupBox("Marubozu body rule")
+        marubozu_body_grid = QGridLayout(marubozu_body_box)
+        self._add_fields_to_grid(marubozu_body_grid, MARUBOZU_BODY_FIELDS, marubozu_logic.MarubozuConfig(), live_preview=True, columns_per_row=2)
+        layout.addWidget(marubozu_body_box)
+        self._marubozu_body_box = marubozu_body_box
 
         layout.addStretch(1)
         scroll.setWidget(inner)
@@ -8186,6 +8440,12 @@ class BacktestDashboard(QMainWindow):
         )
         layout.addWidget(plain_box)
         self._plain_wicks_box = plain_box
+
+        marubozu_wicks_box = QGroupBox("Marubozu wick limits")
+        marubozu_wicks_grid = QGridLayout(marubozu_wicks_box)
+        self._add_fields_to_grid(marubozu_wicks_grid, MARUBOZU_WICK_FIELDS, marubozu_logic.MarubozuConfig(), live_preview=True, columns_per_row=2)
+        layout.addWidget(marubozu_wicks_box)
+        self._marubozu_wicks_box = marubozu_wicks_box
 
         layout.addStretch(1)
         scroll.setWidget(inner)
@@ -8768,6 +9028,25 @@ class BacktestDashboard(QMainWindow):
         self._entry_exit_hint = hint
         self._entry_exit_classic_box = classic_box
         self._entry_exit_inverted_box = inverted_box
+
+        trailing_box = QGroupBox("Optional RR trailing stop — applies to BUY and SELL rows")
+        trailing_grid = QGridLayout(trailing_box)
+        trailing_grid.setContentsMargins(12, 16, 12, 12)
+        trailing_grid.setHorizontalSpacing(20)
+        trailing_grid.setVerticalSpacing(10)
+        self._add_fields_to_grid(trailing_grid, TRAILING_STOP_FIELDS, backtest.BacktestConfig(), live_preview=True)
+        layout.addWidget(trailing_box)
+        self._trailing_stop_box = trailing_box
+        toggle = self.field_widgets.get("trailing_stop_enabled")
+        def refresh_trailing_fields(*_args):
+            enabled = bool(toggle.isChecked()) if isinstance(toggle, QCheckBox) else False
+            for name, _, _, _ in TRAILING_STOP_FIELDS[1:]:
+                for widget in (self.field_widgets.get(name), self.field_labels.get(name)):
+                    if widget is not None:
+                        widget.setVisible(enabled)
+        if isinstance(toggle, QCheckBox):
+            toggle.stateChanged.connect(refresh_trailing_fields)
+        refresh_trailing_fields()
         layout.addStretch(1)
         scroll.setWidget(inner)
         return scroll
@@ -9652,13 +9931,21 @@ class BacktestDashboard(QMainWindow):
         return outer
 
     def _sync_preview_toolbar_for_pattern(self):
-        """Hammer vs Doji: show the right preview controls and refresh summary."""
+        """Show only the preview controls that apply to the selected pattern."""
         if not hasattr(self, "preview_toolbar_intro"):
             return
         pattern = self.pattern_combo.currentText() if hasattr(self, "pattern_combo") else "Hammer"
         is_doji = pattern == "Doji"
+        is_engulfing = pattern == "Bullish Engulfing"
+        is_bearish_engulfing = pattern == "Bearish Engulfing"
+        is_marubozu = pattern == "Marubozu"
+        if is_engulfing or is_bearish_engulfing:
+            self._preview_trade_side = "BUY" if is_engulfing else "SELL"
+        for widget in (getattr(self, "preview_side_buy_btn", None), getattr(self, "preview_side_sell_btn", None)):
+            if widget is not None:
+                widget.setVisible(not (is_engulfing or is_bearish_engulfing))
         if hasattr(self, "preview_hammer_shape_row"):
-            self.preview_hammer_shape_row.setVisible(not is_doji)
+            self.preview_hammer_shape_row.setVisible(not is_doji and not is_engulfing and not is_bearish_engulfing and not is_marubozu)
         if is_doji:
             self._set_info_tip(
                 self.preview_toolbar_intro,
@@ -9667,6 +9954,20 @@ class BacktestDashboard(QMainWindow):
                 "direction comes from Doji Direction (same rules as backtest and live). "
                 "Pattern In Context updates with these toggles.",
             )
+        elif is_engulfing:
+            self._set_info_tip(
+                self.preview_toolbar_intro,
+                "Bullish Engulfing always creates a BUY setup: a green body engulfs the preceding red body. "
+                "The Engulfing Context tab controls the earlier falling-close check.",
+            )
+        elif is_bearish_engulfing:
+            self._set_info_tip(
+                self.preview_toolbar_intro,
+                "Bearish Engulfing always creates a SELL setup: a red body engulfs the preceding green body. "
+                "The Bearish Engulfing Context tab controls the earlier rising-close check.",
+            )
+        elif is_marubozu:
+            self._set_info_tip(self.preview_toolbar_intro, "Preview green BUY or red SELL marubozu candles. The Marubozu tab controls body, wick, and prior-trend context rules.")
         else:
             self._set_info_tip(
                 self.preview_toolbar_intro,
@@ -9726,6 +10027,18 @@ class BacktestDashboard(QMainWindow):
         if pattern == "Doji":
             self.preview_summary_label.setText(
                 f"Preview: {color_word} doji · {trade_side} trade · {detection_line}"
+            )
+        elif pattern == "Bullish Engulfing":
+            self.preview_summary_label.setText(
+                f"Preview: green engulfing candle · BUY trade · {detection_line}"
+            )
+        elif pattern == "Bearish Engulfing":
+            self.preview_summary_label.setText(
+                f"Preview: red engulfing candle · SELL trade · {detection_line}"
+            )
+        elif pattern == "Marubozu":
+            self.preview_summary_label.setText(
+                f"Preview: {'green BUY' if is_green else 'red SELL'} marubozu · {detection_line}"
             )
         elif hammer_context_logic.is_context_pattern_label(pattern):
             self.preview_summary_label.setText(
@@ -9946,8 +10259,95 @@ class BacktestDashboard(QMainWindow):
             self._redraw_hammer_context_preview()
         elif pattern == "Doji":
             self._redraw_doji_candle_preview()
+        elif pattern == "Bullish Engulfing":
+            self._redraw_bullish_engulfing_preview()
+        elif pattern == "Bearish Engulfing":
+            self._redraw_bearish_engulfing_preview()
+        elif pattern == "Marubozu":
+            self._redraw_marubozu_preview()
         else:
             self._redraw_hammer_candle_preview()
+
+    def _redraw_bullish_engulfing_preview(self):
+        """Show the green engulfing candle and its configured preceding-candle context."""
+        try:
+            cfg = self._build_bullish_engulfing_strategy_config()
+        except Exception:
+            cfg = doji_logic.BullishEngulfingConfig()
+        # The ratio compares this body with a separate red candle, so use a clear,
+        # illustrative green body here instead of implying a wick requirement.
+        body_pct, lower_wick, upper_wick = 60.0, 20.0, 20.0
+        self.candle_widget.set_engulfing_pair(False, True, cfg.min_body_ratio)
+        self.tolerance_widget_min.set_engulfing_pair(False, True, cfg.min_body_ratio)
+        self.tolerance_label_min.setText("Signal candle\nGreen body engulfs prior red body")
+        self.tolerance_widget_max.set_engulfing_pair(False, True, max(cfg.min_body_ratio, 1.25))
+        self.tolerance_label_max.setText(f"Body ratio ≥ {cfg.min_body_ratio:g}\nNo wick rule")
+        detail = doji_logic.describe_bullish_engulfing(cfg)
+        self._update_preview_summary_label(
+            pattern="Bullish Engulfing", variant="BULLISH_ENGULFING", is_green=True,
+            trade_side="BUY", detection_line=detail,
+        )
+        if hasattr(self, "tolerance_hint_label"):
+            self._set_tolerance_hint(
+                "The preview shows the green signal candle. Detection also requires the preceding "
+                f"red body and {cfg.lookback_candles if cfg.require_downtrend_context else 0} falling prior close(s)."
+            )
+        self._update_context_charts(
+            body_pct, lower_wick, upper_wick, "LOWER", True, is_doji=False,
+            hammer_variant="CLASSIC", preview_trade_side="BUY",
+            context_lookback=cfg.lookback_candles if cfg.require_downtrend_context else 0,
+            **self._preview_entry_exit_kwargs(True, "CLASSIC"),
+        )
+
+    def _redraw_bearish_engulfing_preview(self):
+        """Show the preceding green body fully engulfed by the red SELL signal body."""
+        try:
+            cfg = self._build_bearish_engulfing_strategy_config()
+        except Exception:
+            cfg = doji_logic.BearishEngulfingConfig()
+        body_pct, lower_wick, upper_wick = 60.0, 20.0, 20.0
+        self.candle_widget.set_engulfing_pair(True, False, cfg.min_body_ratio)
+        self.tolerance_widget_min.set_engulfing_pair(True, False, cfg.min_body_ratio)
+        self.tolerance_label_min.setText("Signal candle\nRed body engulfs prior green body")
+        self.tolerance_widget_max.set_engulfing_pair(True, False, max(cfg.min_body_ratio, 1.25))
+        self.tolerance_label_max.setText(f"Body ratio ≥ {cfg.min_body_ratio:g}\nNo wick rule")
+        detail = doji_logic.describe_bearish_engulfing(cfg)
+        self._update_preview_summary_label(
+            pattern="Bearish Engulfing", variant="BEARISH_ENGULFING", is_green=False,
+            trade_side="SELL", detection_line=detail,
+        )
+        if hasattr(self, "tolerance_hint_label"):
+            self._set_tolerance_hint(
+                "The preview shows both engulfing bodies. Detection also requires the preceding "
+                f"green body and {cfg.lookback_candles if cfg.require_uptrend_context else 0} rising prior close(s)."
+            )
+        self._update_context_charts(
+            body_pct, lower_wick, upper_wick, "UPPER", False, is_doji=False,
+            hammer_variant="INVERTED", preview_trade_side="SELL",
+            context_lookback=cfg.lookback_candles if cfg.require_uptrend_context else 0,
+            **self._preview_entry_exit_kwargs(True, "CLASSIC"),
+        )
+
+    def _redraw_marubozu_preview(self):
+        try:
+            cfg = self._build_marubozu_strategy_config()
+        except Exception:
+            cfg = marubozu_logic.MarubozuConfig()
+        trade_side = getattr(self, "_preview_trade_side", "BUY")
+        is_green = trade_side != "SELL"
+        body = cfg.min_body_pct
+        upper, lower = cfg.max_upper_wick_pct, cfg.max_lower_wick_pct
+        self.candle_widget.set_shape(body, lower, upper, "LOWER", is_green)
+        self.tolerance_widget_min.set_shape(body, lower, upper, "LOWER", is_green)
+        self.tolerance_label_min.setText(f"Valid marubozu\nBody ≥ {body:g}%")
+        self.tolerance_widget_max.set_shape(100.0, 0.0, 0.0, "LOWER", is_green)
+        self.tolerance_label_max.setText("Perfect marubozu\nNo upper or lower wick")
+        detail = marubozu_logic.describe_marubozu(cfg)
+        self._update_preview_summary_label(pattern="Marubozu", variant="MARUBOZU", is_green=is_green, trade_side=trade_side, detection_line=detail)
+        self._update_context_charts(body, lower, upper, "LOWER", is_green, is_doji=False,
+            hammer_variant="CLASSIC" if is_green else "INVERTED", preview_trade_side=trade_side,
+            context_lookback=cfg.lookback_candles if (cfg.require_buy_downtrend_context if is_green else cfg.require_sell_uptrend_context) else 0,
+            **self._preview_entry_exit_kwargs(False, "CLASSIC" if is_green else "INVERTED"))
 
     def _on_context_preview_tab_changed(self, _index: int = 0):
         """Repaint only the newly visible timeframe chart (args cached from last redraw)."""
@@ -10573,7 +10973,7 @@ class BacktestDashboard(QMainWindow):
         outer.addWidget(self._make_info_icon(
             "Add indicators from the dropdown (required — adding alone enables them), tune parameters, "
             "and keep “Apply trade filter (backtest + live)” checked to block trades that fail "
-            "SuperTrend / VWAP / Rolling VWAP / RSI / MACD on the same timeframe as live trading. "
+            "SuperTrend / VWAP / Rolling VWAP / RSI / MACD / ADX on the same timeframe as live trading. "
             "Stop and Start live after changes.",
             label="How Indicators works",
         ))
@@ -10586,7 +10986,7 @@ class BacktestDashboard(QMainWindow):
         open_code_btn = QPushButton("Open filter logic file")
         open_code_btn.setObjectName("secondaryButton")
         open_code_btn.setToolTip(
-            f"Opens {INDICATOR_FILTER_LOGIC_FILE} in your editor — edit _supertrend_passes / _vwap_passes / _rolling_vwap_passes / _rsi_passes / _macd_passes to change behavior."
+            f"Opens {INDICATOR_FILTER_LOGIC_FILE} in your editor — edit _supertrend_passes / _vwap_passes / _rolling_vwap_passes / _rsi_passes / _macd_passes / _adx_passes to change behavior."
         )
         open_code_btn.clicked.connect(self._open_indicator_filter_logic_file)
         logic_row.addWidget(rules_btn)
@@ -11264,19 +11664,9 @@ class BacktestDashboard(QMainWindow):
         self.live_settings_btn.setObjectName("secondaryButton")
         self.live_settings_btn.setToolTip("Order type, safety caps, poll/history — not MT5 login.")
         self.live_settings_btn.clicked.connect(self._open_live_settings)
-        self.live_dry_run_cb = QCheckBox("Dry run (no orders)")
-        _pri = self._live_desk.account_by_id(self._primary_live_account_id)
-        self.live_dry_run_cb.setChecked(bool(getattr(_pri, "dry_run", True)) if _pri else True)
-        self.live_dry_run_cb.setToolTip(
-            "This account only — signals are logged, MT5 orders are not sent. "
-            "Does not change dry-run on other Live tabs."
-        )
-        self.live_dry_run_cb.toggled.connect(self._on_live_dry_run_checkbox)
-        self._live_account_dry[self._primary_live_account_id] = self.live_dry_run_cb
         root.addWidget(self._make_account_advanced_box(
-            "Advanced (dry run · settings · MT5)",
+            "Advanced (settings · MT5)",
             [
-                self.live_dry_run_cb,
                 self.live_settings_btn,
                 self.live_edit_account_btn,
                 self.live_add_account_btn,
@@ -11287,7 +11677,8 @@ class BacktestDashboard(QMainWindow):
         desk_layout = QVBoxLayout(desk_box)
         desk_layout.addWidget(self._make_info_icon(
             "Each row is one bot on this MT5 login.\n"
-            "Edit slot → assign a Strategy preset (save from Parameters first) so the Strategy column shows what runs.\n"
+            "Edit slot → assign a Strategy preset (save from Parameters first) and set Dry run for that slot.\n"
+            "After an unexpected stop, the slot shows recovery needed with its last strategy and journal. "
             "Start live = selected row. Start all = every stopped slot. Stop live = all running slots.",
             label="How slots work",
         ))
@@ -11312,9 +11703,9 @@ class BacktestDashboard(QMainWindow):
         desk_btns.addWidget(self.live_remove_slot_btn)
         desk_btns.addStretch()
         desk_layout.addLayout(desk_btns)
-        self.live_desk_table = QTableWidget(0, 8)
+        self.live_desk_table = QTableWidget(0, 9)
         self.live_desk_table.setHorizontalHeaderLabels(
-            ["Alert", "Slot", "Symbol", "TF", "Strategy", "Magic", "Lots", "Status"]
+            ["Alert", "Slot", "Symbol", "TF", "Strategy", "Magic", "Lots", "Mode", "Status"]
         )
         self.live_desk_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.live_desk_table.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -11682,16 +12073,9 @@ class BacktestDashboard(QMainWindow):
         settings_btn.setObjectName("secondaryButton")
         settings_btn.setToolTip("Shared order type and safety — not this account’s password.")
         settings_btn.clicked.connect(self._open_live_settings)
-        dry_cb = QCheckBox("Dry run (no orders)")
-        dry_cb.setChecked(bool(getattr(acc, "dry_run", True)))
-        dry_cb.setToolTip(
-            "This account only — turning dry-run off here does not arm other Live tabs."
-        )
-        dry_cb.toggled.connect(self._on_live_dry_run_checkbox)
-        self._live_account_dry[account_id] = dry_cb
         root.addWidget(self._make_account_advanced_box(
-            "Advanced (dry run · settings · MT5)",
-            [dry_cb, settings_btn, edit_btn],
+            "Advanced (settings · MT5)",
+            [settings_btn, edit_btn],
         ))
 
         desk_box = QGroupBox("Slots on this account")
@@ -11717,9 +12101,9 @@ class BacktestDashboard(QMainWindow):
         btns.addWidget(remove_slot)
         btns.addStretch()
         desk_layout.addLayout(btns)
-        table = QTableWidget(0, 8)
+        table = QTableWidget(0, 9)
         table.setHorizontalHeaderLabels(
-            ["Alert", "Slot", "Symbol", "TF", "Strategy", "Magic", "Lots", "Status"]
+            ["Alert", "Slot", "Symbol", "TF", "Strategy", "Magic", "Lots", "Mode", "Status"]
         )
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
         table.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -12457,7 +12841,7 @@ class BacktestDashboard(QMainWindow):
 
     def _live_preflight_notes(self, live_cfg: live_trading.LiveRunConfig) -> List[str]:
         notes: List[str] = []
-        if self._live_dry_run_checked():
+        if live_cfg.dry_run:
             notes.append("Dry run is ON — orders will not be sent (signals still logged).")
         else:
             notes.append("Dry run is OFF — orders will be sent when signals fire.")
@@ -12486,7 +12870,7 @@ class BacktestDashboard(QMainWindow):
         if not enabled:
             lines.append(
                 "⚠ No indicators added (Parameters → Indicators → Add). "
-                "SuperTrend / VWAP / Rolling VWAP / RSI / MACD will NOT block trades until you add them and restart live."
+                "SuperTrend / VWAP / Rolling VWAP / RSI / MACD / ADX will NOT block trades until you add them and restart live."
             )
             return lines
         if stack.supertrend.enabled:
@@ -12518,6 +12902,13 @@ class BacktestDashboard(QMainWindow):
             lines.append(
                 f"MACD({m.fast_period},{m.slow_period},{m.signal_period}) filter {filt} "
                 f"(rule: {m.rule}{cross}; {m.source}) on live timeframe only."
+            )
+        if stack.adx.enabled:
+            a = stack.adx
+            filt = "ON" if a.apply_trade_filter else "OFF — will NOT block trades"
+            lines.append(
+                f"ADX({a.period}) filter {filt} (min {a.min_adx:g}, max {a.max_adx:g}, 0 = off; "
+                f"DI: {a.di_rule}) on live timeframe only."
             )
         if len(enabled) >= 2:
             lines.append(f"Combine mode: {stack.combine_mode.value}")
@@ -12683,6 +13074,26 @@ class BacktestDashboard(QMainWindow):
                     rows.append(("Entry / SL", doji_logic.describe_doji_entry_exit(cfg)))
                 except Exception:
                     pass
+            elif pattern == "Bullish Engulfing":
+                cfg = self._build_bullish_engulfing_strategy_config()
+                rows.append(("BUY setup", doji_logic.describe_bullish_engulfing(cfg)))
+                rows.append((
+                    "BUY entry / SL",
+                    f"{logic.coerce_entry_rule(cfg.entry_rule).value} · offset ${float(cfg.entry_offset or 0):g} · "
+                    f"SL {logic.coerce_stop_loss_mode(cfg.sl_mode).value}",
+                ))
+            elif pattern == "Bearish Engulfing":
+                cfg = self._build_bearish_engulfing_strategy_config()
+                rows.append(("SELL setup", doji_logic.describe_bearish_engulfing(cfg)))
+                rows.append((
+                    "SELL entry / SL",
+                    f"{logic.coerce_entry_rule(cfg.entry_rule).value} · offset ${float(cfg.entry_offset or 0):g} · "
+                    f"SL {logic.coerce_stop_loss_mode(cfg.sl_mode).value}",
+                ))
+            elif pattern == "Marubozu":
+                cfg = self._build_marubozu_strategy_config()
+                rows.append(("Detection", marubozu_logic.describe_marubozu(cfg)))
+                rows.append(("BUY / SELL", "Green marubozu → BUY; red marubozu → SELL"))
             elif hammer_context_logic.is_context_pattern_label(pattern):
                 cfg = self._build_hammer_context_strategy_config()
                 n = int(getattr(cfg, "lookback_candles", 0) or 0)
@@ -12769,6 +13180,19 @@ class BacktestDashboard(QMainWindow):
                         rows.append(("Inverted entry / SL", parts[1].replace("Inverted ", "", 1)))
                     else:
                         rows.append(("Entry / SL", ee))
+        except Exception:
+            pass
+        try:
+            if bool(self._widget_value(self.field_widgets.get("trailing_stop_enabled"))):
+                trigger = self._read_ui_field("trailing_break_even_rr", 1.0, FIELD_TYPE_TEXT)
+                lock = self._read_ui_field("trailing_lock_rr", 0.0, FIELD_TYPE_TEXT)
+                distance = self._read_ui_field("trailing_distance_rr", 1.0, FIELD_TYPE_TEXT)
+                rows.append((
+                    "RR trailing stop",
+                    f"on · trigger {trigger:g}R · lock {lock:g}R · distance {distance:g}R",
+                ))
+            else:
+                rows.append(("RR trailing stop", "off"))
         except Exception:
             pass
         return rows
@@ -13469,6 +13893,10 @@ class BacktestDashboard(QMainWindow):
             notification_bots=self._notification_manager.to_snapshot(),
             account_id=_notify_acc_id,
             account_name=_notify_acc_name,
+            trailing_stop_enabled=bool(self._widget_value(self.field_widgets.get("trailing_stop_enabled"))),
+            trailing_break_even_rr=self._read_ui_field("trailing_break_even_rr", 1.0, FIELD_TYPE_TEXT),
+            trailing_lock_rr=self._read_ui_field("trailing_lock_rr", 0.0, FIELD_TYPE_TEXT),
+            trailing_distance_rr=self._read_ui_field("trailing_distance_rr", 1.0, FIELD_TYPE_TEXT),
             **{k: v for k, v in self._collect_time_filter_kwargs().items() if k != "time_filter_mode"},
         )
 
@@ -13570,6 +13998,27 @@ class BacktestDashboard(QMainWindow):
             live_accounts.save_desk(LIVE_DESK_PATH, self._live_desk)
         except OSError as e:
             self._live_log(f"[WARN] Could not save live accounts: {e}")
+
+    def _set_slot_recovery_state(
+        self,
+        slot: live_accounts.LiveSlot,
+        state: str,
+        *,
+        strategy_label: str = "",
+        pattern_label: str = "",
+        journal_dir: str = "",
+    ) -> None:
+        """Persist the last known live strategy without storing credentials or auto-restarting it."""
+        slot.last_run_state = state
+        if state == "running":
+            slot.last_run_started_at = datetime.now().isoformat(timespec="seconds")
+        if strategy_label:
+            slot.last_strategy_label = strategy_label
+        if pattern_label:
+            slot.last_pattern_label = pattern_label
+        if journal_dir:
+            slot.last_journal_dir = journal_dir
+        self._save_live_desk()
 
     def _active_live_account(self) -> Optional[live_accounts.LiveAccount]:
         desk = self._live_desk
@@ -13689,7 +14138,7 @@ class BacktestDashboard(QMainWindow):
             values = [
                 slot.name, slot.symbol, slot.timeframe,
                 self._slot_strategy_label(slot),
-                str(slot.magic), str(slot.volume), status,
+                str(slot.magic), str(slot.volume), "Dry run" if getattr(slot, "dry_run", True) else "Live orders", status,
             ]
             for col, text in enumerate(values, start=1):
                 item = QTableWidgetItem(text)
@@ -13914,6 +14363,7 @@ class BacktestDashboard(QMainWindow):
         slot.volume = vals["volume"]
         slot.magic = int(vals["magic"])
         slot.preset_file = str(vals.get("preset_file") or "")
+        slot.dry_run = bool(vals.get("dry_run", True))
         if hasattr(self, "live_symbol"):
             self.live_symbol.setText(slot.symbol)
         if hasattr(self, "live_timeframe"):
@@ -14247,18 +14697,17 @@ class BacktestDashboard(QMainWindow):
                 )
             return
 
-        dry_on = self._account_dry_run_checked(acc.id)
         if confirm:
             lines = []
             for s in candidates:
+                mode = "DRY RUN" if getattr(s, "dry_run", True) else "LIVE ORDERS"
                 lines.append(
                     f"• {s.name} · {s.symbol} @ {s.timeframe} · "
-                    f"{self._slot_strategy_label(s)} · magic={s.magic} lots={s.volume}"
+                    f"{self._slot_strategy_label(s)} · magic={s.magic} lots={s.volume} · {mode}"
                 )
-            dry = "ON (no orders)" if dry_on else "OFF (real orders)"
             body = (
                 f"Start {len(candidates)} slot(s) on '{acc.name}'?\n"
-                f"Dry run: {dry}\n\n" + "\n".join(lines)
+                "Each slot keeps its own dry-run setting.\n\n" + "\n".join(lines)
             )
             ans = QMessageBox.question(
                 self,
@@ -14270,11 +14719,11 @@ class BacktestDashboard(QMainWindow):
             if ans != QMessageBox.Yes:
                 self._live_log("Start all cancelled.")
                 return
-            if not dry_on:
+            if any(not getattr(s, "dry_run", True) for s in candidates):
                 ans2 = QMessageBox.warning(
                     self,
                     "Send real orders?",
-                    f"Dry run is OFF — all listed slots will send real MT5 orders.\n\n{body}\n\nContinue?",
+                    f"One or more listed slots can send real MT5 orders.\n\n{body}\n\nContinue?",
                     QMessageBox.Yes | QMessageBox.No,
                     QMessageBox.No,
                 )
@@ -14368,7 +14817,7 @@ class BacktestDashboard(QMainWindow):
                 live_cfg = dataclasses.replace(
                     live_cfg,
                     max_daily_loss_usd=float(acc.max_daily_loss_usd or 0),
-                    dry_run=self._account_dry_run_checked(acc.id),
+                    dry_run=bool(getattr(slot, "dry_run", True)),
                 )
                 acc_spread = float(getattr(acc, "max_spread_points", 0) or 0)
                 if acc_spread > 0:
@@ -14608,6 +15057,10 @@ class BacktestDashboard(QMainWindow):
                 "preset_file": (slot.preset_file or "").strip(),
                 "journal_dir": slot_journal,
             }
+            self._set_slot_recovery_state(
+                slot, "running", strategy_label=strategy_label,
+                pattern_label=pattern, journal_dir=slot_journal,
+            )
             self._live_log(
                 f"Start live sent to worker '{handle.account_name}' "
                 f"(slot '{slot.name}', {strategy_label}).",
@@ -14685,6 +15138,10 @@ class BacktestDashboard(QMainWindow):
         self._live_engine = engine
         self._live_thread = thread
         thread.start()
+        self._set_slot_recovery_state(
+            slot, "running", strategy_label=strategy_label,
+            pattern_label=pattern, journal_dir=slot_journal,
+        )
         if self._account_session_equity is None:
             info = self.mt5_broker.account_info_dict() or {}
             try:
@@ -14735,6 +15192,8 @@ class BacktestDashboard(QMainWindow):
         slot = self._live_desk.slot_by_id(slot_id)
         name = slot.name if slot else slot_id
         aid = str(worker.get("account_id") or (slot.account_id if slot else "") or "")
+        if slot is not None:
+            self._set_slot_recovery_state(slot, "stopped")
         self._live_log(
             f"Slot '{name}' stopped.",
             account_id=aid or None,
@@ -14751,9 +15210,11 @@ class BacktestDashboard(QMainWindow):
         self._finalize_live_worker_stopped()
 
     def _on_live_slot_crashed(self, slot_id: str, detail: str):
-        worker = self._live_workers.get(slot_id) or {}
+        worker = self._live_workers.pop(slot_id, None) or {}
         slot = self._live_desk.slot_by_id(slot_id)
         aid = str(worker.get("account_id") or (slot.account_id if slot else "") or "")
+        if slot is not None:
+            self._set_slot_recovery_state(slot, "interrupted")
         self._live_log(
             f"[FATAL] Slot {slot_id} crashed:\n{detail}",
             account_id=aid or None,
@@ -14763,9 +15224,14 @@ class BacktestDashboard(QMainWindow):
             self, "Live slot stopped",
             "A live slot stopped unexpectedly. Check that account’s Activity log.",
         )
+        self._refresh_live_desk_tables()
 
     def _on_live_worker_crashed(self, detail: str):
         self._live_log(f"[FATAL] Live worker crashed:\n{detail}")
+        for slot_id in list(self._live_workers):
+            slot = self._live_desk.slot_by_id(slot_id)
+            if slot is not None:
+                self._set_slot_recovery_state(slot, "interrupted")
         self._live_health_timer.stop()
         QMessageBox.critical(
             self, "Live worker stopped",
@@ -14798,6 +15264,23 @@ class BacktestDashboard(QMainWindow):
             if stale_sec > 90:
                 self._live_log(f"[WARN] Slot {sid}: no heartbeat for {stale_sec:.0f}s.")
         for account_id, handle in list(self._account_handles.items()):
+            if not handle.is_alive():
+                affected = [sid for sid, worker in self._live_workers.items()
+                            if worker.get("account_id") == account_id]
+                if affected:
+                    for slot_id in affected:
+                        self._live_workers.pop(slot_id, None)
+                        slot = self._live_desk.slot_by_id(slot_id)
+                        if slot is not None:
+                            self._set_slot_recovery_state(slot, "interrupted")
+                    handle.connected = False
+                    self._live_log(
+                        f"[FATAL] Account worker '{handle.account_name}' stopped unexpectedly. "
+                        "Its slots are saved as recovery needed.",
+                        account_id=account_id,
+                    )
+                    self._refresh_live_desk_tables()
+                continue
             if not handle.connected:
                 continue
             if handle.last_heartbeat and (_time.monotonic() - handle.last_heartbeat) > 90:
@@ -15629,6 +16112,7 @@ class BacktestDashboard(QMainWindow):
         "max_forward_candles", "starting_capital", "indicators_rsi_period",
         "indicators_st_atr_period", "indicators_st_multiplier", "indicators_rolling_vwap_period",
         "indicators_macd_fast", "indicators_macd_slow", "indicators_macd_signal", "indicators_macd_cross_bars",
+        "indicators_adx_period",
     )
 
     def _field_value_check(self, name: str, sources: List[Any]):
@@ -15661,7 +16145,7 @@ class BacktestDashboard(QMainWindow):
     def _wire_field_checks(self) -> None:
         sources = [
             logic.HammerRatioConfig(), doji_logic.DojiRatioConfig(), logic.StrategyConfig(),
-            doji_logic.DojiStrategyConfig(), hammer_context_logic.HammerContextConfig(),
+            doji_logic.DojiStrategyConfig(), doji_logic.BullishEngulfingConfig(), hammer_context_logic.HammerContextConfig(),
             backtest.BacktestConfig(),
         ]
         for name, widget in self.field_widgets.items():
@@ -15857,6 +16341,9 @@ class BacktestDashboard(QMainWindow):
         running_label = str(worker.get("strategy_label") or "").strip()
         if running_label:
             return running_label
+        recovered_label = str(getattr(slot, "last_strategy_label", "") or "").strip()
+        if recovered_label:
+            return recovered_label
         base = self._preset_display_name(slot.preset_file)
         if not (slot.preset_file or "").strip():
             return "Parameters (panel)"
@@ -16009,6 +16496,16 @@ class BacktestDashboard(QMainWindow):
                 source=_choice("indicators_macd_source", macd_ind.SOURCE_CHOICES, macd_ind.SOURCE_TRADINGVIEW),
                 apply_trade_filter=_chk("indicators_macd_apply_filter", True),
             ),
+            adx=ADXConfig(
+                enabled="adx" in self.added_indicator_ids,
+                period=adx_ind.coerce_adx_period(_txt("indicators_adx_period", adx_ind.DEFAULT_PERIOD)),
+                min_adx=adx_ind.coerce_adx_level(
+                    _txt("indicators_adx_min", adx_ind.DEFAULT_MIN_ADX), adx_ind.DEFAULT_MIN_ADX),
+                max_adx=adx_ind.coerce_adx_level(
+                    _txt("indicators_adx_max", adx_ind.DEFAULT_MAX_ADX), adx_ind.DEFAULT_MAX_ADX),
+                di_rule=_choice("indicators_adx_di_rule", adx_ind.DI_CHOICES, adx_ind.DI_OFF),
+                apply_trade_filter=_chk("indicators_adx_apply_filter", True),
+            ),
         )
 
     def _build_doji_strategy_config(self) -> doji_logic.DojiStrategyConfig:
@@ -16038,10 +16535,67 @@ class BacktestDashboard(QMainWindow):
 
         return doji_logic.DojiStrategyConfig(**kwargs)
 
+    def _build_bullish_engulfing_strategy_config(self) -> doji_logic.BullishEngulfingConfig:
+        defaults = doji_logic.BullishEngulfingConfig()
+        kwargs = {}
+        for name, _, ftype, _ in ENGULFING_BODY_FIELDS + ENGULFING_CONTEXT_FIELDS + DOJI_ENTRY_EXIT_FIELDS + RISK_CONTROL_FIELDS:
+            kwargs[name.removeprefix("engulfing_") if name.startswith("engulfing_") else name] = (
+                self._read_ui_field(name, getattr(defaults, name.removeprefix("engulfing_")), ftype)
+            )
+        return doji_logic.BullishEngulfingConfig(
+            min_body_ratio=kwargs["min_body_ratio"],
+            require_full_body_engulf=kwargs["require_full_body_engulf"],
+            lookback_candles=kwargs["lookback_candles"],
+            require_downtrend_context=kwargs["require_downtrend_context"],
+            entry_rule=kwargs["entry_rule"], entry_offset=kwargs["entry_offset"],
+            sl_mode=kwargs["sl_mode"], sl_fixed_distance=kwargs["sl_fixed_distance"],
+            buffer_mode=kwargs["buffer_mode"], sl_buffer_pct=kwargs["sl_buffer_pct"],
+            sl_buffer_flat=kwargs["sl_buffer_flat"], actual_buffer=kwargs["actual_buffer"],
+            enable_risk_limit=kwargs["enable_risk_limit"],
+            reject_zero_or_negative_risk=kwargs["reject_zero_or_negative_risk"],
+            timeframe_settings=self._collect_timeframe_settings_from_ui(),
+        )
+
+    def _build_bearish_engulfing_strategy_config(self) -> doji_logic.BearishEngulfingConfig:
+        defaults = doji_logic.BearishEngulfingConfig()
+        kwargs = {}
+        for name, _, ftype, _ in BEARISH_ENGULFING_BODY_FIELDS + BEARISH_ENGULFING_CONTEXT_FIELDS + DOJI_ENTRY_EXIT_FIELDS + RISK_CONTROL_FIELDS:
+            attr = name.removeprefix("bearish_engulfing_") if name.startswith("bearish_engulfing_") else name
+            kwargs[attr] = self._read_ui_field(name, getattr(defaults, attr), ftype)
+        return doji_logic.BearishEngulfingConfig(
+            min_body_ratio=kwargs["min_body_ratio"],
+            require_full_body_engulf=kwargs["require_full_body_engulf"],
+            lookback_candles=kwargs["lookback_candles"],
+            require_uptrend_context=kwargs["require_uptrend_context"],
+            entry_rule=kwargs["entry_rule"], entry_offset=kwargs["entry_offset"],
+            sl_mode=kwargs["sl_mode"], sl_fixed_distance=kwargs["sl_fixed_distance"],
+            buffer_mode=kwargs["buffer_mode"], sl_buffer_pct=kwargs["sl_buffer_pct"],
+            sl_buffer_flat=kwargs["sl_buffer_flat"], actual_buffer=kwargs["actual_buffer"],
+            enable_risk_limit=kwargs["enable_risk_limit"],
+            reject_zero_or_negative_risk=kwargs["reject_zero_or_negative_risk"],
+            timeframe_settings=self._collect_timeframe_settings_from_ui(),
+        )
+
+    def _build_marubozu_strategy_config(self) -> marubozu_logic.MarubozuConfig:
+        defaults = marubozu_logic.MarubozuConfig()
+        kwargs = {}
+        for name, _, ftype, _ in MARUBOZU_BODY_FIELDS + MARUBOZU_WICK_FIELDS + MARUBOZU_FIELDS + ENTRY_EXIT_FIELDS + RISK_CONTROL_FIELDS:
+            attr = name.removeprefix("marubozu_") if name.startswith("marubozu_") else name
+            kwargs[attr] = self._read_ui_field(name, getattr(defaults, attr), ftype)
+        return marubozu_logic.MarubozuConfig(
+            **kwargs, timeframe_settings=self._collect_timeframe_settings_from_ui(),
+        )
+
     def _build_strategy_config(self):
         pattern = self.pattern_combo.currentText()
         if pattern == "Doji":
             return self._build_doji_strategy_config()
+        if pattern == "Bullish Engulfing":
+            return self._build_bullish_engulfing_strategy_config()
+        if pattern == "Bearish Engulfing":
+            return self._build_bearish_engulfing_strategy_config()
+        if pattern == "Marubozu":
+            return self._build_marubozu_strategy_config()
         if hammer_context_logic.is_context_pattern_label(pattern):
             return self._build_hammer_context_strategy_config()
         return self._build_hammer_strategy_config()
@@ -16159,6 +16713,8 @@ class BacktestDashboard(QMainWindow):
         kwargs["output_root"] = DEFAULT_OUTPUT_DIR
         kwargs["run_name"] = f"dashboard_run_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         kwargs["indicator_stack"] = self._build_indicator_stack()
+        for name, _, ftype, _ in TRAILING_STOP_FIELDS:
+            kwargs[name] = self._read_ui_field(name, getattr(defaults, name), ftype)
 
         # Absolute data_root; market_data picks spot / futures / both.
         raw_root = str(kwargs.get("data_root") or DEFAULT_DATA_DIR)
@@ -18911,6 +19467,38 @@ class BacktestDashboard(QMainWindow):
                 "red_doji": getattr(cfg.red_direction, "value", "SELL"),
                 "note": "Doji uses doji_direction_mode — not hammer green/red tabs unless mode is CANDLE_COLOR.",
             }
+        if pattern == "Bullish Engulfing":
+            cfg = self._build_bullish_engulfing_strategy_config()
+            return {
+                "pattern": "Bullish Engulfing",
+                "direction": "BUY",
+                "min_body_ratio": cfg.min_body_ratio,
+                "require_full_body_engulf": cfg.require_full_body_engulf,
+                "lookback_candles": cfg.lookback_candles,
+                "require_downtrend_context": cfg.require_downtrend_context,
+                "entry_rule": getattr(cfg.entry_rule, "value", str(cfg.entry_rule)),
+                "plain_english": doji_logic.describe_bullish_engulfing(cfg),
+            }
+        if pattern == "Bearish Engulfing":
+            cfg = self._build_bearish_engulfing_strategy_config()
+            return {
+                "pattern": "Bearish Engulfing",
+                "direction": "SELL",
+                "min_body_ratio": cfg.min_body_ratio,
+                "require_full_body_engulf": cfg.require_full_body_engulf,
+                "lookback_candles": cfg.lookback_candles,
+                "require_uptrend_context": cfg.require_uptrend_context,
+                "entry_rule": getattr(cfg.entry_rule, "value", str(cfg.entry_rule)),
+                "plain_english": doji_logic.describe_bearish_engulfing(cfg),
+            }
+        if pattern == "Marubozu":
+            cfg = self._build_marubozu_strategy_config()
+            return {
+                "pattern": "Marubozu", "min_body_pct": cfg.min_body_pct,
+                "max_upper_wick_pct": cfg.max_upper_wick_pct, "max_lower_wick_pct": cfg.max_lower_wick_pct,
+                "lookback_candles": cfg.lookback_candles, "enable_buy": cfg.enable_buy, "enable_sell": cfg.enable_sell,
+                "plain_english": marubozu_logic.describe_marubozu(cfg),
+            }
         if hammer_context_logic.is_context_pattern_label(pattern):
             cfg = self._build_hammer_context_strategy_config()
             buy = cfg.buy_hammer_ratios
@@ -18974,6 +19562,9 @@ class BacktestDashboard(QMainWindow):
             ),
             "macd_filter": (
                 stack.macd.apply_trade_filter if "macd" in inds else None
+            ),
+            "adx_filter": (
+                stack.adx.apply_trade_filter if "adx" in inds else None
             ),
             "plain_english": (
                 f"{logic.describe_hammer_direction_matrix(cfg)}. "
@@ -19070,6 +19661,14 @@ class BacktestDashboard(QMainWindow):
                     "cross_within_bars": fields.get("indicators_macd_cross_bars", "3"),
                     "source": fields.get("indicators_macd_source", macd_ind.SOURCE_TRADINGVIEW),
                     "apply_trade_filter": fields.get("indicators_macd_apply_filter", True),
+                },
+                "adx": {
+                    "enabled": "adx" in self.added_indicator_ids,
+                    "period": fields.get("indicators_adx_period", str(adx_ind.DEFAULT_PERIOD)),
+                    "min_adx": fields.get("indicators_adx_min", str(adx_ind.DEFAULT_MIN_ADX)),
+                    "max_adx": fields.get("indicators_adx_max", str(adx_ind.DEFAULT_MAX_ADX)),
+                    "di_rule": fields.get("indicators_adx_di_rule", adx_ind.DI_OFF),
+                    "apply_trade_filter": fields.get("indicators_adx_apply_filter", True),
                 },
             },
         }
@@ -19900,7 +20499,7 @@ class TradeInspectDialog(QDialog):
     def _empty_indicator_panel_html() -> str:
         return (
             "<b>Indicator values</b><br>"
-            "<span style='color:#5F6368'>Enable SuperTrend / VWAP / Rolling VWAP / RSI "
+            "<span style='color:#5F6368'>Enable SuperTrend / VWAP / Rolling VWAP / RSI / ADX "
             "on the Indicators tab, then Inspect again. Values at the "
             "<b>signal</b> and <b>entry</b> bars appear here so you can verify the trade.</span>"
         )
@@ -19946,6 +20545,8 @@ class TradeInspectDialog(QDialog):
         rolling_ent=None,
         rsi_sig=None,
         rsi_ent=None,
+        adx_sig=None,
+        adx_ent=None,
     ) -> str:
         """HTML side panel: every enabled indicator at signal + entry bars."""
         if stack is None or not getattr(stack, "enabled_indicator_ids", lambda: [])():
@@ -20093,6 +20694,28 @@ class TradeInspectDialog(QDialog):
                     r = float("nan")
                 rows.append(
                     f"· {label}: <b>{self._fmt_ind_num(rv)}</b>{_pass_fail(ok)}<br>"
+                )
+
+        adx_cfg = getattr(stack, "adx", None)
+        if adx_cfg is not None and getattr(adx_cfg, "enabled", False):
+            from indicators.filter import _adx_passes
+
+            any_ind = True
+            filt = "filter ON" if adx_cfg.apply_trade_filter else "filter OFF"
+            rows.append(
+                f"<br><b style='color:#00897B'>ADX</b> "
+                f"<span style='color:#5F6368'>({adx_cfg.period}; min {adx_cfg.min_adx:g}, "
+                f"max {adx_cfg.max_adx:g} (0 = off); DI: {html_escape(str(adx_cfg.di_rule))}; {filt})</span><br>"
+            )
+            for label, vals in (("Signal", adx_sig), ("Entry", adx_ent)):
+                a, p, m = vals if vals else (None, None, None)
+                ok = None
+                if adx_cfg.apply_trade_filter and None not in (a, p, m):
+                    direction_enum = logic.TradeDirection.BUY if is_buy else logic.TradeDirection.SELL
+                    ok = _adx_passes(direction_enum, float(a), float(p), float(m), adx_cfg)[0]
+                rows.append(
+                    f"· {label}: ADX <b>{self._fmt_ind_num(a)}</b> · +DI {self._fmt_ind_num(p)} · "
+                    f"−DI {self._fmt_ind_num(m)}{_pass_fail(ok)}<br>"
                 )
 
         if not any_ind:
@@ -20382,7 +21005,15 @@ class TradeInspectDialog(QDialog):
         show_vwap = bool(stack and getattr(stack.vwap, "enabled", False))
         show_rolling_vwap = bool(stack and getattr(stack.rolling_vwap, "enabled", False))
         show_rsi = bool(stack and getattr(stack.rsi, "enabled", False))
+        show_adx = bool(stack and getattr(getattr(stack, "adx", None), "enabled", False))
         st_win = dir_win = vwap_win = rolling_win = rsi_win = None
+        adx_all = None
+        if show_adx:
+            from indicators.adx import compute_adx
+
+            adx_all = compute_adx(
+                df["high"].to_numpy(), df["low"].to_numpy(), df["close"].to_numpy(), stack.adx.period,
+            )
         if show_st or show_vwap or show_rolling_vwap or show_rsi:
             high_all = df["high"].to_numpy()
             low_all = df["low"].to_numpy()
@@ -20733,6 +21364,8 @@ class TradeInspectDialog(QDialog):
                 rolling_ent=_at(rolling_win, local_entry),
                 rsi_sig=_at(rsi_win, local_signal),
                 rsi_ent=_at(rsi_win, local_entry),
+                adx_sig=tuple(_at(arr, signal_idx) for arr in adx_all) if adx_all else None,
+                adx_ent=tuple(_at(arr, entry_idx) for arr in adx_all) if adx_all else None,
             )
         )
 

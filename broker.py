@@ -607,6 +607,7 @@ class MT5Broker:
                 "magic": int(getattr(p, "magic", 0) or 0),
                 "volume": float(getattr(p, "volume", 0) or 0),
                 "price_open": float(getattr(p, "price_open", 0) or 0),
+                "price_current": float(getattr(p, "price_current", 0) or 0),
                 "sl": float(getattr(p, "sl", 0) or 0),
                 "tp": float(getattr(p, "tp", 0) or 0),
                 "profit": float(getattr(p, "profit", 0) or 0),
@@ -1318,6 +1319,19 @@ class MT5Broker:
             "stop", symbol, direction, volume, stop_price, sl, tp, magic,
             comment=comment, deviation=deviation,
         )
+
+    def modify_position_stops(self, ticket: int, symbol: str, sl: float, tp: float) -> Tuple[bool, str]:
+        """Move SL/TP for an open MT5 position without changing its volume."""
+        if not self.is_connected:
+            return False, "Not connected."
+        request = {
+            "action": self._mt5.TRADE_ACTION_SLTP, "position": int(ticket),
+            "symbol": str(symbol), "sl": float(sl), "tp": float(tp),
+        }
+        result = self._mt5.order_send(request)
+        if result is not None and result.retcode == self._mt5.TRADE_RETCODE_DONE:
+            return True, "Stop updated"
+        return False, str(getattr(result, "comment", "MT5 rejected stop update"))
 
     def _send_pending_order(
         self,

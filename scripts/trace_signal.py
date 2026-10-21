@@ -442,10 +442,12 @@ def indicator_values(bcfg, df, sig):
     rows = []
     c = float(close[idx])
     names = [n for n, ind in (("SuperTrend", stack.supertrend), ("VWAP", stack.vwap),
-                              ("Rolling VWAP", stack.rolling_vwap), ("RSI", stack.rsi), ("MACD", stack.macd))
+                              ("Rolling VWAP", stack.rolling_vwap), ("RSI", stack.rsi), ("MACD", stack.macd),
+                              ("ADX", stack.adx))
              if ind.enabled and ind.apply_trade_filter]
     checks = fl._indicator_checks_at_index(sig.direction, idx, close, st_line, st_dir,
-                                           vwap, rvwap, rsi, stack, macd=fl._compute_macd_arrays(df, stack))
+                                           vwap, rvwap, rsi, stack, macd=fl._compute_macd_arrays(df, stack),
+                                           adx=fl._compute_adx_arrays(df, stack))
     for name, (ok, reason) in zip(names, checks):
         rows.append((name, ok, f"{name}: {reason or 'passes'}"))
     ok_all, why = fl._combine_checks(stack, checks)
@@ -670,8 +672,10 @@ def signal_table(bt, bcfg, tf, candles, rec, verdicts, rows, since=None):
         _, _, close, _, ts_arr, st_line, st_dir, vwap, rvwap, rsi = fl._compute_indicator_arrays(rec.df, stack)
         ts_map = fl._build_timestamp_index(ts_arr)
         macd_arrays = fl._compute_macd_arrays(rec.df, stack)
+        adx_arrays = fl._compute_adx_arrays(rec.df, stack)
     names = [n for n, ind in (("SuperTrend", stack.supertrend), ("VWAP", stack.vwap),
-                              ("Rolling VWAP", stack.rolling_vwap), ("RSI", stack.rsi), ("MACD", stack.macd))
+                              ("Rolling VWAP", stack.rolling_vwap), ("RSI", stack.rsi), ("MACD", stack.macd),
+                              ("ADX", stack.adx))
              if ind.enabled and ind.apply_trade_filter]
     idx = {c.timestamp: i for i, c in enumerate(candles)}
     W = bt.ExitModel.WORST_CASE
@@ -689,7 +693,7 @@ def signal_table(bt, bcfg, tf, candles, rec, verdicts, rows, since=None):
         else:
             j = fl._index_for_timestamp(ts_arr, k[0], ts_map)
             checks = fl._indicator_checks_at_index(s0.direction, j, close, st_line, st_dir,
-                                                   vwap, rvwap, rsi, stack, macd=macd_arrays)
+                                                   vwap, rvwap, rsi, stack, macd=macd_arrays, adx=adx_arrays)
             ok_all, _ = fl._combine_checks(stack, checks)
             bits = [f"close {close[j]:.2f}"]
             for name, (ok, _r) in zip(names, checks):

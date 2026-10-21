@@ -2,6 +2,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import List
 
+from indicators.adx import DEFAULT_MAX_ADX, DEFAULT_MIN_ADX, DEFAULT_PERIOD as ADX_DEFAULT_PERIOD, DI_OFF
 from indicators.macd import RULE_SIGNAL, SOURCE_TRADINGVIEW
 
 
@@ -57,6 +58,16 @@ class MACDConfig:
 
 
 @dataclass
+class ADXConfig:
+    enabled: bool = False
+    period: int = ADX_DEFAULT_PERIOD
+    min_adx: float = DEFAULT_MIN_ADX  # 0 = off
+    max_adx: float = DEFAULT_MAX_ADX  # 0 = off
+    di_rule: str = DI_OFF  # indicators/adx.py DI_CHOICES
+    apply_trade_filter: bool = True
+
+
+@dataclass
 class IndicatorStackConfig:
     combine_mode: IndicatorCombineMode = IndicatorCombineMode.ALL
     supertrend: SuperTrendConfig = field(default_factory=SuperTrendConfig)
@@ -64,6 +75,7 @@ class IndicatorStackConfig:
     rolling_vwap: RollingVWAPConfig = field(default_factory=RollingVWAPConfig)
     rsi: RSIConfig = field(default_factory=RSIConfig)
     macd: MACDConfig = field(default_factory=MACDConfig)
+    adx: ADXConfig = field(default_factory=ADXConfig)
 
     def enabled_indicator_ids(self) -> List[str]:
         ids = []
@@ -77,4 +89,6 @@ class IndicatorStackConfig:
             ids.append("rsi")
         if self.macd.enabled:
             ids.append("macd")
+        if self.adx.enabled:
+            ids.append("adx")
         return ids

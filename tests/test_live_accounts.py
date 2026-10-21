@@ -172,20 +172,21 @@ def test_many_accounts_get_isolated_magic_series():
             assert hi_a < lo_b or hi_b < lo_a
 
 
-def test_dry_run_persists_per_account(tmp_path):
+def test_dry_run_persists_per_slot(tmp_path):
     desk = la.LiveDesk()
     desk.ensure_defaults()
-    desk.accounts[0].dry_run = False
     acc2 = la.LiveAccount.new("Two", desk.next_account_magic_base())
-    acc2.dry_run = True
     desk.accounts.append(acc2)
-    desk.slots.append(la.LiveSlot.new(acc2.id, "S", desk.next_magic_for_account(acc2.id)))
+    desk.slots[0].dry_run = False
+    second = la.LiveSlot.new(acc2.id, "S", desk.next_magic_for_account(acc2.id))
+    second.dry_run = True
+    desk.slots.append(second)
     path = str(tmp_path / "desk.json")
     la.save_desk(path, desk)
     loaded = la.load_desk(path)
-    by_name = {a.name: a for a in loaded.accounts}
-    assert by_name[desk.accounts[0].name].dry_run is False
-    assert by_name["Two"].dry_run is True
+    by_id = {slot.id: slot for slot in loaded.slots}
+    assert by_id[desk.slots[0].id].dry_run is False
+    assert by_id[second.id].dry_run is True
 
 
 def test_normalize_hhmm():

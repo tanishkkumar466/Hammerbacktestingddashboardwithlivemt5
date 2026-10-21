@@ -19,10 +19,12 @@ from typing import Any, Dict, Optional, Tuple
 
 import doji_logic
 import hammer_context_logic as hc
+from strategy import marubozu_candle as marubozu_logic
 import live as live_trading
 import logic
 from broker import BrokerCredentials
 from indicators.config import (
+    ADXConfig,
     IndicatorCombineMode,
     IndicatorStackConfig,
     RollingVWAPConfig,
@@ -249,6 +251,74 @@ def build_doji_strategy(data: dict) -> doji_logic.DojiStrategyConfig:
     )
 
 
+def build_bullish_engulfing_strategy(data: dict) -> doji_logic.BullishEngulfingConfig:
+    fields = data.get("fields") or {}
+    d = doji_logic.BullishEngulfingConfig()
+    return doji_logic.BullishEngulfingConfig(
+        min_body_ratio=_float(_f(fields, "engulfing_min_body_ratio"), d.min_body_ratio),
+        require_full_body_engulf=_bool(_f(fields, "engulfing_require_full_body_engulf"), d.require_full_body_engulf),
+        lookback_candles=_int(_f(fields, "engulfing_lookback_candles"), d.lookback_candles),
+        require_downtrend_context=_bool(_f(fields, "engulfing_require_downtrend_context"), d.require_downtrend_context),
+        entry_rule=logic.coerce_entry_rule(_f(fields, "entry_rule", d.entry_rule.value)),
+        entry_offset=_float(_f(fields, "entry_offset"), d.entry_offset),
+        sl_mode=logic.coerce_stop_loss_mode(_f(fields, "sl_mode", d.sl_mode.value)),
+        sl_fixed_distance=_float(_f(fields, "sl_fixed_distance"), d.sl_fixed_distance),
+        buffer_mode=logic.coerce_buffer_mode(_f(fields, "buffer_mode", d.buffer_mode.value)),
+        sl_buffer_pct=_float(_f(fields, "sl_buffer_pct"), d.sl_buffer_pct),
+        sl_buffer_flat=_float(_f(fields, "sl_buffer_flat"), d.sl_buffer_flat),
+        actual_buffer=_bool(_f(fields, "actual_buffer"), d.actual_buffer),
+        timeframe_settings=_timeframes_from_preset(data),
+        enable_risk_limit=_bool(_f(fields, "enable_risk_limit"), d.enable_risk_limit),
+        reject_zero_or_negative_risk=_bool(_f(fields, "reject_zero_or_negative_risk"), d.reject_zero_or_negative_risk),
+    )
+
+
+def build_bearish_engulfing_strategy(data: dict) -> doji_logic.BearishEngulfingConfig:
+    fields = data.get("fields") or {}
+    d = doji_logic.BearishEngulfingConfig()
+    return doji_logic.BearishEngulfingConfig(
+        min_body_ratio=_float(_f(fields, "bearish_engulfing_min_body_ratio"), d.min_body_ratio),
+        require_full_body_engulf=_bool(_f(fields, "bearish_engulfing_require_full_body_engulf"), d.require_full_body_engulf),
+        lookback_candles=_int(_f(fields, "bearish_engulfing_lookback_candles"), d.lookback_candles),
+        require_uptrend_context=_bool(_f(fields, "bearish_engulfing_require_uptrend_context"), d.require_uptrend_context),
+        entry_rule=logic.coerce_entry_rule(_f(fields, "entry_rule", d.entry_rule.value)),
+        entry_offset=_float(_f(fields, "entry_offset"), d.entry_offset),
+        sl_mode=logic.coerce_stop_loss_mode(_f(fields, "sl_mode", d.sl_mode.value)),
+        sl_fixed_distance=_float(_f(fields, "sl_fixed_distance"), d.sl_fixed_distance),
+        buffer_mode=logic.coerce_buffer_mode(_f(fields, "buffer_mode", d.buffer_mode.value)),
+        sl_buffer_pct=_float(_f(fields, "sl_buffer_pct"), d.sl_buffer_pct),
+        sl_buffer_flat=_float(_f(fields, "sl_buffer_flat"), d.sl_buffer_flat),
+        actual_buffer=_bool(_f(fields, "actual_buffer"), d.actual_buffer),
+        timeframe_settings=_timeframes_from_preset(data),
+        enable_risk_limit=_bool(_f(fields, "enable_risk_limit"), d.enable_risk_limit),
+        reject_zero_or_negative_risk=_bool(_f(fields, "reject_zero_or_negative_risk"), d.reject_zero_or_negative_risk),
+    )
+
+
+def build_marubozu_strategy(data: dict) -> marubozu_logic.MarubozuConfig:
+    fields = data.get("fields") or {}
+    d = marubozu_logic.MarubozuConfig()
+    return marubozu_logic.MarubozuConfig(
+        min_body_pct=_float(_f(fields, "marubozu_min_body_pct"), d.min_body_pct),
+        max_upper_wick_pct=_float(_f(fields, "marubozu_max_upper_wick_pct"), d.max_upper_wick_pct),
+        max_lower_wick_pct=_float(_f(fields, "marubozu_max_lower_wick_pct"), d.max_lower_wick_pct),
+        lookback_candles=_int(_f(fields, "marubozu_lookback_candles"), d.lookback_candles),
+        require_buy_downtrend_context=_bool(_f(fields, "marubozu_require_buy_downtrend_context"), d.require_buy_downtrend_context),
+        require_sell_uptrend_context=_bool(_f(fields, "marubozu_require_sell_uptrend_context"), d.require_sell_uptrend_context),
+        enable_buy=_bool(_f(fields, "marubozu_enable_buy"), d.enable_buy), enable_sell=_bool(_f(fields, "marubozu_enable_sell"), d.enable_sell),
+        entry_rule=logic.coerce_entry_rule(_f(fields, "entry_rule", d.entry_rule.value)), entry_offset=_float(_f(fields, "entry_offset"), d.entry_offset),
+        sl_mode=logic.coerce_stop_loss_mode(_f(fields, "sl_mode", d.sl_mode.value)), sl_fixed_distance=_float(_f(fields, "sl_fixed_distance"), d.sl_fixed_distance),
+        buffer_mode=logic.coerce_buffer_mode(_f(fields, "buffer_mode", d.buffer_mode.value)), sl_buffer_pct=_float(_f(fields, "sl_buffer_pct"), d.sl_buffer_pct),
+        sl_buffer_flat=_float(_f(fields, "sl_buffer_flat"), d.sl_buffer_flat), actual_buffer=_bool(_f(fields, "actual_buffer"), d.actual_buffer),
+        inverted_entry_rule=logic.coerce_entry_rule(_f(fields, "inverted_entry_rule", d.inverted_entry_rule.value)), inverted_entry_offset=_float(_f(fields, "inverted_entry_offset"), d.inverted_entry_offset),
+        inverted_sl_mode=logic.coerce_stop_loss_mode(_f(fields, "inverted_sl_mode", d.inverted_sl_mode.value)), inverted_sl_fixed_distance=_float(_f(fields, "inverted_sl_fixed_distance"), d.inverted_sl_fixed_distance),
+        inverted_buffer_mode=logic.coerce_buffer_mode(_f(fields, "inverted_buffer_mode", d.inverted_buffer_mode.value)), inverted_sl_buffer_pct=_float(_f(fields, "inverted_sl_buffer_pct"), d.inverted_sl_buffer_pct),
+        inverted_sl_buffer_flat=_float(_f(fields, "inverted_sl_buffer_flat"), d.inverted_sl_buffer_flat), inverted_actual_buffer=_bool(_f(fields, "inverted_actual_buffer"), d.inverted_actual_buffer),
+        timeframe_settings=_timeframes_from_preset(data), enable_risk_limit=_bool(_f(fields, "enable_risk_limit"), d.enable_risk_limit),
+        reject_zero_or_negative_risk=_bool(_f(fields, "reject_zero_or_negative_risk"), d.reject_zero_or_negative_risk),
+    )
+
+
 def build_indicator_stack(data: dict) -> IndicatorStackConfig:
     fields = data.get("fields") or {}
     inds = data.get("indicators") or {}
@@ -257,7 +327,9 @@ def build_indicator_stack(data: dict) -> IndicatorStackConfig:
     rv = inds.get("rolling_vwap") or {}
     rsi = inds.get("rsi") or {}
     macd = inds.get("macd") or {}
+    adx = inds.get("adx") or {}
     added = set(data.get("indicators_added") or [])
+    from indicators import adx as adx_mod
     from indicators import macd as macd_mod
     from indicators.rolling_vwap import coerce_rolling_period
     from indicators.rsi import coerce_rsi_level, coerce_rsi_period
@@ -323,6 +395,20 @@ def build_indicator_stack(data: dict) -> IndicatorStackConfig:
                 _f(fields, "indicators_macd_apply_filter", macd.get("apply_trade_filter")), True
             ),
         ),
+        adx=ADXConfig(
+            enabled="adx" in added or _bool(adx.get("enabled"), False),
+            period=adx_mod.coerce_adx_period(_f(fields, "indicators_adx_period", adx.get("period"))),
+            min_adx=adx_mod.coerce_adx_level(
+                _f(fields, "indicators_adx_min", adx.get("min_adx", adx_mod.DEFAULT_MIN_ADX)),
+                adx_mod.DEFAULT_MIN_ADX),
+            max_adx=adx_mod.coerce_adx_level(
+                _f(fields, "indicators_adx_max", adx.get("max_adx", adx_mod.DEFAULT_MAX_ADX)),
+                adx_mod.DEFAULT_MAX_ADX),
+            di_rule=adx_mod.coerce_di_rule(_f(fields, "indicators_adx_di_rule", adx.get("di_rule"))),
+            apply_trade_filter=_bool(
+                _f(fields, "indicators_adx_apply_filter", adx.get("apply_trade_filter")), True
+            ),
+        ),
     )
 
 
@@ -334,6 +420,12 @@ def strategy_from_preset(data: dict) -> Tuple[str, str, Any, IndicatorStackConfi
         return pattern, hc.pattern_type_for_label(pattern), build_hammer_context_strategy(data), stack
     if pattern == "Doji":
         return pattern, "doji", build_doji_strategy(data), stack
+    if pattern == "Bullish Engulfing":
+        return pattern, "bullish_engulfing", build_bullish_engulfing_strategy(data), stack
+    if pattern == "Bearish Engulfing":
+        return pattern, "bearish_engulfing", build_bearish_engulfing_strategy(data), stack
+    if pattern == "Marubozu":
+        return pattern, "marubozu", build_marubozu_strategy(data), stack
     return pattern, "hammer", build_hammer_strategy(data), stack
 
 

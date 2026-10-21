@@ -92,7 +92,7 @@ def side_params(strategy_config, pattern_type: str, sig) -> Optional[SideParams]
             else strategy_config.to_sell_trade_config()
         )
         inverted = not is_buy
-    elif pattern_type == "doji":
+    elif pattern_type in ("doji", "bullish_engulfing", "bearish_engulfing"):
         cfg = strategy_config
         inverted = False
     else:
@@ -137,7 +137,7 @@ def configured_entry_offsets(strategy_config, pattern_type: str) -> List[Tuple[s
     buy, sell = logic.TradeDirection.BUY, logic.TradeDirection.SELL
     if hammer_context_logic.is_context_pattern_type(pattern_type):
         probes = [("BUY row", buy, ""), ("SELL row", sell, "")]
-    elif pattern_type == "doji":
+    elif pattern_type in ("doji", "bullish_engulfing", "bearish_engulfing"):
         probes = [("Entry", buy, "")]
     else:
         probes = [("Classic", buy, "CLASSIC"), ("Inverted", buy, "INVERTED")]

@@ -140,6 +140,9 @@ def _fmt_volume(volume) -> str:
 _SHORT_STRATEGY_NAMES = {
     "hammer with candle 35%": "HWC 35%",
     "hammer with candles": "HWC",
+    "bullish engulfing": "Bull Engulf",
+    "bearish engulfing": "Bear Engulf",
+    "marubozu": "Marubozu",
 }
 
 _ORDER_MODE_TEXT = {
