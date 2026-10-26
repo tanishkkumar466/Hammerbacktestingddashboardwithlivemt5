@@ -77,7 +77,8 @@ def _read_file(path: str, report: dict) -> Optional[pl.DataFrame]:
         ),
         *[pl.col(c).cast(pl.Float64, strict=False) for c in PRICE_COLUMNS],
     )
-    bad = pl.any_horizontal(pl.all().is_null())
+    bad = pl.any_horizontal(pl.all().is_null()) | ~pl.all_horizontal(
+        *[pl.col(c).is_finite() for c in PRICE_COLUMNS])
     n_bad = int(df.select(bad.sum()).item())
     if n_bad:
         report["unreadable_rows"] += n_bad
@@ -204,6 +205,7 @@ def verify_files(paths: Sequence[str], timeframe_folder: str) -> dict:
                 )
             _classify_gaps(times.to_list(), timedelta(minutes=minutes), report)
     report["ok"] = not report["problems"]
+    report["complete"] = report["ok"] and report["candles"] > 0 and report["gaps_unexpected"] == 0
     return report
 
 
@@ -215,7 +217,8 @@ def verify_timeframe(symbol_dir: str, timeframe_folder: str) -> dict:
 
 
 def summary_line(report: dict) -> str:
-    status = "OK" if report.get("ok") else "PROBLEMS FOUND"
+    status = ("STRUCTURE OK; COVERAGE NEEDS REVIEW" if report.get("ok") and report.get("gaps_unexpected")
+              else "OK" if report.get("ok") else "PROBLEMS FOUND")
     if not report.get("candles"):
         status = "NO DATA" if not report.get("problems") else status
     return (

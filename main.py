@@ -80,9 +80,10 @@ def _login_gate(app, stylesheet: str) -> bool:
 
 
 def _run_dashboard() -> None:
-    from hammer_boot import boot_log, enable_faulthandler, write_crash
+    from hammer_boot import boot_log, enable_faulthandler, startup_timing, write_crash
 
     enable_faulthandler()
+    startup_timing("main entered")
     boot_log("main: _run_dashboard start")
     os.chdir(_app_dir())
     boot_log(f"main: cwd={os.getcwd()}")
@@ -102,9 +103,11 @@ def _run_dashboard() -> None:
                 ) from exc
 
     os.environ.pop("QT_QPA_PLATFORM", None)
+    phase = startup_timing("Qt imports begin")
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QGuiApplication
     from PySide6.QtWidgets import QApplication, QLabel
+    startup_timing("Qt imports complete", phase)
 
     # Software OpenGL fixes some CI/driver crashes but paints black windows on
     # many Windows GPUs. Opt-in only: HAMMER_SOFTWARE_OPENGL=1
@@ -115,10 +118,12 @@ def _run_dashboard() -> None:
     elif getattr(sys, "frozen", False):
         boot_log("main: using hardware OpenGL (set HAMMER_SOFTWARE_OPENGL=1 if GPU crashes)")
 
+    phase = startup_timing("QApplication creation begins")
     boot_log("launch: QApplication() ...")
     try:
         app = QApplication.instance() or QApplication(sys.argv)
         boot_log("launch: QApplication OK")
+        startup_timing("QApplication created", phase)
         if sys.platform.startswith("win"):
             try:
                 app.setStyle("Fusion")
@@ -167,15 +172,19 @@ def _run_dashboard() -> None:
         splash.setText("Loading dashboard…")
         app.processEvents()
 
+    phase = startup_timing("dashboard import begins")
     boot_log("main: import dashboard ...")
     app.processEvents()
     import dashboard
     boot_log("main: import dashboard OK")
+    startup_timing("dashboard import complete", phase)
     splash.close()
+    phase = startup_timing("login gate begins")
     if not _login_gate(app, dashboard.STYLESHEET):
         boot_log("main: login closed — not starting")
         return
     boot_log("main: login OK")
+    startup_timing("login gate complete", phase)
     boot_log("main: dashboard.launch() ...")
     dashboard.launch(app)
 

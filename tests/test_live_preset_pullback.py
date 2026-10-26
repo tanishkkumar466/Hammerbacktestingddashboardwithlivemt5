@@ -93,3 +93,34 @@ def test_live_preset_explicit_zero_pct_is_market_entry():
     cfg = _cfg_from_preset_fields(data)
     cfg = hc.apply_pullback_for_pattern_type(cfg, hc.PATTERN_TYPE_35)
     assert cfg.entry_pullback_pct == 0.0
+
+
+def test_live_break_even_uses_actual_fill_and_moves_only_once():
+    from threading import RLock
+    from live import LiveRunConfig, LiveTradingEngine
+    class BrokerStub:
+        def __init__(self, direction):
+            self.sent=[]
+            self.rows=[dict(ticket=1,symbol='XAUUSD',magic=1,direction=direction,volume=.01,
+                           price_open=102.,price_current=113. if direction=='BUY' else 91.,
+                           sl=90. if direction=='BUY' else 114.,tp=140. if direction=='BUY' else 60.)]
+        def list_open_positions_for_magic(self,*args):
+            return self.rows
+        def modify_position_stops(self,ticket,symbol,sl,tp):
+            self.sent.append((ticket,sl,tp));self.rows[0]['sl']=sl
+            return True,'stub'
+    for direction, trigger_quote, later_quote in [('BUY',114.,130.),('SELL',90.,75.)]:
+        engine=LiveTradingEngine.__new__(LiveTradingEngine)
+        engine.live_config=LiveRunConfig('XAUUSD','1h',.01,1,1,2,dry_run=False,
+                                        break_even_stop_enabled=True,break_even_trigger_rr=1)
+        engine.pattern_label='Engulfing';engine._active_symbol='XAUUSD'
+        engine._broker_lock=RLock();engine.broker=BrokerStub(direction);engine.log=lambda msg:None
+        engine._tracked_positions={1:dict(direction=direction,entry_price=100.,stop_loss=engine.broker.rows[0]['sl'],risk=10.,symbol='XAUUSD')}
+        engine._check_position_exits()
+        assert engine.broker.sent==[]  # True fill-to-stop risk is 12, not the strategy's 10.
+        engine.broker.rows[0]['price_current']=trigger_quote
+        engine._check_position_exits()
+        assert engine.broker.sent==[(1,102.,engine.broker.rows[0]['tp'])]
+        engine.broker.rows[0]['price_current']=later_quote
+        engine._check_position_exits()
+        assert len(engine.broker.sent)==1

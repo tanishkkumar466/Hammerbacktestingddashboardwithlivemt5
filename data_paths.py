@@ -33,7 +33,14 @@ def read_source_stamp(symbol_dir: str) -> dict:
 def symbol_key(name: str) -> str:
     """XAUUSD.r / XAUUSDm / xauusd# / XAU/USD → XAUUSD."""
     s = (name or "").strip().replace("/", "").replace(" ", "")
-    s = re.split(r"[.#_\-]", s, maxsplit=1)[0]
+    # Strip dot/hash broker suffixes before checking expiry identifiers.
+    stem = re.split(r"[.#]", s, maxsplit=1)[0]
+    # Expiry/contract identifiers are part of an instrument, not broker suffixes.
+    if re.search(r"(?:[_-](?:[A-Z]{3}\d{1,4}|\d{2,8})|[FGHJKMNQUVXZ]\d{1,4})$", stem.upper()):
+        return stem.upper()
+    # Only known broker suffixes are aliases. Descriptive instrument names
+    # such as WTI_CASH and WTI_SPOT must remain distinct too.
+    s = re.sub(r"[_-](?:r|m|s)$", "", stem, flags=re.IGNORECASE).rstrip("_-")
     if len(s) > 6 and s.endswith("m"):
         s = s[:-1]
     return s.upper()

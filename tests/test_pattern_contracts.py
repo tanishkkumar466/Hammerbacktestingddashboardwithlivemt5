@@ -40,6 +40,7 @@ import backtest as bt
 import dashboard
 import doji_logic
 import hammer_context_logic as hc
+from strategy import engulfing as engulfing_logic
 from strategy import marubozu_candle as marubozu_logic
 import live
 import live_history
@@ -83,18 +84,10 @@ def _doji_cfg(o_buy: float, _o_sell: float):
     )
 
 
-def _engulfing_cfg(o_buy: float, _o_sell: float):
-    return doji_logic.BullishEngulfingConfig(
-        lookback_candles=0, entry_offset=o_buy,
-        buffer_mode=logic.BufferMode.FLAT_AMOUNT, sl_buffer_flat=0.3,
-        enable_risk_limit=False, timeframe_settings=_tf(),
-    )
-
-
-def _bearish_engulfing_cfg(_o_buy: float, o_sell: float):
-    return doji_logic.BearishEngulfingConfig(
-        lookback_candles=0, entry_offset=o_sell,
-        buffer_mode=logic.BufferMode.FLAT_AMOUNT, sl_buffer_flat=0.3,
+def _engulfing_cfg(o_buy: float, o_sell: float):
+    return engulfing_logic.EngulfingConfig(
+        buy_lookback_candles=0, sell_lookback_candles=0,
+        buy_entry_offset=o_buy, sell_entry_offset=o_sell,
         enable_risk_limit=False, timeframe_settings=_tf(),
     )
 
@@ -158,14 +151,7 @@ class Contract:
 CONTRACTS: Dict[str, Contract] = {
     "Hammer": Contract("hammer", "logic", "Hammer", _hammer_cfg, _row_by_variant),
     "Doji": Contract("doji", "doji_logic", "Doji", _doji_cfg, _single_row),
-    "Bullish Engulfing": Contract(
-        "bullish_engulfing", "doji_logic", "Bull Engulf", _engulfing_cfg, _single_row,
-        directions=(BUY,),
-    ),
-    "Bearish Engulfing": Contract(
-        "bearish_engulfing", "doji_logic", "Bear Engulf", _bearish_engulfing_cfg, _bearish_single_row,
-        directions=(SELL,), min_actionable=3, requires_overlap_case=False,
-    ),
+    "Engulfing": Contract("engulfing", "engulfing_logic", "Engulfing", _engulfing_cfg, _row_by_direction),
     "Marubozu": Contract("marubozu", "marubozu_logic", "Marubozu", _marubozu_cfg, _row_by_direction),
     "Hammer with candles": Contract(
         hc.PATTERN_TYPE, "hwc_logic", "HWC", _hwc_cfg(0.0), _row_by_direction,
@@ -174,7 +160,7 @@ CONTRACTS: Dict[str, Contract] = {
         hc.PATTERN_TYPE_35, "hwc35_logic", "HWC 35%", _hwc_cfg(35.0), _row_by_direction, 35.0,
     ),
 }
-ENGINES = ("logic", "doji_logic", "hwc_logic", "hwc35_logic", "marubozu_logic")
+ENGINES = ("logic", "doji_logic", "engulfing_logic", "hwc_logic", "hwc35_logic", "marubozu_logic")
 PATTERNS = list(dashboard.PATTERN_REGISTRY)
 
 
@@ -314,48 +300,101 @@ def test_every_registered_pattern_has_a_contract():
         assert dashboard.PATTERN_REGISTRY[label]["pattern_type"] == CONTRACTS[label].pattern_type
 
 
-def test_bullish_engulfing_requires_red_green_engulf_and_prior_context():
+def test_engulfing_buy_uses_red_green_bodies_prior_context_and_pair_low_stop():
     t0 = datetime(2024, 1, 1)
     c = lambda i, o, h, l, close: logic.Candle(t0 + timedelta(hours=i), o, h, l, close)
     bars = [
         c(0, 110, 111, 99, 100), c(1, 105, 106, 94, 95),
         c(2, 100, 101, 89, 90), c(3, 89, 106, 88, 104), c(4, 104, 105, 100, 103),
     ]
-    cfg = doji_logic.BullishEngulfingConfig(lookback_candles=2, enable_risk_limit=False, timeframe_settings=_tf())
-    signals = doji_logic.run_strategy(bars, TF_LABEL, cfg)
+    cfg = engulfing_logic.EngulfingConfig(buy_lookback_candles=2, sell_lookback_candles=2, enable_risk_limit=False, timeframe_settings=_tf())
+    signals = engulfing_logic.run_strategy(bars, TF_LABEL, cfg)
     assert len(signals) == 1
     assert signals[0].direction == BUY and signals[0].pattern_variant == "BULLISH_ENGULFING"
+    assert signals[0].stop_loss == 88  # C2 low is lower than C1 low.
     strict = copy.deepcopy(cfg)
-    strict.min_body_ratio = 2.0
-    assert doji_logic.run_strategy(bars, TF_LABEL, strict) == []
+    strict.buy_max_c2_body = 10.0
+    assert engulfing_logic.run_strategy(bars, TF_LABEL, strict) == []
+    decimal_cap = copy.deepcopy(cfg)
+    decimal_cap.buy_max_c2_body = 15.25
+    assert len(engulfing_logic.run_strategy(bars, TF_LABEL, decimal_cap)) == 1
     broken_context = list(bars)
     broken_context[1] = c(1, 105, 106, 94, 105)
-    assert doji_logic.run_strategy(broken_context, TF_LABEL, cfg) == []
+    assert engulfing_logic.run_strategy(broken_context, TF_LABEL, cfg) == []
     no_context = copy.deepcopy(cfg)
-    no_context.require_downtrend_context = False
-    assert doji_logic.run_strategy(broken_context, TF_LABEL, no_context)
+    no_context.require_buy_context = False
+    assert engulfing_logic.run_strategy(broken_context, TF_LABEL, no_context)
 
 
-def test_bearish_engulfing_requires_green_red_engulf_and_prior_context():
+def test_engulfing_sell_uses_green_red_bodies_prior_context_and_pair_high_stop():
     t0 = datetime(2024, 1, 1)
     c = lambda i, o, h, l, close: logic.Candle(t0 + timedelta(hours=i), o, h, l, close)
     bars = [
         c(0, 90, 101, 89, 100), c(1, 95, 106, 94, 105),
         c(2, 100, 111, 99, 110), c(3, 111, 112, 94, 96), c(4, 96, 98, 90, 94),
     ]
-    cfg = doji_logic.BearishEngulfingConfig(lookback_candles=2, enable_risk_limit=False, timeframe_settings=_tf())
-    signals = doji_logic.run_strategy(bars, TF_LABEL, cfg)
+    cfg = engulfing_logic.EngulfingConfig(buy_lookback_candles=2, sell_lookback_candles=2, enable_risk_limit=False, timeframe_settings=_tf())
+    signals = engulfing_logic.run_strategy(bars, TF_LABEL, cfg)
     assert len(signals) == 1
     assert signals[0].direction == SELL and signals[0].pattern_variant == "BEARISH_ENGULFING"
+    assert signals[0].stop_loss == 112  # C2 high is higher than C1 high.
     strict = copy.deepcopy(cfg)
-    strict.min_body_ratio = 2.0
-    assert doji_logic.run_strategy(bars, TF_LABEL, strict) == []
+    strict.sell_max_c2_body = 10.0
+    assert engulfing_logic.run_strategy(bars, TF_LABEL, strict) == []
     broken_context = list(bars)
     broken_context[1] = c(1, 95, 106, 94, 95)
-    assert doji_logic.run_strategy(broken_context, TF_LABEL, cfg) == []
+    assert engulfing_logic.run_strategy(broken_context, TF_LABEL, cfg) == []
     no_context = copy.deepcopy(cfg)
-    no_context.require_uptrend_context = False
-    assert doji_logic.run_strategy(broken_context, TF_LABEL, no_context)
+    no_context.require_sell_context = False
+    assert engulfing_logic.run_strategy(broken_context, TF_LABEL, no_context)
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+def test_marubozu_side_body_bounds_and_wicks_are_independent(side):
+    # Price-unit bounds are inclusive and accept silver-sized decimal bodies.
+    c = logic.Candle(datetime(2024, 1, 1), 20.0, 20.26, 19.99, 20.25)
+    if side == "sell":
+        c = logic.Candle(c.timestamp, 20.25, 20.26, 19.99, 20.0)
+    cfg = marubozu_logic.MarubozuConfig(**{
+        f"{side}_min_body": .25, f"{side}_max_body": .25,
+        f"{side}_max_upper_wick_pct": 4.0, f"{side}_max_lower_wick_pct": 4.0,
+    })
+    expected = BUY if side == "buy" else SELL
+    assert marubozu_logic.marubozu_direction(c, cfg) == expected
+    setattr(cfg, f"{'sell' if side == 'buy' else 'buy'}_max_body", .01)
+    assert marubozu_logic.marubozu_direction(c, cfg) == expected
+    setattr(cfg, f"{side}_min_body", .251)
+    assert marubozu_logic.marubozu_direction(c, cfg) is None
+    setattr(cfg, f"{side}_min_body", 0.0)
+    setattr(cfg, f"{side}_max_body", .249)
+    assert marubozu_logic.marubozu_direction(c, cfg) is None
+    setattr(cfg, f"{side}_max_body", 0.0)
+    setattr(cfg, f"{side}_max_upper_wick_pct", 2.0)
+    assert marubozu_logic.marubozu_direction(c, cfg) is None
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+@pytest.mark.parametrize("reference,anchor", [("C1 body midpoint", 105), ("C1 high", 111), ("C1 low", 99)])
+@pytest.mark.parametrize("comparison", ["At or above", "At or below"])
+def test_marubozu_context_compares_prior_closes_to_c1(side, reference, anchor, comparison):
+    t = datetime(2024, 1, 1)
+    signal = logic.Candle(t + timedelta(hours=1), 100, 111, 99, 110)
+    direction = BUY if side == "buy" else SELL
+    cfg = marubozu_logic.MarubozuConfig(**{
+        f"{side}_lookback_candles": 1,
+        f"{side}_context_reference": reference,
+        f"{side}_context_comparison": comparison,
+    })
+    def prior(close):
+        return logic.Candle(t, close, close+1, close-1, close)
+    # Only the candle preceding C1 participates, with equality accepted.
+    assert marubozu_logic._context_passes([prior(anchor), signal], 1, direction, cfg)
+    good = anchor + (1 if comparison == "At or above" else -1)
+    bad = anchor - (1 if comparison == "At or above" else -1)
+    assert marubozu_logic._context_passes([prior(good), signal], 1, direction, cfg)
+    assert not marubozu_logic._context_passes([prior(bad), signal], 1, direction, cfg)
+    setattr(cfg, "require_buy_downtrend_context" if side == "buy" else "require_sell_uptrend_context", False)
+    assert marubozu_logic._context_passes([prior(bad), signal], 1, direction, cfg)
 
 
 @pytest.mark.parametrize("label", PATTERNS)
@@ -646,7 +685,11 @@ def test_stop_loss_is_rebuilt_from_the_history_row(label, setup):
         sig = s["sig"]
         p = live_history.side_params(cfg, c.pattern_type, sig)
         is_buy = s["direction"] == BUY
-        if p.sl_mode == logic.StopLossMode.FIXED_FROM_ENTRY:
+        if c.pattern_type == "engulfing":
+            c1 = sig.pattern_candle_1
+            want = min(c1.low, sig.hammer_candle.low) if is_buy else max(c1.high, sig.hammer_candle.high)
+            assert p.buffer_mode == logic.BufferMode.NONE
+        elif p.sl_mode == logic.StopLossMode.FIXED_FROM_ENTRY:
             fixed_used += 1
             base = s["signal_entry"] if s["await_fill"] else s["entry"]
             want = base - p.sl_fixed_distance if is_buy else base + p.sl_fixed_distance
@@ -662,7 +705,7 @@ def test_stop_loss_is_rebuilt_from_the_history_row(label, setup):
     assert all(seen[direction] >= 3 for direction in c.directions), (
         f"{label}/{setup}: too few signals {seen}"
     )
-    if setup == "sell_row_fixed" and SELL in c.directions:
+    if setup == "sell_row_fixed" and SELL in c.directions and c.pattern_type != "engulfing":
         assert fixed_used >= 3, f"{label}: fixed stop never exercised"
 
 

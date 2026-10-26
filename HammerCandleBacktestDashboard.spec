@@ -100,6 +100,7 @@ hiddenimports = [
     "live_accounts", "live_account_ipc", "live_account_worker",
     "live_journal", "live_history", "live_history_view", "session_state", "terminal_window", "fetch", "data_paths", "data_quality", "run_manifest", "field_checks", "results_views", "arrange_dialog", "candle_resample", "sessions", "hammer_context_logic",
     "strategy", "strategy.logic", "strategy.doji_logic",
+    "strategy.engulfing", "strategy.marubozu_candle",
     "strategy.hammer_context_logic", "strategy.hammer_context_core",
     "strategy.hammer_with_candles_logic", "strategy.hammer_with_candles_35_logic",
     "hammer_with_candles_logic", "hammer_with_candles_35_logic",

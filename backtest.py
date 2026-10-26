@@ -88,6 +88,7 @@ import polars as pl
 import logic  # hammer pattern rules
 import doji_logic
 import hammer_context_logic
+from strategy import engulfing as engulfing_logic
 from strategy import hammer_with_candles_35_logic as hwc35_logic
 from strategy import hammer_with_candles_logic as hwc_logic
 from strategy import marubozu_candle as marubozu_logic
@@ -128,7 +129,7 @@ ALL_EXIT_MODELS = [ExitModel.WORST_CASE, ExitModel.BEST_CASE, ExitModel.CANDLE_B
 @dataclass
 class BacktestConfig:
     # ---- pattern selection ----
-    # "hammer" -> logic.py  |  "doji" / "bullish_engulfing" -> doji_logic.py
+    # "hammer" -> logic.py | "doji" -> doji_logic.py | "engulfing" -> strategy/engulfing.py
     pattern_type: str = "hammer"
 
     # ---- data location ----
@@ -156,8 +157,8 @@ class BacktestConfig:
     end_date: Optional[datetime] = None
 
     # ---- strategy config (logic.StrategyConfig for hammer,
-    #      doji_logic.DojiStrategyConfig for doji, or
-    #      doji_logic.BullishEngulfingConfig for bullish engulfing) ----
+    #      doji_logic.DojiStrategyConfig for Doji, or
+    #      engulfing_logic.EngulfingConfig for Engulfing) ----
     strategy_config: object = field(default_factory=lambda: logic.StrategyConfig())
 
     # ---- optional indicator filters (SuperTrend, VWAP, …) ----
@@ -174,6 +175,8 @@ class BacktestConfig:
     trailing_break_even_rr: float = 1.0
     trailing_lock_rr: float = 0.0
     trailing_distance_rr: float = 1.0
+    break_even_stop_enabled: bool = False
+    break_even_trigger_rr: float = 1.0
 
     # ---- position sizing ----
     position_sizing_mode: PositionSizingMode = PositionSizingMode.FIXED_RISK_USD
@@ -886,37 +889,51 @@ def resolve_all_exit_models_for_trade(
     )
 
 
-def resolve_rr_trailing_exit(direction, sl, target, entry, risk, high, low, timestamps, config):
-    """Bar-close RR trailing model: move only after a bar reaches the trigger.
+def resolve_rr_trailing_exit(direction, sl, target, entry, risk, high, low, timestamps, config,
+                             *, open_prices=None, skip_first_open_check=False, trace=None):
+    """Optional RR trailing and independent break-even stop, effective next bar.
 
-    This deliberately never assumes a favourable intrabar order: a bar first tests
-    the stop already live at its open, then any newly reached RR level improves the
-    stop for the following bar. It is the conservative companion to the existing
-    OHLC exit models.
+    Existing stops are checked before a bar improves the next bar's stop. Gap stops
+    fill at that bar's open, not a stop price the market has already jumped past.
+    ``trace`` receives the exact stop path used by the simulation and inspector.
     """
-    if not getattr(config, "trailing_stop_enabled", False) or risk <= 0:
+    trailing = bool(getattr(config, "trailing_stop_enabled", False))
+    break_even = bool(getattr(config, "break_even_stop_enabled", False))
+    if not (trailing or break_even) or risk <= 0:
         return None
     is_buy = direction == logic.TradeDirection.BUY
-    trigger = float(entry) + (1 if is_buy else -1) * float(risk) * max(0.0, float(config.trailing_break_even_rr))
-    lock = float(entry) + (1 if is_buy else -1) * float(risk) * float(config.trailing_lock_rr)
+    sign = 1 if is_buy else -1
+    trigger = float(entry) + sign * float(risk) * max(0.0, float(config.trailing_break_even_rr))
+    be_trigger = float(entry) + sign * float(risk) * max(0.0, float(getattr(config, "break_even_trigger_rr", 1.0)))
+    lock = float(entry) + sign * float(risk) * float(config.trailing_lock_rr)
     distance = max(0.0, float(config.trailing_distance_rr)) * float(risk)
     current_sl, active = float(sl), False
     for i, (h, l) in enumerate(zip(high, low)):
         h, l = float(h), float(l)
+        if trace is not None:
+            trace.append({"time": timestamps[i], "stop": current_sl, "active": active})
+        opened = float(open_prices[i]) if open_prices is not None and not (i == 0 and skip_first_open_check) else None
+        gap_sl = opened is not None and (opened <= current_sl if is_buy else opened >= current_sl)
+        gap_tp = opened is not None and (opened >= target if is_buy else opened <= target)
         hit_sl = l <= current_sl if is_buy else h >= current_sl
         hit_tp = h >= target if is_buy else l <= target
-        if hit_sl or hit_tp:
-            if hit_tp and not hit_sl:
-                result = (TradeOutcome.WIN, target, timestamps[i], i + 1)
-            elif hit_sl:
-                outcome = TradeOutcome.WIN if (current_sl >= entry if is_buy else current_sl <= entry) else TradeOutcome.LOSS
-                result = (outcome, current_sl, timestamps[i], i + 1)
+        if gap_sl or gap_tp or hit_sl or hit_tp:
+            if gap_sl:
+                exit_price = opened
+            elif gap_tp or (hit_tp and not hit_sl):
+                exit_price = target
+            else:
+                exit_price = current_sl
+            profitable = exit_price >= entry if is_buy else exit_price <= entry
+            result = (TradeOutcome.WIN if profitable else TradeOutcome.LOSS, exit_price, timestamps[i], i + 1)
             return {m: result for m in ALL_EXIT_MODELS}
         favourable = h if is_buy else l
-        if (favourable >= trigger if is_buy else favourable <= trigger):
+        if break_even and (favourable >= be_trigger if is_buy else favourable <= be_trigger):
+            current_sl = max(current_sl, entry) if is_buy else min(current_sl, entry)
+        if trailing and (favourable >= trigger if is_buy else favourable <= trigger):
             active = True
-        if active:
-            candidate = (favourable - distance) if is_buy else (favourable + distance)
+        if trailing and active:
+            candidate = favourable - distance if is_buy else favourable + distance
             current_sl = max(current_sl, lock, candidate) if is_buy else min(current_sl, lock, candidate)
     result = (TradeOutcome.STILL_OPEN, None, None, None)
     return {m: result for m in ALL_EXIT_MODELS}
@@ -1077,6 +1094,8 @@ def _sizing_mode(config: BacktestConfig) -> PositionSizingMode:
 
 def validate_position_sizing_config(config: BacktestConfig) -> Optional[str]:
     """Human-readable error if Run Settings cannot size trades correctly."""
+    if config.break_even_stop_enabled and (not math.isfinite(config.break_even_trigger_rr) or config.break_even_trigger_rr < 0):
+        return "Break-even stop: trigger RR must be a finite number, zero or greater."
     if config.trailing_stop_enabled:
         if config.trailing_break_even_rr < 0:
             return "RR trailing stop: break-even trigger must be zero or greater."
@@ -1400,8 +1419,12 @@ def simulate_timeframe_outcomes(
     all_close = df["close"].to_numpy()
     all_timestamps = df["datetime"].to_list()
 
-    if config.pattern_type in ("doji", "bullish_engulfing", "bearish_engulfing"):
+    if config.pattern_type == "doji":
         all_signals = doji_logic.run_strategy(
+            candles, timeframe=logic_label, config=config.strategy_config,
+        )
+    elif config.pattern_type == "engulfing":
+        all_signals = engulfing_logic.run_strategy(
             candles, timeframe=logic_label, config=config.strategy_config,
         )
     elif config.pattern_type == "marubozu":
@@ -1609,9 +1632,12 @@ def simulate_timeframe_outcomes(
             start = len(all_high)
             end = start
 
+        management_trace = []
         raw_outcomes = resolve_rr_trailing_exit(
             sig.direction, sig.stop_loss, sig.target, sig.entry_price, sig.risk,
             all_high[start:end], all_low[start:end], all_timestamps[start:end], config,
+            open_prices=all_open[start:end], skip_first_open_check=fill_intrabar and start == fill_idx,
+            trace=management_trace,
         ) or resolve_all_exit_models_for_trade(
             direction=sig.direction, sl=sig.stop_loss, target=sig.target,
             future_high=all_high[start:end], future_low=all_low[start:end],
@@ -1623,6 +1649,8 @@ def simulate_timeframe_outcomes(
             ),
             stop_fill_first_bar=fill_intrabar and resting_fill == ENTRY_FILL_STOP,
         )
+        if management_trace:
+            sig.managed_exit_stop = management_trace[-1]["stop"]
         if getattr(sig, "await_limit_fill", False):
             sig.entry_order_type = "PULLBACK_LIMIT"
         elif resting_fill is not None:
@@ -1860,7 +1888,7 @@ def check_ledger_invariants(trades: List[SimulatedTrade], config: BacktestConfig
             if outcome in (TradeOutcome.WIN, TradeOutcome.LOSS):
                 if xt is None or xt < t.entry_time:
                     out.append(f"{tag(t)} [{m.value}]: exit_time {xt} before entry_time {t.entry_time}")
-                trailing = bool(getattr(config, "trailing_stop_enabled", False))
+                trailing = bool(getattr(config, "trailing_stop_enabled", False) or getattr(config, "break_even_stop_enabled", False))
                 profitable = float(px) >= float(s.entry_price) - eps if is_buy else float(px) <= float(s.entry_price) + eps
                 if outcome == TradeOutcome.WIN and not trailing and abs(float(px) - float(s.target)) > eps:
                     out.append(f"{tag(t)} [{m.value}]: WIN exit {px} != TP {s.target}")
@@ -1971,12 +1999,21 @@ def exit_reason_for(
     outcome: TradeOutcome,
     exit_price: Optional[float],
     stop_loss: float,
+    *, managed_stop: Optional[float] = None, target: Optional[float] = None, entry: Optional[float] = None,
 ) -> str:
     """
     Why the trade closed. "Gap past SL": the bar opened beyond the stop
     (weekend / news gap), so the exit is that open — the loss is larger
     than stop distance × size, exactly like an MT5 stop filled at the gap.
     """
+    if managed_stop is not None and exit_price is not None and outcome in (TradeOutcome.WIN, TradeOutcome.LOSS):
+        if target is not None and abs(float(exit_price)-float(target)) <= 1e-8:
+            return EXIT_REASON_TP
+        if abs(float(exit_price)-float(managed_stop)) > 1e-8:
+            return "Gap past managed SL"
+        if entry is not None and abs(float(managed_stop)-float(entry)) <= 1e-8:
+            return "Break-even SL"
+        return "Trailing SL" if abs(float(managed_stop)-float(stop_loss)) > 1e-8 else EXIT_REASON_SL
     if outcome == TradeOutcome.WIN:
         return EXIT_REASON_TP
     if outcome == TradeOutcome.LOSS:
@@ -2092,7 +2129,8 @@ def ledger_to_polars(
             row["risk_usd"] = risk_usd
             row["exit_model"] = exit_model.value
             row["outcome"] = outcome.value
-            row["exit_reason"] = exit_reason_for(sig.direction, outcome, exit_price, sig.stop_loss)
+            row["exit_reason"] = exit_reason_for(sig.direction, outcome, exit_price, sig.stop_loss,
+                managed_stop=getattr(sig,"managed_exit_stop",None), target=sig.target, entry=sig.entry_price)
             row["exit_price"] = exit_price
             row["exit_time"] = exit_time
             row["exit_time_ist"] = sessions.broker_to_ist(exit_time, broker_utc_offset_hours)

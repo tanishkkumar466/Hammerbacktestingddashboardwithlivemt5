@@ -337,11 +337,52 @@ def test_manifest_changes_when_one_candle_changes(tmp_path):
     data = tmp_path / "data"
     _fetch(data / "acct", FakeBroker("BrokerA-Live", 111111))
     m1, _ = _run(data / "acct", tmp_path / "out", "r1")
-    path = Path(m1["inputs"][0]["files"][-1]["path"])
+    # Change a candle actually used by the September run, even when today's
+    # fake broker history extends into later months.
+    path = next(Path(f["path"]) for f in m1["inputs"][0]["files"] if f["path"].endswith("2026-09.csv"))
     rows = _csv_rows(path)
     target = next(i for i, r in enumerate(rows) if r["datetime"] >= datetime(2026, 9, 20))
     rows[target] = dict(rows[target], close=rows[target]["close"] + 0.01)
     fetcher.write_csv(str(path), rows)
     m2, _ = _run(data / "acct", tmp_path / "out", "r2")
     assert m1["data_fingerprint"] != m2["data_fingerprint"]
-    assert m1["inputs"][0]["files"][-1]["sha256"] != m2["inputs"][0]["files"][-1]["sha256"]
+    before = next(f for f in m1["inputs"][0]["files"] if f["path"] == str(path))
+    after = next(f for f in m2["inputs"][0]["files"] if f["path"] == str(path))
+    assert before["sha256"] != after["sha256"]
+
+
+def test_nonfinite_prices_fail_verification_and_gap_is_not_complete(tmp_path):
+    path = tmp_path / "XAUUSD_15min_2026-01.csv"
+    _write(path, [(datetime(2026, 1, 5, 10), float("inf"), float("inf"), float("inf"), float("inf"))])
+    report = data_quality.verify_files([str(path)], "15min")
+    assert not report["ok"] and report["unreadable_rows"] == 1
+    _write(path, [(datetime(2026, 1, 5, 10),100,102,99,101),
+                  (datetime(2026, 1, 5, 10,30),100,102,99,101)])
+    report = data_quality.verify_files([str(path)], "15min")
+    assert report["ok"] and not report["complete"]
+    assert "COVERAGE NEEDS REVIEW" in data_quality.summary_line(report)
+    assert not data_quality.verify_files([], "15min")["complete"]
+
+
+def test_update_repairs_earlier_gap_instead_of_starting_at_latest(tmp_path):
+    broker = FakeBroker("BrokerA-Live", 111111)
+    root = tmp_path / "acct"
+    # Keep two bars with one missing interior 15m candle.
+    t = datetime(2026, 9, 15, 10)
+    rows = fetcher._rates_to_candles([broker.bar("TIMEFRAME_M15", dt) for dt in (t, t+timedelta(minutes=30))])
+    path = fetcher.monthly_csv_path("XAUUSD", "15min", 2026, 9, str(root))
+    fetcher.write_csv(path, rows)
+    _fetch(root, broker)
+    after = fetcher.read_csv_candles(path)
+    assert any(c["datetime"] == t+timedelta(minutes=15) for c in after)
+    assert next(c for c in after if c["datetime"] == t)["close"] == rows[0]["close"]
+
+
+def test_empty_first_fetch_is_unavailable_not_current(tmp_path, monkeypatch):
+    monkeypatch.setattr(fetcher, "fetch_from_mock", lambda *a, **kw: [])
+    result = fetcher.run_fetch_job(output_root=str(tmp_path), symbols=["XAUUSD"], timeframes=["1hour"],
+                                   start_date=datetime(2026,1,1), end_date=datetime(2026,1,31),
+                                   use_mock=True, flat_under_root=True, log=lambda m:None)
+    assert result["up_to_date_count"] == 0
+    assert result["unavailable_chunks"] == 1
+    assert not result["results"][0][2]["verify"]["complete"]

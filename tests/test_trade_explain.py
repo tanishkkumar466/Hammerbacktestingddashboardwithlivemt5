@@ -116,3 +116,117 @@ def test_trade_details_show_context_candles_only_when_lookback_is_set():
     plain = trade_explain.explain_trade(trade, _candles(CTX_BARS))
     assert plain.context == [] and "CONTEXT CANDLES" not in plain.to_text()
     assert "Context candles" not in plain.to_html()
+
+
+def test_engulfing_inspection_context_starts_before_c1_not_c2():
+    from strategy.engulfing import EngulfingConfig
+    rows = _candles([(120,121,118,119),(115,116,112,113),(110,111,99,100),
+                     (99,115,98,114),(114,116,113,115)]).to_dicts()
+    cfg = EngulfingConfig(buy_lookback_candles=2)
+    rule, ctx = trade_explain.context_candles(rows,3,2,True,cfg,"engulfing")
+    assert [r["index"] for r in ctx] == [0,1]
+    assert all(r["ok"] for r in ctx)
+    assert "before C1" in rule
+    assert trade_explain.context_check(rows,3,2,True,cfg,"engulfing")[0]
+    assert not trade_explain.context_check(rows,3,3,True,cfg,"engulfing")[0]
+
+
+def test_marubozu_inspection_shows_the_selected_midpoint_boundary():
+    from strategy.marubozu_candle import MarubozuConfig
+    rows = _candles([(110,112,108,111),(109,111,107,110),
+                     (100,112,99,110),(110,114,109,113)]).to_dicts()
+    cfg = MarubozuConfig(buy_context_reference="C1 body midpoint", buy_context_comparison="At or above")
+    rule, ctx=trade_explain.context_candles(rows,2,2,True,cfg,"marubozu")
+    assert "midpoint" in rule and all(r["level"] == 105 for r in ctx)
+    assert trade_explain.context_check(rows,2,2,True,cfg,"marubozu")[0]
+    cfg.buy_context_comparison="At or below"
+    assert not trade_explain.context_check(rows,2,2,True,cfg,"marubozu")[0]
+
+
+def test_trailing_inspection_uses_next_bar_stop_and_explains_profitable_stop():
+    import backtest
+    bars=[(99,101,98,100),(100,103,99,102),(102,104,101,103)]
+    trade=_trade(stop_loss=98, target=110, rr_multiple_target=5,
+                 outcome="WIN",exit_price=101, exit_time=T0+timedelta(minutes=30),
+                 bars_held=2,pnl_usd=100)
+    cfg=backtest.BacktestConfig(trailing_stop_enabled=True, trailing_break_even_rr=1,
+                                 trailing_lock_rr=0,trailing_distance_rr=1)
+    replay=trade_explain.trailing_inspection(trade,_candles(bars).to_dicts(),cfg)
+    assert [r["stop"] for r in replay["trace"]] == [98,101]
+    ex=trade_explain.explain_trade(trade,_candles(bars),backtest_config=cfg)
+    assert "RR trailing stop" in ex.verdict
+    assert all(ok for ok,_ in ex.checks),ex.checks
+    assert "active SL" in ex.path[1]["note"]
+
+
+def test_inspection_pnl_uses_contract_multiplier_and_costs():
+    # This is the same cost and contract multiplier arithmetic used by the engine.
+    trade=_trade(outcome="LOSS",exit_price=98,exit_time=T0+timedelta(minutes=15),
+                 bars_held=1,pnl_usd=-463,position_size=2)
+    ex=trade_explain.explain_trade(trade,_candles(BARS),commission_per_trade=3,
+                                  slippage_usd=.15,usd_per_price_unit=100)
+    pnl_check=[(ok,msg) for ok,msg in ex.checks if msg.startswith("P&L")]
+    assert pnl_check and pnl_check[0][0],pnl_check
+
+
+def test_independent_break_even_moves_once_without_trailing():
+    import backtest
+    from strategy import logic
+    cfg=backtest.BacktestConfig(break_even_stop_enabled=True,break_even_trigger_rr=1)
+    for direction,stop,target,high,low,opened,expected in (
+        (logic.TradeDirection.BUY,90,140,[111,115,105],[99,101,99],[100,111,104],100),
+        (logic.TradeDirection.SELL,110,60,[101,99,101],[89,85,95],[100,89,96],100),
+    ):
+        trace=[]
+        result=next(iter(backtest.resolve_rr_trailing_exit(direction,stop,target,100,10,high,low,[0,1,2],cfg,
+                         open_prices=opened,trace=trace).values()))
+        assert [r['stop'] for r in trace]==[stop,100,100]
+        assert result[0]==backtest.TradeOutcome.WIN and result[1]==expected and result[2]==2
+
+
+def test_trailing_gap_exit_is_first_available_open_for_buy_and_sell():
+    import backtest
+    from strategy import logic
+    cfg=backtest.BacktestConfig(trailing_stop_enabled=True,trailing_break_even_rr=1,trailing_lock_rr=0,trailing_distance_rr=.5)
+    for direction,stop,target,high,low,opened,expected in (
+        (logic.TradeDirection.BUY,90,140,[120,110],[101,104],[102,105],105),
+        (logic.TradeDirection.SELL,110,60,[99,96],[80,90],[98,95],95),
+    ):
+        result=next(iter(backtest.resolve_rr_trailing_exit(direction,stop,target,100,10,high,low,[0,1],cfg,open_prices=opened).values()))
+        assert result[1]==expected
+        assert low[1] <= result[1] <= high[1]
+
+
+def test_break_even_is_next_bar_only_and_never_loosens_trailing():
+    import backtest
+    from strategy import logic
+    cfg=backtest.BacktestConfig(break_even_stop_enabled=True,break_even_trigger_rr=1)
+    one=next(iter(backtest.resolve_rr_trailing_exit(logic.TradeDirection.BUY,90,140,100,10,[110],[95],[0],cfg,open_prices=[100]).values()))
+    assert one[0]==backtest.TradeOutcome.STILL_OPEN
+    cfg.trailing_stop_enabled=True;cfg.trailing_distance_rr=.5
+    trace=[]
+    result=next(iter(backtest.resolve_rr_trailing_exit(logic.TradeDirection.BUY,90,140,100,10,[120,118],[99,114],[0,1],cfg,open_prices=[100,116],trace=trace).values()))
+    assert trace[1]['stop']==115 and result[1]==115
+    cfg.break_even_stop_enabled=False;cfg.trailing_stop_enabled=False
+    assert backtest.resolve_rr_trailing_exit(logic.TradeDirection.BUY,90,140,100,10,[110],[95],[0],cfg) is None
+
+
+def test_stop_management_preset_preserves_both_options_and_old_defaults():
+    from API.runtime import stop_settings_from_preset
+    got=stop_settings_from_preset({'fields': {'break_even_stop_enabled':True,'break_even_trigger_rr':'1.5',
+         'trailing_stop_enabled':True,'trailing_break_even_rr':'2','trailing_lock_rr':'.25','trailing_distance_rr':'.5'}})
+    assert got==dict(break_even_stop_enabled=True,break_even_trigger_rr=1.5,trailing_stop_enabled=True,
+                    trailing_break_even_rr=2,trailing_lock_rr=.25,trailing_distance_rr=.5)
+    old=stop_settings_from_preset({'fields':{}})
+    assert not old['break_even_stop_enabled'] and not old['trailing_stop_enabled']
+
+
+def test_managed_stop_exit_is_not_mislabeled_as_take_profit():
+    import backtest
+    from strategy import logic
+    assert backtest.exit_reason_for(logic.TradeDirection.BUY,backtest.TradeOutcome.WIN,100,90,
+                managed_stop=100,target=140,entry=100)=='Break-even SL'
+    assert backtest.exit_reason_for(logic.TradeDirection.BUY,backtest.TradeOutcome.WIN,115,90,
+                managed_stop=115,target=140,entry=100)=='Trailing SL'
+    assert backtest.exit_reason_for(logic.TradeDirection.BUY,backtest.TradeOutcome.WIN,105,90,
+                managed_stop=115,target=140,entry=100)=='Gap past managed SL'

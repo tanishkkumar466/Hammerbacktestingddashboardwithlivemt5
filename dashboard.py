@@ -87,6 +87,7 @@ from PySide6.QtWidgets import (
 import logic
 import doji_logic
 import hammer_context_logic
+from strategy import engulfing as engulfing_logic
 from strategy import marubozu_candle as marubozu_logic
 import backtest
 # plotting + polars are heavy (matplotlib/polars). Load lazily when plots / ledger sort run.
@@ -825,25 +826,14 @@ class RunDatabase:
             body_tol = doji.get("max_body_tol")
             dominant_wick_tol = doji.get("min_wick_tol")
             small_wick_tol = doji.get("min_wick_tol")
-        elif pattern_type == "bullish_engulfing":
-            pattern_label = "Bullish Engulfing"
-            entry_signal = "Bullish Engulfing"
-            trade_direction = doji_logic.describe_bullish_engulfing(backtest_config.strategy_config)
-            body_pct = strategy.get("min_body_ratio")
+        elif pattern_type == "engulfing":
+            pattern_label = "Engulfing"
+            entry_signal = "C1/C2 Engulfing"
+            trade_direction = engulfing_logic.describe_engulfing(backtest_config.strategy_config)
+            body_pct = max(float(strategy.get("buy_max_c2_body") or 0), float(strategy.get("sell_max_c2_body") or 0))
             dominant_wick_pct = None
             small_wick_pct = None
-            wick_side = "Green body engulfs previous red body"
-            body_tol = None
-            dominant_wick_tol = None
-            small_wick_tol = None
-        elif pattern_type == "bearish_engulfing":
-            pattern_label = "Bearish Engulfing"
-            entry_signal = "Bearish Engulfing"
-            trade_direction = doji_logic.describe_bearish_engulfing(backtest_config.strategy_config)
-            body_pct = strategy.get("min_body_ratio")
-            dominant_wick_pct = None
-            small_wick_pct = None
-            wick_side = "Red body engulfs previous green body"
+            wick_side = "C2 body > C1 body; pair wick extreme sets stop"
             body_tol = None
             dominant_wick_tol = None
             small_wick_tol = None
@@ -851,10 +841,9 @@ class RunDatabase:
             pattern_label = "Marubozu"
             entry_signal = "Green BUY / Red SELL Marubozu"
             trade_direction = marubozu_logic.describe_marubozu(backtest_config.strategy_config)
-            body_pct = strategy.get("min_body_pct")
-            dominant_wick_pct = strategy.get("max_upper_wick_pct")
-            small_wick_pct = strategy.get("max_lower_wick_pct")
-            wick_side = "Upper/lower wick caps"
+            body_pct = None  # Marubozu body bounds are price units, not percentages.
+            dominant_wick_pct = small_wick_pct = None
+            wick_side = "Separate BUY/SELL upper/lower wick caps"
             body_tol = dominant_wick_tol = small_wick_tol = None
         elif hammer_context_logic.is_context_pattern_type(pattern_type):
             if pattern_type == hammer_context_logic.PATTERN_TYPE_35:
@@ -1281,15 +1270,10 @@ PATTERN_REGISTRY = {
         "ratio_config_class": doji_logic.DojiRatioConfig,
         "pattern_type": "doji",
     },
-    "Bullish Engulfing": {
-        "description": "Red candle followed by a larger green candle that engulfs its body, with optional preceding downtrend context.",
+    "Engulfing": {
+        "description": "C1 red → C2 larger green BUY, or C1 green → C2 larger red SELL. Detection uses bodies; stop uses the two-candle wick extreme.",
         "ratio_config_class": None,
-        "pattern_type": "bullish_engulfing",
-    },
-    "Bearish Engulfing": {
-        "description": "Green candle followed by a larger red candle that engulfs its body, with optional preceding uptrend context.",
-        "ratio_config_class": None,
-        "pattern_type": "bearish_engulfing",
+        "pattern_type": "engulfing",
     },
     "Marubozu": {
         "description": "Large green BUY or red SELL candle with very small wicks and optional prior-trend context.",
@@ -1454,38 +1438,41 @@ DOJI_ONLY_FIELD_NAMES = {
 }
 
 ENGULFING_BODY_FIELDS = [
-    ("engulfing_min_body_ratio", "Minimum green/red body ratio", FIELD_TYPE_TEXT, None),
-    ("engulfing_require_full_body_engulf", "Require full red-body engulf?", FIELD_TYPE_CHECK, None),
+    ("engulfing_buy_min_c2_body", "Minimum BUY C2 body size (price units, 0 = no minimum)", FIELD_TYPE_TEXT, None),
+    ("engulfing_buy_max_c2_body", "Maximum BUY C2 body size (price units, 0 = no limit)", FIELD_TYPE_TEXT, None),
+    ("engulfing_sell_min_c2_body", "Minimum SELL C2 body size (price units, 0 = no minimum)", FIELD_TYPE_TEXT, None),
+    ("engulfing_sell_max_c2_body", "Maximum SELL C2 body size (price units, 0 = no limit)", FIELD_TYPE_TEXT, None),
 ]
 ENGULFING_CONTEXT_FIELDS = [
-    ("engulfing_lookback_candles", "Prior candles in downtrend context", FIELD_TYPE_TEXT, None),
-    ("engulfing_require_downtrend_context", "Require descending prior closes?", FIELD_TYPE_CHECK, None),
+    ("engulfing_buy_lookback_candles", "BUY prior candles before C1", FIELD_TYPE_TEXT, None),
+    ("engulfing_require_buy_context", "Require BUY lower prior closes?", FIELD_TYPE_CHECK, None),
+    ("engulfing_sell_lookback_candles", "SELL prior candles before C1", FIELD_TYPE_TEXT, None),
+    ("engulfing_require_sell_context", "Require SELL higher prior closes?", FIELD_TYPE_CHECK, None),
 ]
 ENGULFING_FIELD_NAMES = {f[0] for f in ENGULFING_BODY_FIELDS + ENGULFING_CONTEXT_FIELDS}
 
-BEARISH_ENGULFING_BODY_FIELDS = [
-    ("bearish_engulfing_min_body_ratio", "Minimum red/green body ratio", FIELD_TYPE_TEXT, None),
-    ("bearish_engulfing_require_full_body_engulf", "Require full green-body engulf?", FIELD_TYPE_CHECK, None),
-]
-BEARISH_ENGULFING_CONTEXT_FIELDS = [
-    ("bearish_engulfing_lookback_candles", "Prior candles in uptrend context", FIELD_TYPE_TEXT, None),
-    ("bearish_engulfing_require_uptrend_context", "Require ascending prior closes?", FIELD_TYPE_CHECK, None),
-]
-BEARISH_ENGULFING_FIELD_NAMES = {f[0] for f in BEARISH_ENGULFING_BODY_FIELDS + BEARISH_ENGULFING_CONTEXT_FIELDS}
-
 MARUBOZU_BODY_FIELDS = [
-    ("marubozu_min_body_pct", "Minimum body % of candle range", FIELD_TYPE_TEXT, None),
+    (f"marubozu_{side}_{bound}_body", f"{label} body size (price units, 0 = {zero})", FIELD_TYPE_TEXT, None)
+    for side in ("buy", "sell")
+    for bound, label, zero in (("min", "Minimum", "no minimum"), ("max", "Maximum", "no limit"))
 ]
 MARUBOZU_WICK_FIELDS = [
-    ("marubozu_max_upper_wick_pct", "Maximum upper wick %", FIELD_TYPE_TEXT, None),
-    ("marubozu_max_lower_wick_pct", "Maximum lower wick %", FIELD_TYPE_TEXT, None),
+    (f"marubozu_{side}_max_{wick}_wick_pct", f"Maximum {wick} wick % of range", FIELD_TYPE_TEXT, None)
+    for side in ("buy", "sell") for wick in ("upper", "lower")
 ]
 MARUBOZU_FIELDS = [
-    ("marubozu_lookback_candles", "Prior candles to check", FIELD_TYPE_TEXT, None),
-    ("marubozu_require_buy_downtrend_context", "BUY requires falling prior closes?", FIELD_TYPE_CHECK, None),
-    ("marubozu_require_sell_uptrend_context", "SELL requires rising prior closes?", FIELD_TYPE_CHECK, None),
-    ("marubozu_enable_buy", "Enable green BUY signals", FIELD_TYPE_CHECK, None),
-    ("marubozu_enable_sell", "Enable red SELL signals", FIELD_TYPE_CHECK, None),
+    ("marubozu_enable_buy", "Enable BUY signals", FIELD_TYPE_CHECK, None),
+    ("marubozu_buy_lookback_candles", "Prior candles before C1", FIELD_TYPE_TEXT, None),
+    ("marubozu_require_buy_downtrend_context", "Enable BUY context check", FIELD_TYPE_CHECK, None),
+    ("marubozu_buy_context_reference", "Compare prior closes with", FIELD_TYPE_DROPDOWN,
+     ["Prior close trend", "C1 body midpoint", "C1 high", "C1 low"]),
+    ("marubozu_buy_context_comparison", "Prior closes must be", FIELD_TYPE_DROPDOWN, ["At or above", "At or below"]),
+    ("marubozu_enable_sell", "Enable SELL signals", FIELD_TYPE_CHECK, None),
+    ("marubozu_sell_lookback_candles", "Prior candles before C1", FIELD_TYPE_TEXT, None),
+    ("marubozu_require_sell_uptrend_context", "Enable SELL context check", FIELD_TYPE_CHECK, None),
+    ("marubozu_sell_context_reference", "Compare prior closes with", FIELD_TYPE_DROPDOWN,
+     ["Prior close trend", "C1 body midpoint", "C1 high", "C1 low"]),
+    ("marubozu_sell_context_comparison", "Prior closes must be", FIELD_TYPE_DROPDOWN, ["At or above", "At or below"]),
 ]
 MARUBOZU_FIELD_NAMES = {f[0] for f in MARUBOZU_BODY_FIELDS + MARUBOZU_WICK_FIELDS + MARUBOZU_FIELDS}
 
@@ -1604,8 +1591,6 @@ def default_value_for_field(name: str, sources: List) -> Any:
         attr = name[len("doji_"):]
     elif attr is None and name.startswith("engulfing_"):
         attr = name[len("engulfing_"):]
-    elif attr is None and name.startswith("bearish_engulfing_"):
-        attr = name[len("bearish_engulfing_"):]
     elif attr is None and name.startswith("marubozu_"):
         attr = name[len("marubozu_"):]
     elif attr is None:
@@ -1706,7 +1691,7 @@ INVERTED_ENTRY_EXIT_FIELD_NAMES = {
 # Check fields that get an ℹ button with a worked example next to the box.
 INFO_ICON_FIELD_NAMES = {
     "actual_buffer", "inverted_actual_buffer", "context_buy_chain", "context_sell_chain",
-    "trailing_stop_enabled",
+    "trailing_stop_enabled", "break_even_stop_enabled",
 }
 HAMMER_ONLY_FIELD_NAMES = {
     f[0] for f in HAMMER_SHAPE_FIELDS + DIRECTION_FIELDS
@@ -1714,7 +1699,6 @@ HAMMER_ONLY_FIELD_NAMES = {
 PATTERN_SPECIFIC_FIELD_NAMES = (
     HAMMER_ONLY_FIELD_NAMES | DOJI_ONLY_FIELD_NAMES
     | HAMMER_WITH_CANDLES_SHAPE_FIELD_NAMES | CONTEXT_PATTERN_FIELD_NAMES | ENGULFING_FIELD_NAMES
-    | BEARISH_ENGULFING_FIELD_NAMES
     | MARUBOZU_FIELD_NAMES
 )
 
@@ -1753,13 +1737,11 @@ def _field_visible_for_pattern(name: str, pattern: str) -> bool:
     if name in DOJI_ONLY_FIELD_NAMES:
         return pattern == "Doji"
     if name in ENGULFING_FIELD_NAMES:
-        return pattern == "Bullish Engulfing"
-    if name in BEARISH_ENGULFING_FIELD_NAMES:
-        return pattern == "Bearish Engulfing"
+        return pattern == "Engulfing"
     if name in MARUBOZU_FIELD_NAMES:
         return pattern == "Marubozu"
     if name in HAMMER_ONLY_FIELD_NAMES:
-        if name in INVERTED_ENTRY_EXIT_FIELD_NAMES and pattern == "Marubozu":
+        if name in INVERTED_ENTRY_EXIT_FIELD_NAMES and pattern in ("Marubozu", "Engulfing"):
             return True
         if name in DIRECTION_FIELD_NAMES or name in HAMMER_RATIO_FIELD_NAMES:
             return pattern == "Hammer"
@@ -1801,11 +1783,23 @@ DOJI_ENTRY_EXIT_FIELDS = [
     ("actual_buffer", "Actual Buffer (TP ignores buffer)", FIELD_TYPE_CHECK, None),
 ]
 
+# Engulfing always takes its stop from both pattern candles. These generic
+# single-candle stop controls would not affect it, so they stay hidden.
+ENGULFING_FIXED_STOP_FIELD_NAMES = {
+    # Engulfing has a fixed C1/C2 wick anchor, but each side can still add a buffer.
+    "sl_mode", "sl_fixed_distance", "inverted_sl_mode", "inverted_sl_fixed_distance",
+}
+
 TRAILING_STOP_FIELDS = [
     ("trailing_stop_enabled", "Enable RR trailing stop?", FIELD_TYPE_CHECK, None),
     ("trailing_break_even_rr", "Move SL to break-even at RR", FIELD_TYPE_TEXT, None),
     ("trailing_lock_rr", "RR locked in after trigger", FIELD_TYPE_TEXT, None),
     ("trailing_distance_rr", "Trailing distance (RR)", FIELD_TYPE_TEXT, None),
+]
+
+BREAK_EVEN_STOP_FIELDS = [
+    ("break_even_stop_enabled", "Enable break-even stop?", FIELD_TYPE_CHECK, None),
+    ("break_even_trigger_rr", "Move SL to entry at RR", FIELD_TYPE_TEXT, None),
 ]
 
 RISK_CONTROL_FIELDS = [
@@ -2107,14 +2101,14 @@ FIELD_HELP: Dict[str, str] = {
     "doji_red_direction": "When Direction Mode is CANDLE_COLOR: trade direction if the doji closes red.",
     "doji_allow_green_trades": "When off, green dojis never produce a trade (CANDLE_COLOR mode).",
     "doji_allow_red_trades": "When off, red dojis never produce a trade (CANDLE_COLOR mode).",
-    "engulfing_min_body_ratio": "The green candle body divided by the preceding red candle body. 1.0 means the green body must be at least as large.",
-    "engulfing_require_full_body_engulf": "When on, the green candle must open at or below the red close and close at or above the red open.",
-    "engulfing_lookback_candles": "How many candles before the red candle must form falling closes. 0 disables the prior-candle context check.",
-    "engulfing_require_downtrend_context": "When on, the configured prior candles must each close below the candle before them, leading into the red candle.",
-    "bearish_engulfing_min_body_ratio": "The red candle body divided by the preceding green candle body. 1.0 means the red body must be at least as large.",
-    "bearish_engulfing_require_full_body_engulf": "When on, the red candle must open at or above the green close and close at or below the green open.",
-    "bearish_engulfing_lookback_candles": "How many candles before the green candle must form rising closes. 0 disables the prior-candle context check.",
-    "bearish_engulfing_require_uptrend_context": "When on, the configured prior candles must each close above the candle before them, leading into the green candle.",
+    "engulfing_buy_min_c2_body": "Minimum BUY C2 body in price units, inclusive. Decimals are supported; 0 disables the minimum. C2 must still have a larger body than C1.",
+    "engulfing_sell_min_c2_body": "Minimum SELL C2 body in price units, inclusive. Decimals are supported; 0 disables the minimum. C2 must still have a larger body than C1.",
+    "engulfing_buy_max_c2_body": "Maximum BUY C2 body in price units. Use decimals for silver; 0 means no upper limit.",
+    "engulfing_sell_max_c2_body": "Maximum SELL C2 body in price units. Use decimals for silver; 0 means no upper limit.",
+    "engulfing_buy_lookback_candles": "Candles immediately before C1 used by BUY. 0 disables the BUY context check.",
+    "engulfing_require_buy_context": "BUY requires lower prior closes before C1.",
+    "engulfing_sell_lookback_candles": "Candles immediately before C1 used by SELL. 0 disables the SELL context check.",
+    "engulfing_require_sell_context": "SELL requires higher prior closes before C1.",
     "indicators_combine_mode": "When two or more indicators are added: ALL = every filter must pass; ANY = at least one.",
     "green_direction": "Legacy field — use Classic/Inverted green dropdowns on the Direction tab.",
     "red_direction": "Legacy field — use Classic/Inverted red dropdowns on the Direction tab.",
@@ -2359,6 +2353,14 @@ FIELD_HELP: Dict[str, str] = {
         "Max SL / Min SL and position size still use the full 50-point SL. "
         "Only works with Stop Loss Mode 'Signal candle low/high + buffer' (a fixed SL has no buffer)."
     ),
+    "break_even_stop_enabled": (
+        "Independent break-even stop: when price reaches the selected profit RR, move SL to the entry price once. "
+        "Example: BUY entry 100, initial SL 90, trigger 1R → move SL to 100 after price reaches 110. "
+        "SELL works in reverse. TP stays in place. This protects price break-even before commission/spread. "
+        "Backtest applies the new SL on the next candle; live uses the actual broker fill and current quote. "
+        "You can enable this alone or together with RR trailing; the stop is only tightened, never loosened."
+    ),
+    "break_even_trigger_rr": "Profit multiple of initial entry-to-SL risk that activates the independent break-even stop.",
     "trailing_stop_enabled": (
         "RR trailing stop: turn this on to raise the stop loss after price moves in your favour. "
         "It applies to both BUY and SELL trades, while the original take-profit stays in place.\n\n"
@@ -3065,6 +3067,10 @@ class PatternContextChart(QWidget):
         self.sl_fixed_distance = 5.0
         self.entry_pullback_pct = 0.0
         self.actual_buffer = False
+        self.engulfing_preview = False
+        self.engulfing_context_count = 2
+        self.marubozu_context_reference = ""
+        self.marubozu_context_comparison = "At or above"
         self._context_trade_side = None
         self._overlays = []
         self._lead_candles = []
@@ -3088,7 +3094,12 @@ class PatternContextChart(QWidget):
                  sl_mode=logic.StopLossMode.CANDLE_EXTREME.value,
                  sl_fixed_distance=5.0,
                  entry_pullback_pct=0.0,
-                 actual_buffer=False):
+                 actual_buffer=False,
+                 marubozu_context_reference="",
+                 marubozu_context_comparison="At or above"):
+        self.marubozu_context_reference = marubozu_context_reference
+        self.marubozu_context_comparison = marubozu_context_comparison
+        self.engulfing_preview = False
         self.body_pct = body_pct
         self.dominant_pct = dominant_pct
         self.small_pct = small_pct
@@ -3144,10 +3155,79 @@ class PatternContextChart(QWidget):
             timeframe_label != self._context_timeframe
             or self.preview_trade_side != self._context_trade_side
             or self.context_lookback != getattr(self, "_last_context_lookback", None)
+            or marubozu_context_reference
         ):
             self._regenerate_context_candles(timeframe_label, self.preview_trade_side)
             self._last_context_lookback = self.context_lookback
         self.update()
+
+    def set_engulfing_data(self, *, side, context_count, rr_multiple, max_sl_usd,
+                           timeframe_label, entry_rule, entry_offset, min_body=0.0, max_body=0.0):
+        """Use a genuine C1/C2 pair in the context chart for Engulfing."""
+        self.engulfing_preview = True
+        self.engulfing_body_bounds = (float(min_body), float(max_body))
+        self.preview_trade_side = "SELL" if side == "SELL" else "BUY"
+        self.engulfing_context_count = max(0, min(12, int(context_count or 0)))
+        self.rr_multiple = float(rr_multiple)
+        self.max_sl_usd = float(max_sl_usd)
+        self.timeframe_label = timeframe_label
+        self.entry_rule = getattr(entry_rule, "value", str(entry_rule or "NEXT_CANDLE_OPEN"))
+        self.entry_offset = float(entry_offset or 0.0)
+        self.update()
+
+    def _paint_engulfing(self, painter):
+        """Conceptual C1/C2 pattern chart; it deliberately never uses hammer geometry."""
+        painter.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        painter.fillRect(0, 0, w, h, QColor("#F8FAFC"))
+        painter.setPen(QPen(QColor("#DDE1E6"), 1)); painter.drawRoundedRect(0, 0, w - 1, h - 1, 10, 10)
+        mx, top, bottom = 18, 34, h - 42
+        ph = max(80, bottom - top); buy = self.preview_trade_side == "BUY"
+        font = painter.font(); font.setBold(True); font.setPointSize(8); painter.setFont(font)
+        painter.setPen(QPen(QColor("#188038"))); painter.drawText(12, 21, f"{self.timeframe_label} · Engulfing · {'BUY' if buy else 'SELL'}")
+        painter.setPen(QPen(QColor("#ECEEF1"), 1))
+        for f in (.25, .5, .75): painter.drawLine(mx, int(top + ph * f), w - mx, int(top + ph * f))
+        count = self.engulfing_context_count
+        slots = max(5, count + 4); gap = (w - 2 * mx) / slots; cw = max(8, min(24, gap * .48))
+        red, green, grey = QColor("#EA4335"), QColor("#34A853"), QColor("#AAB0B8")
+        def candle(cx, center, half, color, wick=10):
+            y1, y2 = center - half, center + half
+            painter.setPen(QPen(QColor("#69727E"), 1.2)); painter.drawLine(int(cx), int(y1 - wick), int(cx), int(y2 + wick))
+            painter.setPen(QPen(color.darker(125), 1.2)); painter.setBrush(QBrush(color)); painter.drawRoundedRect(cx - cw / 2, y1, cw, max(3, y2-y1), 2, 2)
+        # Context immediately before C1: falling red closes for BUY; rising green closes for SELL.
+        x = mx + gap / 2
+        for i in range(count):
+            frac = (i + 1) / max(1, count + 1)
+            center = top + ph * ((.35 + .42 * frac) if buy else (.68 - .42 * frac))
+            candle(x, center, ph * .075, red if buy else green, 7); x += gap
+        # C1/C2 bodies are distinct and C2 is visibly larger. Their wick extreme is the stop.
+        base = top + ph * (.70 if buy else .30)
+        c1_center, c2_center = (base - ph*.02, base - ph*.11) if buy else (base + ph*.02, base + ph*.11)
+        c1_half, c2_half = ph*.10, ph*.17
+        c1x, c2x = x, x + gap
+        candle(c1x, c1_center, c1_half, red if buy else green, 13)
+        candle(c2x, c2_center, c2_half, green if buy else red, 16)
+        painter.setPen(QPen(QColor("#5F6368"))); painter.drawText(int(c1x-cw), int(bottom+14), "C1")
+        painter.drawText(int(c2x-cw), int(bottom+14), "C2")
+        # Next candle opens the entry by default; keep it neutral because it is not pattern data.
+        nextx = c2x + gap; candle(nextx, c2_center + (-ph*.06 if buy else ph*.06), ph*.09, grey, 8)
+        rule = (self.entry_rule or "NEXT_CANDLE_OPEN").replace("_", " ").lower()
+        entry_y = c2_center - c2_half if buy else c2_center + c2_half
+        stop_y = max(c1_center+c1_half+13, c2_center+c2_half+16) if buy else min(c1_center-c1_half-13, c2_center-c2_half-16)
+        risk = abs(stop_y-entry_y); target_y = entry_y - risk*max(.1,self.rr_multiple) if buy else entry_y + risk*max(.1,self.rr_multiple)
+        target_y = max(top+4, min(bottom-4, target_y))
+        right = min(w-mx, nextx+gap*.7)
+        def level(y, color, label):
+            painter.setPen(QPen(color, 1.25, Qt.DashLine)); painter.drawLine(int(c1x-cw), int(y), int(right), int(y))
+            painter.setPen(QPen(color)); painter.drawText(int(right-20), int(y-4), label)
+        level(stop_y, QColor("#F29900"), "SL")
+        level(entry_y, QColor("#1A73E8"), "ENTRY")
+        level(target_y, green if buy else red, "TP")
+        minimum, maximum = self.engulfing_body_bounds
+        bounds = f"C2 body ≥ {minimum:g}" + (f", ≤ {maximum:g}" if maximum else "; no maximum") + " price units"
+        painter.setPen(QPen(QColor("#5F6368")))
+        painter.drawText(mx, h-25, bounds)
+        painter.drawText(mx, h-10, f"C2 > C1 body · entry: {rule} · RR {self.rr_multiple:g}")
 
     def _regenerate_context_candles(self, timeframe_label: str, trade_side: str = "BUY"):
         choppiness = TIMEFRAME_CHOPPINESS.get(timeframe_label, 0.04)
@@ -3192,6 +3272,9 @@ class PatternContextChart(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
+        if self.engulfing_preview:
+            self._paint_engulfing(painter)
+            return
         painter.setRenderHint(QPainter.Antialiasing)
 
         w, h = self.width(), self.height()
@@ -3253,7 +3336,7 @@ class PatternContextChart(QWidget):
             chip2 = f"Body · {side}"
         else:
             variant = "Inv." if self.wick_side == "UPPER" else "Classic"
-            chip2 = f"{variant} · {side}"
+            chip2 = f"Marubozu · {side}" if self.marubozu_context_reference else f"{variant} · {side}"
         side_font = painter.font()
         side_font.setBold(True)
         side_font.setPointSize(8)
@@ -3271,6 +3354,26 @@ class PatternContextChart(QWidget):
             gy = int(plot_top + frac * plot_h)
             painter.drawLine(int(margin_x), gy, int(w - margin_x), gy)
 
+        if self.marubozu_context_reference:
+            n = self.context_lookback
+            ref = self.marubozu_context_reference
+            total = max(1.0, self.body_pct + self.dominant_pct + self.small_pct)
+            high_f, low_f = .39, .71
+            mid_f = high_f + .32 * (self.small_pct + self.body_pct / 2) / total
+            anchor_f = {"C1 high": high_f, "C1 low": low_f, "C1 body midpoint": mid_f}.get(ref, mid_f)
+            above = self.marubozu_context_comparison == "At or above"
+            if ref == "Prior close trend":
+                self._lead_candles = [(.30 + .22*(i+1)/max(1,n) if self.preview_trade_side == "BUY"
+                                       else .75 - .22*(i+1)/max(1,n), .025, False) for i in range(n)]
+            else:
+                # Leave enough space that all depicted closes satisfy the selected boundary.
+                base = max(.12, anchor_f-.13) if above else min(.88, anchor_f+.13)
+                self._lead_candles = [(base + (.025*i/max(1,n)), .025, False) for i in range(n)]
+            painter.setPen(QPen(QColor("#9334E6"), 1, Qt.DotLine))
+            if ref != "Prior close trend":
+                boundary_y = plot_top + anchor_f * plot_h
+                painter.drawLine(int(margin_x), int(boundary_y), int(w-margin_x), int(boundary_y))
+                painter.drawText(int(margin_x+2), int(boundary_y-5), ref)
         n_lead, n_trail = len(self._lead_candles), len(self._trail_candles)
         total_candles = max(1, n_lead + 1 + n_trail)
         slot_w = plot_w / total_candles
@@ -3382,7 +3485,7 @@ class PatternContextChart(QWidget):
 
         # ---- signal candle: shape + colour driven by live parameters ----
         signal_x = x
-        signal_center_y = support_y
+        signal_center_y = y_of(.55) if self.marubozu_context_reference else support_y
         total_pct = self.body_pct + self.dominant_pct + self.small_pct
         total_pct = total_pct if total_pct > 0 else 1.0
         signal_h = plot_h * 0.32
@@ -3691,14 +3794,43 @@ class PatternContextChart(QWidget):
 class BacktestWorker(QObject):
     finished = Signal(dict, str, str)   # tables, output_dir, plots_dir
     failed = Signal(str, str)            # error_msg, traceback_str
+    progress = Signal(int, int, str)
 
     def __init__(self, backtest_config: backtest.BacktestConfig,
-                 manifest_extra: Optional[Dict[str, Any]] = None):
+                 manifest_extra: Optional[Dict[str, Any]] = None, jobs=None):
         super().__init__()
         self.backtest_config = backtest_config
         self.manifest_extra = manifest_extra
+        self.jobs = jobs
+        self.results = []
+        self.errors = []
 
     def run(self):
+        if self.jobs is not None:
+            for index, job in enumerate(self.jobs):
+                self.progress.emit(index+1, len(self.jobs), job["label"])
+                child = BacktestWorker(job["config"], job.get("manifest_extra"))
+                collected = []
+                child.finished.connect(lambda tables, out, plots: collected.append((tables,out,plots)), Qt.DirectConnection)
+                child.failed.connect(lambda msg, tb: self.errors.append({"label":job["label"],"error":msg}), Qt.DirectConnection)
+                child.run()
+                if collected:
+                    tables, output_dir, plots_dir = collected[0]
+                    result = {**job, "tables":tables,"output_dir":output_dir,"plots_dir":plots_dir}
+                    try:
+                        results_views.write_run_parameters(output_dir, job.get("params",[]), {"summary":job.get("summary",[])})
+                        if not session_state.save_run_config(session_state.run_config_path(output_dir), job["config"]):
+                            raise OSError("Could not save dataset configuration for recovery")
+                        self.results.append(result)
+                    except Exception as exc:
+                        self.errors.append({"label": job["label"], "error": str(exc)})
+            if self.results:
+                last = self.results[-1]
+                self.backtest_config = last["config"]
+                self.finished.emit(last["tables"],last["output_dir"],last["plots_dir"])
+            else:
+                self.failed.emit("No selected dataset completed successfully.", "\n".join(f"{e['label']}: {e['error']}" for e in self.errors))
+            return
         try:
             import plotting
 
@@ -4284,6 +4416,9 @@ class FetchDataDialog(QDialog):
             )
 
     def _start_fetch(self):
+        if self._convert_worker is not None and self._convert_worker.isRunning():
+            QMessageBox.warning(self, "Busy", "Wait for timeframe conversion to finish before fetching.")
+            return
         if self._worker is not None and self._worker.isRunning():
             return
         if self._fetch_via_worker:
@@ -4577,13 +4712,33 @@ class FetchDataDialog(QDialog):
             ver = res.get("verify") if isinstance(res, dict) else None
             if not ver:
                 continue
-            state = "OK" if ver.get("ok") else "needs Full re-fetch"
+            state = ("NO DATA" if not ver.get("candles") else
+                     "invalid files — needs repair / re-fetch" if not ver.get("ok") else
+                     "structure OK; coverage needs review" if ver.get("gaps_unexpected") else "OK")
             check_lines.append(
                 f"{tf}: {ver.get('candles', 0):,} candles {ver.get('first')} → {ver.get('last')} · {state}"
             )
         if check_lines:
             detail += "\n\nSaved files:\n" + "\n".join(check_lines)
-        QMessageBox.information(self, "Fetch complete", detail)
+        problems = []
+        for symbol, tf, res in result.get("results") or []:
+            for key, text in (("failed_chunks", "download failed; existing data preserved"),
+                              ("unavailable_chunks", "no closed candles returned; coverage unconfirmed"),
+                              ("preserved_chunks", "old files retained; NOT refreshed")):
+                if res.get(key):
+                    problems.append(f"{symbol} {tf}: {text}: {', '.join(res[key])}")
+            ver = res.get("verify") or {}
+            if ver and (not ver.get("ok") or ver.get("gaps_unexpected") or not ver.get("candles")):
+                problems.append(f"{symbol} {tf}: file structure / history coverage needs review; unexpected gaps {ver.get('gaps_unexpected', 0)}")
+        cancelled = bool(result.get("cancelled"))
+        if not result.get("results") or (not total and not up_to_date):
+            problems.append("No new candles were written; this does not establish that the data is current.")
+        if cancelled or problems:
+            detail = ("Cancelled. Finished files were kept; an unfinished month was not committed.\n\n" if cancelled else "Fetch needs attention.\n\n") + detail
+            detail += "\n\n" + "\n".join(problems)
+            QMessageBox.warning(self, "Fetch cancelled" if cancelled else "Fetch incomplete / needs review", detail)
+        else:
+            QMessageBox.information(self, "Fetch complete", detail)
 
     def _on_fetch_failed(self, detail: str):
         self._append_log(detail)
@@ -4670,9 +4825,16 @@ class FetchDataDialog(QDialog):
             self._finish_worker_fetch_ui()
         if self._worker is not None and self._worker.isRunning():
             self._worker.request_stop()
-            self._worker.wait(3000)
+            self._worker.wait(500)
+            if self._worker.isRunning():
+                self._append_log("Waiting for the current broker call to finish before closing…")
+                event.ignore()
+                return
         if self._convert_worker is not None and self._convert_worker.isRunning():
-            self._convert_worker.wait(3000)
+            self._convert_worker.wait(500)
+            if self._convert_worker.isRunning():
+                event.ignore()
+                return
         super().closeEvent(event)
 
 
@@ -6913,6 +7075,11 @@ class BacktestDashboard(QMainWindow):
             "last_run": {
                 "output_dir": self.last_output_dir or "",
                 "plots_dir": self.last_plots_dir or "",
+                "datasets": [{k: r.get(k, "") for k in
+                              ("label", "account_name", "symbol", "market", "data_root", "output_dir", "plots_dir")}
+                             for r in getattr(self, "_batch_results", [])],
+                "dataset_selected": self.dataset_result_combo.currentIndex(),
+                "dataset_failures": getattr(self, "_batch_failures", []),
             },
         }
 
@@ -6931,10 +7098,16 @@ class BacktestDashboard(QMainWindow):
             print(f"[session] save failed: {e}")
 
     def _restore_session_state(self) -> None:
+        from hammer_boot import startup_timing
+        phase = startup_timing("session restore begins")
         try:
+            read_phase = startup_timing("session file read begins")
             data = session_state.load_session(session_state.session_path(DEFAULT_OUTPUT_DIR))
+            startup_timing("session file read complete", read_phase)
             if data:
+                apply_phase = startup_timing("saved parameters and results restore begins")
                 self._apply_session_state(data)
+                startup_timing("saved parameters and results restore complete", apply_phase)
         except Exception as e:
             print(f"[session] restore failed: {e}")
         finally:
@@ -6946,6 +7119,7 @@ class BacktestDashboard(QMainWindow):
             self._session_autosave.start()
 
     def _apply_session_state(self, data: Dict[str, Any]) -> None:
+        from hammer_boot import startup_timing
         preset_file = str(data.get("preset_file") or "")
         combo = getattr(self, "preset_combo", None)
         if preset_file and combo is not None:
@@ -6959,7 +7133,9 @@ class BacktestDashboard(QMainWindow):
         params = data.get("parameters")
         if isinstance(params, dict) and params:
             try:
+                phase = startup_timing("saved parameter widgets restore begins")
                 self._apply_preset_snapshot(params)
+                startup_timing("saved parameter widgets restore complete", phase)
             except Exception as e:
                 print(f"[session] parameters not restored: {e}")
             self._on_data_account_combo_changed()
@@ -6974,7 +7150,9 @@ class BacktestDashboard(QMainWindow):
 
         last_run = data.get("last_run") or {}
         output_dir = str(last_run.get("output_dir") or "")
+        phase = startup_timing("last result CSV load begins")
         tables = session_state.load_run_tables(output_dir)
+        startup_timing("last result CSV load complete", phase)
         if tables is not None:
             plots_dir = str(last_run.get("plots_dir") or "")
             self.last_output_dir = output_dir
@@ -6984,11 +7162,18 @@ class BacktestDashboard(QMainWindow):
             self.last_backtest_config = session_state.load_run_config(
                 session_state.run_config_path(DEFAULT_OUTPUT_DIR)
             )
+            phase = startup_timing("last result views restore begins")
             self._show_run_manifest(output_dir)
             self._show_run_parameters(results_views.load_run_parameters(output_dir),
                                       results_views.load_run_summary(output_dir))
             self._display_metrics(tables)
-            self._display_charts(plots_dir)
+            self._pending_restored_charts_dir = plots_dir
+            startup_timing("last result views restore complete", phase)
+
+        saved_datasets = last_run.get("datasets") or []
+        if saved_datasets:
+            self._set_batch_results(saved_datasets, last_run.get("dataset_failures"),
+                                    int(last_run.get("dataset_selected") or 0))
 
         results_tabs = getattr(self, "results_tabs", None)
         if results_tabs is not None and ui.get("results_tab"):
@@ -6996,6 +7181,9 @@ class BacktestDashboard(QMainWindow):
                 if results_tabs.tabText(i) == ui["results_tab"]:
                     results_tabs.setCurrentIndex(i)
                     break
+
+        # Let Qt finish applying the restored tab before reading chart images.
+        QTimer.singleShot(0, self._load_restored_charts_if_needed)
 
         docks = {d.windowTitle(): d for d in self.findChildren(QDockWidget)}
         for title in ui.get("front_docks") or []:
@@ -7006,6 +7194,21 @@ class BacktestDashboard(QMainWindow):
         saved_at = str(data.get("saved_at") or "").replace("T", " ")
         run_note = " and last backtest results" if tables is not None else ""
         self._set_app_status(f"Restored your last session{run_note} (saved {saved_at}).")
+
+    def _load_restored_charts_if_needed(self, _index: int = -1) -> None:
+        """Decode saved run charts only when a chart-bearing Results tab is active."""
+        plots_dir = getattr(self, "_pending_restored_charts_dir", "")
+        tabs = getattr(self, "results_tabs", None)
+        if not plots_dir or tabs is None:
+            return
+        current = tabs.tabText(tabs.currentIndex())
+        if current not in {"Equity & Price", "Charts"}:
+            return
+        self._pending_restored_charts_dir = ""
+        from hammer_boot import startup_timing
+        phase = startup_timing("saved chart images load begins")
+        self._display_charts(plots_dir)
+        startup_timing("saved chart images load complete", phase)
 
     def _confirm_exit(self) -> bool:
         """Ask before the whole app closes (clients have closed it by accident)."""
@@ -8020,8 +8223,7 @@ class BacktestDashboard(QMainWindow):
         defaults_doji_shape = doji_logic.DojiRatioConfig()
         defaults_strategy = logic.StrategyConfig()
         defaults_doji_strategy = doji_logic.DojiStrategyConfig()
-        defaults_engulfing = doji_logic.BullishEngulfingConfig()
-        defaults_bearish_engulfing = doji_logic.BearishEngulfingConfig()
+        defaults_engulfing = engulfing_logic.EngulfingConfig()
         defaults_marubozu = marubozu_logic.MarubozuConfig()
         defaults_backtest = backtest.BacktestConfig()
         defaults_backtest.data_root = DEFAULT_DATA_DIR
@@ -8067,15 +8269,36 @@ class BacktestDashboard(QMainWindow):
                 else:
                     lay.addWidget(self._context_custom_box)
         self._param_tab_engulfing_context = tabs.count()
-        engulf_tab = self._make_field_tab(ENGULFING_CONTEXT_FIELDS, defaults_engulfing, live_preview=True)
-        tabs.addTab(engulf_tab, "Engulfing Context")
-        self._param_tab_bearish_engulfing_context = tabs.count()
-        bearish_engulf_tab = self._make_field_tab(
-            BEARISH_ENGULFING_CONTEXT_FIELDS, defaults_bearish_engulfing, live_preview=True,
-        )
-        tabs.addTab(bearish_engulf_tab, "Bearish Engulfing Context")
+        engulf_tab = QScrollArea()
+        engulf_tab.setWidgetResizable(True)
+        engulf_inner = QWidget()
+        engulf_layout = QVBoxLayout(engulf_inner)
+        engulf_layout.setContentsMargins(16, 16, 16, 16)
+        engulf_layout.addWidget(self._make_info_icon(
+            "BUY checks lower closes before red C1. SELL checks higher closes before green C1. "
+            "Set either prior-candle count to 0 or uncheck its box to turn off only that side.",
+            label="How Context works",
+        ))
+        side_row = QHBoxLayout()
+        for title, fields in (
+            ("BUY — lower closes before red C1", ENGULFING_CONTEXT_FIELDS[:2]),
+            ("SELL — higher closes before green C1", ENGULFING_CONTEXT_FIELDS[2:]),
+        ):
+            side_box = QGroupBox(title)
+            side_grid = QGridLayout(side_box)
+            self._add_fields_to_grid(side_grid, fields, defaults_engulfing, live_preview=True, columns_per_row=1)
+            side_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+            side_row.addWidget(side_box)
+        engulf_layout.addLayout(side_row)
+        engulf_layout.addStretch(1)
+        engulf_tab.setWidget(engulf_inner)
+        tabs.addTab(engulf_tab, "Context")
         self._param_tab_marubozu = tabs.count()
-        tabs.addTab(self._make_field_tab(MARUBOZU_FIELDS, defaults_marubozu, live_preview=True), "Marubozu")
+        tabs.addTab(self._make_marubozu_side_tab(MARUBOZU_FIELDS, defaults_marubozu,
+            "Context checks only candles before Marubozu C1. Choose C1 body midpoint (open + close) / 2, "
+            "C1 high, or C1 low, then require every prior close at or above/below it. "
+            "Prior close trend instead checks falling closes for BUY or rising closes for SELL. "
+            "Uncheck the context box or set the count to 0 to disable that side's check."), "Context")
         self._param_tab_hammer_direction = tabs.count()
         tabs.addTab(self._make_field_tab(
             DIRECTION_FIELDS,
@@ -8180,8 +8403,7 @@ class BacktestDashboard(QMainWindow):
         """Show hammer / doji / hammer-context fields depending on the selected pattern."""
         pattern = self.pattern_combo.currentText() if hasattr(self, "pattern_combo") else "Hammer"
         is_doji = pattern == "Doji"
-        is_engulfing = pattern == "Bullish Engulfing"
-        is_bearish_engulfing = pattern == "Bearish Engulfing"
+        is_engulfing = pattern == "Engulfing"
         is_marubozu = pattern == "Marubozu"
         is_hammer_with_candles = hammer_context_logic.is_context_pattern_label(pattern)
         is_plain_hammer = pattern == "Hammer"
@@ -8201,13 +8423,8 @@ class BacktestDashboard(QMainWindow):
                 )
             elif is_engulfing:
                 self._set_tolerance_hint(
-                    "The green candle must engulf the preceding red body; the Engulfing Context tab "
-                    "optionally requires falling closes before that red candle."
-                )
-            elif is_bearish_engulfing:
-                self._set_tolerance_hint(
-                    "The red candle must engulf the preceding green body; the Bearish Engulfing Context tab "
-                    "optionally requires rising closes before that green candle."
+                    "BUY: C1 red then larger C2 green; SELL: C1 green then larger C2 red. "
+                    "Bodies decide the pattern; the pair's lowest/highest wick sets the stop."
                 )
             elif is_hammer_with_candles:
                 self._set_tolerance_hint(
@@ -8228,23 +8445,26 @@ class BacktestDashboard(QMainWindow):
                 self.parameter_tabs.setTabVisible(self._param_tab_context, is_hammer_with_candles)
             if hasattr(self, "_param_tab_engulfing_context"):
                 self.parameter_tabs.setTabVisible(self._param_tab_engulfing_context, is_engulfing)
-            if hasattr(self, "_param_tab_bearish_engulfing_context"):
-                self.parameter_tabs.setTabVisible(
-                    self._param_tab_bearish_engulfing_context, is_bearish_engulfing,
-                )
             if hasattr(self, "_param_tab_marubozu"):
                 self.parameter_tabs.setTabVisible(self._param_tab_marubozu, is_marubozu)
         if hasattr(self, "_entry_exit_inverted_box"):
-            self._entry_exit_inverted_box.setVisible(is_plain_hammer or is_hammer_with_candles or is_marubozu)
+            self._entry_exit_inverted_box.setVisible(is_plain_hammer or is_hammer_with_candles or is_marubozu or is_engulfing)
         if hasattr(self, "_entry_exit_classic_box"):
-            if is_doji or is_engulfing or is_bearish_engulfing or is_marubozu:
+            if is_doji or is_engulfing or is_marubozu:
                 self._entry_exit_classic_box.setTitle("Entry / stop")
+                if is_engulfing:
+                    self._entry_exit_classic_box.setTitle("BUY — red C1 → green C2")
+                    self._entry_exit_inverted_box.setTitle("SELL — green C1 → red C2")
                 if is_marubozu:
                     self._entry_exit_classic_box.setTitle("BUY — green Marubozu")
                     self._entry_exit_inverted_box.setTitle("SELL — red Marubozu")
             elif not is_hammer_with_candles:
                 self._entry_exit_classic_box.setTitle("Classic hammer")
                 self._entry_exit_inverted_box.setTitle("Inverted hammer")
+        for name in ENGULFING_FIXED_STOP_FIELD_NAMES:
+            for widget in (self.field_widgets.get(name), self.field_labels.get(name)):
+                if widget is not None:
+                    widget.setVisible(not is_engulfing)
         if hasattr(self, "_entry_exit_hint"):
             if is_doji:
                 self._set_info_tip(
@@ -8254,12 +8474,7 @@ class BacktestDashboard(QMainWindow):
             elif is_engulfing:
                 self._set_info_tip(
                     self._entry_exit_hint,
-                    "Bullish Engulfing uses these entry and stop settings for every BUY signal.",
-                )
-            elif is_bearish_engulfing:
-                self._set_info_tip(
-                    self._entry_exit_hint,
-                    "Bearish Engulfing uses these entry and stop settings for every SELL signal.",
+                    "BUY and SELL each have their own entry and buffer. The stop starts at the pair low/high, then applies that side's buffer. Actual Buffer keeps the buffer in the stop but leaves it out of the target risk.",
                 )
             elif is_marubozu:
                 self._set_info_tip(self._entry_exit_hint, "Marubozu uses these entry and stop settings for BUY and SELL signals.")
@@ -8292,11 +8507,52 @@ class BacktestDashboard(QMainWindow):
         if hasattr(self, "_plain_wicks_box"):
             self._plain_wicks_box.setVisible(is_plain_hammer or is_doji)
         if hasattr(self, "_engulf_body_box"):
-            self._engulf_body_box.setVisible(is_engulfing or is_bearish_engulfing)
+            self._engulf_body_box.setVisible(is_engulfing)
         if hasattr(self, "_marubozu_body_box"):
             self._marubozu_body_box.setVisible(is_marubozu)
         if hasattr(self, "_marubozu_wicks_box"):
             self._marubozu_wicks_box.setVisible(is_marubozu)
+
+    def _make_marubozu_side_tab(self, fields, defaults, help_text="", scrollable=True):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QWidget()
+        layout = QVBoxLayout(inner)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(14)
+        if help_text:
+            layout.addWidget(self._make_info_icon(help_text, label="How Context works"))
+        for side, title in (("buy", "BUY — green Marubozu C1"), ("sell", "SELL — red Marubozu C1")):
+            group = QGroupBox(title)
+            group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+            grid = QGridLayout(group)
+            grid.setContentsMargins(12, 16, 12, 12)
+            grid.setHorizontalSpacing(20)
+            grid.setVerticalSpacing(10)
+            selected = [f for f in fields if f[0].startswith(f"marubozu_{side}_")
+                        or f[0] in (f"marubozu_enable_{side}",
+                                    "marubozu_require_buy_downtrend_context" if side == "buy"
+                                    else "marubozu_require_sell_uptrend_context")]
+            self._add_fields_to_grid(grid, selected, defaults, live_preview=True, columns_per_row=2)
+            layout.addWidget(group)
+            ref_name = f"marubozu_{side}_context_reference"
+            if ref_name in {f[0] for f in selected}:
+                check_name = "marubozu_require_buy_downtrend_context" if side == "buy" else "marubozu_require_sell_uptrend_context"
+                def refresh_context(*_, side=side, check_name=check_name, ref_name=ref_name):
+                    enabled = self.field_widgets[check_name].isChecked()
+                    for name in (f"marubozu_{side}_lookback_candles", ref_name, f"marubozu_{side}_context_comparison"):
+                        active = enabled and (not name.endswith("context_comparison") or
+                                              self.field_widgets[ref_name].currentText() != "Prior close trend")
+                        self.field_widgets[name].setEnabled(active)
+                        self.field_labels[name].setEnabled(active)
+                self.field_widgets[check_name].stateChanged.connect(refresh_context)
+                self.field_widgets[ref_name].currentTextChanged.connect(refresh_context)
+                refresh_context()
+        layout.addStretch(1)
+        if not scrollable:
+            return inner
+        scroll.setWidget(inner)
+        return scroll
 
     def _make_body_tab(self, defaults_shape, defaults_doji_shape, defaults_context) -> QWidget:
         """Body tab: separate BUY/SELL boxes for Hammer with candles; plain fields for Hammer/Doji."""
@@ -8355,16 +8611,23 @@ class BacktestDashboard(QMainWindow):
         layout.addWidget(plain_box)
         self._plain_body_box = plain_box
 
-        engulf_body_box = QGroupBox("Bullish / Bearish Engulfing body rules")
-        engulf_body_grid = QGridLayout(engulf_body_box)
-        self._add_fields_to_grid(engulf_body_grid, ENGULFING_BODY_FIELDS + BEARISH_ENGULFING_BODY_FIELDS,
-                                 doji_logic.BullishEngulfingConfig(), doji_logic.BearishEngulfingConfig(), live_preview=True, columns_per_row=2)
+        engulf_body_box = QGroupBox("Engulfing C2 body limits")
+        engulf_body_layout = QHBoxLayout(engulf_body_box)
+        for title, fields in (
+            ("BUY — red C1 → green C2", ENGULFING_BODY_FIELDS[:2]),
+            ("SELL — green C1 → red C2", ENGULFING_BODY_FIELDS[2:]),
+        ):
+            side_box = QGroupBox(title)
+            side_grid = QGridLayout(side_box)
+            self._add_fields_to_grid(side_grid, fields, engulfing_logic.EngulfingConfig(), live_preview=True, columns_per_row=1)
+            engulf_body_layout.addWidget(side_box)
         layout.addWidget(engulf_body_box)
         self._engulf_body_box = engulf_body_box
 
-        marubozu_body_box = QGroupBox("Marubozu body rule")
-        marubozu_body_grid = QGridLayout(marubozu_body_box)
-        self._add_fields_to_grid(marubozu_body_grid, MARUBOZU_BODY_FIELDS, marubozu_logic.MarubozuConfig(), live_preview=True, columns_per_row=2)
+        marubozu_body_box = QGroupBox("Marubozu body size — price units")
+        marubozu_body_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        marubozu_body_layout = QVBoxLayout(marubozu_body_box)
+        marubozu_body_layout.addWidget(self._make_marubozu_side_tab(MARUBOZU_BODY_FIELDS, marubozu_logic.MarubozuConfig(), scrollable=False))
         layout.addWidget(marubozu_body_box)
         self._marubozu_body_box = marubozu_body_box
 
@@ -8442,8 +8705,9 @@ class BacktestDashboard(QMainWindow):
         self._plain_wicks_box = plain_box
 
         marubozu_wicks_box = QGroupBox("Marubozu wick limits")
-        marubozu_wicks_grid = QGridLayout(marubozu_wicks_box)
-        self._add_fields_to_grid(marubozu_wicks_grid, MARUBOZU_WICK_FIELDS, marubozu_logic.MarubozuConfig(), live_preview=True, columns_per_row=2)
+        marubozu_wicks_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        marubozu_wicks_layout = QVBoxLayout(marubozu_wicks_box)
+        marubozu_wicks_layout.addWidget(self._make_marubozu_side_tab(MARUBOZU_WICK_FIELDS, marubozu_logic.MarubozuConfig(), scrollable=False))
         layout.addWidget(marubozu_wicks_box)
         self._marubozu_wicks_box = marubozu_wicks_box
 
@@ -9047,6 +9311,19 @@ class BacktestDashboard(QMainWindow):
         if isinstance(toggle, QCheckBox):
             toggle.stateChanged.connect(refresh_trailing_fields)
         refresh_trailing_fields()
+        be_box = QGroupBox("Break-even stop — applies to every pattern, BUY and SELL")
+        be_grid = QGridLayout(be_box)
+        be_grid.setContentsMargins(12, 16, 12, 12)
+        self._add_fields_to_grid(be_grid, BREAK_EVEN_STOP_FIELDS, backtest.BacktestConfig(), live_preview=True, columns_per_row=2)
+        layout.addWidget(be_box)
+        self._break_even_stop_box = be_box
+        be_toggle = self.field_widgets["break_even_stop_enabled"]
+        def refresh_break_even_fields(*_args):
+            for widget in (self.field_widgets.get("break_even_trigger_rr"), self.field_labels.get("break_even_trigger_rr")):
+                if widget is not None:
+                    widget.setVisible(be_toggle.isChecked())
+        be_toggle.stateChanged.connect(refresh_break_even_fields)
+        refresh_break_even_fields()
         layout.addStretch(1)
         scroll.setWidget(inner)
         return scroll
@@ -9136,6 +9413,35 @@ class BacktestDashboard(QMainWindow):
         self.data_account_path_label.setWordWrap(True)
         self.data_account_path_label.setTextFormat(Qt.RichText)
         data_acc_layout.addWidget(self.data_account_path_label)
+        dataset_actions = QHBoxLayout()
+        add_dataset = QPushButton("+ Add account / symbol to test list")
+        add_dataset.setObjectName("secondaryButton")
+        add_dataset.clicked.connect(self._add_backtest_dataset)
+        dataset_actions.addWidget(add_dataset)
+        remove_dataset = QPushButton("Remove selected")
+        remove_dataset.setObjectName("secondaryButton")
+        remove_dataset.clicked.connect(self._remove_backtest_dataset)
+        dataset_actions.addWidget(remove_dataset)
+        clear_datasets = QPushButton("Clear list")
+        clear_datasets.setObjectName("secondaryButton")
+        clear_datasets.clicked.connect(lambda: self._set_backtest_datasets([]))
+        dataset_actions.addWidget(clear_datasets)
+        dataset_actions.addStretch()
+        data_acc_layout.addLayout(dataset_actions)
+        self.backtest_dataset_table = QTableWidget(0,4)
+        self.backtest_dataset_table.setHorizontalHeaderLabels(["Run", "Account / data source", "Symbol", "Market"])
+        self.backtest_dataset_table.verticalHeader().hide()
+        self.backtest_dataset_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.backtest_dataset_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.backtest_dataset_table.horizontalHeader().setSectionResizeMode(1,QHeaderView.Stretch)
+        self.backtest_dataset_table.setMaximumHeight(150)
+        self.backtest_dataset_table.setVisible(False)
+        data_acc_layout.addWidget(self.backtest_dataset_table)
+        self.backtest_dataset_hint = QLabel("Empty list: Run tests the current account and symbol above. Add datasets to compare them in one run.")
+        self.backtest_dataset_hint.setWordWrap(True)
+        self.backtest_dataset_hint.setObjectName("sectionHint")
+        data_acc_layout.addWidget(self.backtest_dataset_hint)
+        self.backtest_dataset_table.itemChanged.connect(self._refresh_backtest_dataset_hint)
         layout.addWidget(data_acc_box)
         QTimer.singleShot(0, self._refresh_data_account_combo)
 
@@ -9149,6 +9455,77 @@ class BacktestDashboard(QMainWindow):
         QTimer.singleShot(0, lambda: self._refresh_preset_combo(keep_selection=False))
         QTimer.singleShot(0, self._wire_sizing_mode_highlights)
         return wrap
+
+    def _backtest_datasets(self, checked_only=False):
+        table = getattr(self,"backtest_dataset_table",None)
+        if table is None:
+            return []
+        rows=[]
+        for r in range(table.rowCount()):
+            item=table.item(r,0)
+            data=dict(item.data(Qt.UserRole) or {})
+            data["enabled"]=item.checkState()==Qt.Checked
+            if data and (not checked_only or data["enabled"]):
+                rows.append(data)
+        return rows
+
+    def _set_backtest_datasets(self, datasets):
+        table=getattr(self,"backtest_dataset_table",None)
+        if table is None:
+            return
+        table.blockSignals(True)
+        table.setRowCount(0)
+        seen=set()
+        for data in datasets or []:
+            if not isinstance(data,dict) or not data.get("symbol") or not data.get("data_root"):
+                continue
+            key=(os.path.normcase(os.path.abspath(data["data_root"])),str(data["symbol"]).upper(),data.get("market","spot"))
+            if key in seen:
+                continue
+            seen.add(key)
+            row=table.rowCount();table.insertRow(row)
+            check=QTableWidgetItem()
+            check.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+            check.setCheckState(Qt.Checked if data.get("enabled",True) else Qt.Unchecked)
+            check.setData(Qt.UserRole,dict(data))
+            check.setToolTip(data["data_root"])
+            table.setItem(row,0,check)
+            for col,text in enumerate((data.get("account_name") or "Custom folder",data["symbol"],data.get("market","spot")),1):
+                item=QTableWidgetItem(str(text));item.setToolTip(data["data_root"])
+                table.setItem(row,col,item)
+        table.blockSignals(False)
+        table.setVisible(table.rowCount()>0)
+        table.resizeColumnToContents(0);table.resizeColumnToContents(2);table.resizeColumnToContents(3)
+        self._refresh_backtest_dataset_hint()
+
+    def _refresh_backtest_dataset_hint(self,*_args):
+        all_rows=self._backtest_datasets()
+        checked=self._backtest_datasets(True)
+        if hasattr(self,"backtest_dataset_hint"):
+            self.backtest_dataset_hint.setText(
+                f"{len(checked)} of {len(all_rows)} datasets selected. One Run tests each independently with the same strategy, dates and sizing; results are compared by account + symbol."
+                if all_rows else "Empty list: Run tests the current account and symbol above. Add datasets to compare them in one run.")
+
+    def _add_backtest_dataset(self):
+        self._on_data_account_combo_changed()
+        acc=self._selected_data_account()
+        root=self.field_widgets["data_root"].text().strip()
+        root=backtest.resolve_data_root(root,anchor_dir=APP_DIR)
+        symbol=self.field_widgets["symbol"].text().strip()
+        market=self._widget_value(self.field_widgets["market_data"])
+        market=str(getattr(market,"value",market))
+        if not symbol or not backtest.expand_market_targets(root,symbol,market,anchor_dir=APP_DIR):
+            QMessageBox.warning(self,"No fetched symbol","Choose an account and a symbol with fetched CSV data first.")
+            return
+        rows=self._backtest_datasets()
+        rows.append(dict(account_id=acc.id if acc else "",account_name=acc.name if acc else f"Custom: {os.path.basename(root) or root}",
+                         data_root=root,symbol=symbol,market=market,enabled=True))
+        self._set_backtest_datasets(rows)
+
+    def _remove_backtest_dataset(self):
+        table=self.backtest_dataset_table
+        selected={i.row() for i in table.selectionModel().selectedRows()}
+        self._set_backtest_datasets([data for i,data in enumerate(self._backtest_datasets()) if i not in selected])
 
     def _refresh_data_account_combo(self) -> None:
         combo = getattr(self, "data_account_combo", None)
@@ -9936,16 +10313,13 @@ class BacktestDashboard(QMainWindow):
             return
         pattern = self.pattern_combo.currentText() if hasattr(self, "pattern_combo") else "Hammer"
         is_doji = pattern == "Doji"
-        is_engulfing = pattern == "Bullish Engulfing"
-        is_bearish_engulfing = pattern == "Bearish Engulfing"
+        is_engulfing = pattern == "Engulfing"
         is_marubozu = pattern == "Marubozu"
-        if is_engulfing or is_bearish_engulfing:
-            self._preview_trade_side = "BUY" if is_engulfing else "SELL"
         for widget in (getattr(self, "preview_side_buy_btn", None), getattr(self, "preview_side_sell_btn", None)):
             if widget is not None:
-                widget.setVisible(not (is_engulfing or is_bearish_engulfing))
+                widget.setVisible(not is_doji)
         if hasattr(self, "preview_hammer_shape_row"):
-            self.preview_hammer_shape_row.setVisible(not is_doji and not is_engulfing and not is_bearish_engulfing and not is_marubozu)
+            self.preview_hammer_shape_row.setVisible(not is_doji and not is_engulfing and not is_marubozu)
         if is_doji:
             self._set_info_tip(
                 self.preview_toolbar_intro,
@@ -9957,14 +10331,8 @@ class BacktestDashboard(QMainWindow):
         elif is_engulfing:
             self._set_info_tip(
                 self.preview_toolbar_intro,
-                "Bullish Engulfing always creates a BUY setup: a green body engulfs the preceding red body. "
-                "The Engulfing Context tab controls the earlier falling-close check.",
-            )
-        elif is_bearish_engulfing:
-            self._set_info_tip(
-                self.preview_toolbar_intro,
-                "Bearish Engulfing always creates a SELL setup: a red body engulfs the preceding green body. "
-                "The Bearish Engulfing Context tab controls the earlier rising-close check.",
+                "Preview BUY (C1 red → C2 larger green) or SELL (C1 green → C2 larger red). "
+                "Bodies decide the match; the two-candle wick extreme is the stop.",
             )
         elif is_marubozu:
             self._set_info_tip(self.preview_toolbar_intro, "Preview green BUY or red SELL marubozu candles. The Marubozu tab controls body, wick, and prior-trend context rules.")
@@ -10028,13 +10396,10 @@ class BacktestDashboard(QMainWindow):
             self.preview_summary_label.setText(
                 f"Preview: {color_word} doji · {trade_side} trade · {detection_line}"
             )
-        elif pattern == "Bullish Engulfing":
+        elif pattern == "Engulfing":
             self.preview_summary_label.setText(
-                f"Preview: green engulfing candle · BUY trade · {detection_line}"
-            )
-        elif pattern == "Bearish Engulfing":
-            self.preview_summary_label.setText(
-                f"Preview: red engulfing candle · SELL trade · {detection_line}"
+                f"Preview: C1 {'red' if is_green else 'green'} → C2 {'green' if is_green else 'red'} · "
+                f"{trade_side} trade · {detection_line}"
             )
         elif pattern == "Marubozu":
             self.preview_summary_label.setText(
@@ -10259,74 +10624,43 @@ class BacktestDashboard(QMainWindow):
             self._redraw_hammer_context_preview()
         elif pattern == "Doji":
             self._redraw_doji_candle_preview()
-        elif pattern == "Bullish Engulfing":
-            self._redraw_bullish_engulfing_preview()
-        elif pattern == "Bearish Engulfing":
-            self._redraw_bearish_engulfing_preview()
+        elif pattern == "Engulfing":
+            self._redraw_engulfing_preview()
         elif pattern == "Marubozu":
             self._redraw_marubozu_preview()
         else:
             self._redraw_hammer_candle_preview()
 
-    def _redraw_bullish_engulfing_preview(self):
-        """Show the green engulfing candle and its configured preceding-candle context."""
+    def _redraw_engulfing_preview(self):
+        """Preview the combined two-candle pattern for the selected BUY or SELL side."""
         try:
-            cfg = self._build_bullish_engulfing_strategy_config()
+            cfg = self._build_engulfing_strategy_config()
         except Exception:
-            cfg = doji_logic.BullishEngulfingConfig()
-        # The ratio compares this body with a separate red candle, so use a clear,
-        # illustrative green body here instead of implying a wick requirement.
+            cfg = engulfing_logic.EngulfingConfig()
+        trade_side = getattr(self, "_preview_trade_side", "BUY")
+        is_buy = trade_side != "SELL"
+        c1_green, c2_green = (False, True) if is_buy else (True, False)
         body_pct, lower_wick, upper_wick = 60.0, 20.0, 20.0
-        self.candle_widget.set_engulfing_pair(False, True, cfg.min_body_ratio)
-        self.tolerance_widget_min.set_engulfing_pair(False, True, cfg.min_body_ratio)
-        self.tolerance_label_min.setText("Signal candle\nGreen body engulfs prior red body")
-        self.tolerance_widget_max.set_engulfing_pair(False, True, max(cfg.min_body_ratio, 1.25))
-        self.tolerance_label_max.setText(f"Body ratio ≥ {cfg.min_body_ratio:g}\nNo wick rule")
-        detail = doji_logic.describe_bullish_engulfing(cfg)
+        self.candle_widget.set_engulfing_pair(c1_green, c2_green, 1.25)
+        self.tolerance_widget_min.set_engulfing_pair(c1_green, c2_green, 1.01)
+        self.tolerance_label_min.setText(
+            "BUY: C1 red, C2 green\nSELL: C1 green, C2 red"
+        )
+        self.tolerance_widget_max.set_engulfing_pair(c1_green, c2_green, 1.5)
+        self.tolerance_label_max.setText(
+            "C2 body > C1 body\n" + f"{trade_side} C2 body " + engulfing_logic.body_limits_text(cfg, trade_side.lower())
+        )
+        detail = engulfing_logic.describe_engulfing(cfg)
         self._update_preview_summary_label(
-            pattern="Bullish Engulfing", variant="BULLISH_ENGULFING", is_green=True,
-            trade_side="BUY", detection_line=detail,
+            pattern="Engulfing", variant="BULLISH_ENGULFING" if is_buy else "BEARISH_ENGULFING",
+            is_green=c2_green, trade_side="BUY" if is_buy else "SELL", detection_line=detail,
         )
         if hasattr(self, "tolerance_hint_label"):
             self._set_tolerance_hint(
-                "The preview shows the green signal candle. Detection also requires the preceding "
-                f"red body and {cfg.lookback_candles if cfg.require_downtrend_context else 0} falling prior close(s)."
+                "Detection ignores wicks: C2's body must be larger than C1's. "
+                "BUY stop = lower low of C1/C2; SELL stop = higher high of C1/C2."
             )
-        self._update_context_charts(
-            body_pct, lower_wick, upper_wick, "LOWER", True, is_doji=False,
-            hammer_variant="CLASSIC", preview_trade_side="BUY",
-            context_lookback=cfg.lookback_candles if cfg.require_downtrend_context else 0,
-            **self._preview_entry_exit_kwargs(True, "CLASSIC"),
-        )
-
-    def _redraw_bearish_engulfing_preview(self):
-        """Show the preceding green body fully engulfed by the red SELL signal body."""
-        try:
-            cfg = self._build_bearish_engulfing_strategy_config()
-        except Exception:
-            cfg = doji_logic.BearishEngulfingConfig()
-        body_pct, lower_wick, upper_wick = 60.0, 20.0, 20.0
-        self.candle_widget.set_engulfing_pair(True, False, cfg.min_body_ratio)
-        self.tolerance_widget_min.set_engulfing_pair(True, False, cfg.min_body_ratio)
-        self.tolerance_label_min.setText("Signal candle\nRed body engulfs prior green body")
-        self.tolerance_widget_max.set_engulfing_pair(True, False, max(cfg.min_body_ratio, 1.25))
-        self.tolerance_label_max.setText(f"Body ratio ≥ {cfg.min_body_ratio:g}\nNo wick rule")
-        detail = doji_logic.describe_bearish_engulfing(cfg)
-        self._update_preview_summary_label(
-            pattern="Bearish Engulfing", variant="BEARISH_ENGULFING", is_green=False,
-            trade_side="SELL", detection_line=detail,
-        )
-        if hasattr(self, "tolerance_hint_label"):
-            self._set_tolerance_hint(
-                "The preview shows both engulfing bodies. Detection also requires the preceding "
-                f"green body and {cfg.lookback_candles if cfg.require_uptrend_context else 0} rising prior close(s)."
-            )
-        self._update_context_charts(
-            body_pct, lower_wick, upper_wick, "UPPER", False, is_doji=False,
-            hammer_variant="INVERTED", preview_trade_side="SELL",
-            context_lookback=cfg.lookback_candles if cfg.require_uptrend_context else 0,
-            **self._preview_entry_exit_kwargs(True, "CLASSIC"),
-        )
+        self._update_engulfing_context_charts(cfg, "BUY" if is_buy else "SELL")
 
     def _redraw_marubozu_preview(self):
         try:
@@ -10335,18 +10669,25 @@ class BacktestDashboard(QMainWindow):
             cfg = marubozu_logic.MarubozuConfig()
         trade_side = getattr(self, "_preview_trade_side", "BUY")
         is_green = trade_side != "SELL"
-        body = cfg.min_body_pct
-        upper, lower = cfg.max_upper_wick_pct, cfg.max_lower_wick_pct
+        side = "buy" if is_green else "sell"
+        upper = min(45.0, max(0.0, float(getattr(cfg, f"{side}_max_upper_wick_pct"))))
+        lower = min(45.0, max(0.0, float(getattr(cfg, f"{side}_max_lower_wick_pct"))))
+        body = 100.0 - upper - lower
         self.candle_widget.set_shape(body, lower, upper, "LOWER", is_green)
         self.tolerance_widget_min.set_shape(body, lower, upper, "LOWER", is_green)
-        self.tolerance_label_min.setText(f"Valid marubozu\nBody ≥ {body:g}%")
+        min_body = getattr(cfg, f"{side}_min_body")
+        max_body = getattr(cfg, f"{side}_max_body")
+        self.tolerance_label_min.setText(f"{trade_side} body ≥ {min_body:g} price units\n" +
+            (f"Body ≤ {max_body:g} price units" if max_body else "Maximum body: no limit"))
         self.tolerance_widget_max.set_shape(100.0, 0.0, 0.0, "LOWER", is_green)
         self.tolerance_label_max.setText("Perfect marubozu\nNo upper or lower wick")
         detail = marubozu_logic.describe_marubozu(cfg)
         self._update_preview_summary_label(pattern="Marubozu", variant="MARUBOZU", is_green=is_green, trade_side=trade_side, detection_line=detail)
         self._update_context_charts(body, lower, upper, "LOWER", is_green, is_doji=False,
             hammer_variant="CLASSIC" if is_green else "INVERTED", preview_trade_side=trade_side,
-            context_lookback=cfg.lookback_candles if (cfg.require_buy_downtrend_context if is_green else cfg.require_sell_uptrend_context) else 0,
+            context_lookback=getattr(cfg, f"{side}_lookback_candles") if (cfg.require_buy_downtrend_context if is_green else cfg.require_sell_uptrend_context) else 0,
+            marubozu_context_reference=getattr(cfg, f"{side}_context_reference"),
+            marubozu_context_comparison=getattr(cfg, f"{side}_context_comparison"),
             **self._preview_entry_exit_kwargs(False, "CLASSIC" if is_green else "INVERTED"))
 
     def _on_context_preview_tab_changed(self, _index: int = 0):
@@ -10735,6 +11076,40 @@ class BacktestDashboard(QMainWindow):
             "entry_pullback_pct": 0.0,
             "actual_buffer": bool(actual),
         }
+
+    def _update_engulfing_context_charts(self, cfg, side: str, update_all: bool = False):
+        """Refresh the selected context chart with C1/C2, never the hammer chart."""
+        self._last_preview_chart_args = None
+        charts = getattr(self, "context_charts", {}) or {}
+        if not charts:
+            return
+        if update_all:
+            targets = list(charts.items())
+        else:
+            tabs = getattr(self, "context_tabs", None)
+            tf = tabs.tabText(tabs.currentIndex()) if tabs is not None else None
+            targets = [(tf, charts[tf])] if tf in charts else list(charts.items())[:1]
+        is_buy = side == "BUY"
+        count = cfg.buy_lookback_candles if is_buy else cfg.sell_lookback_candles
+        enabled = cfg.require_buy_context if is_buy else cfg.require_sell_context
+        rule = cfg.buy_entry_rule if is_buy else cfg.sell_entry_rule
+        offset = cfg.buy_entry_offset if is_buy else cfg.sell_entry_offset
+        defaults = logic.DEFAULT_TIMEFRAME_SETTINGS
+        for tf, chart in targets:
+            widgets = self.timeframe_widgets.get(tf)
+            try:
+                rr = float(widgets["rr"].text()) if widgets else defaults[tf].rr_multiple
+            except (ValueError, KeyError, AttributeError):
+                rr = defaults[tf].rr_multiple
+            try:
+                max_sl = float(widgets["sl"].text()) if widgets else defaults[tf].max_sl_usd
+            except (ValueError, KeyError, AttributeError):
+                max_sl = defaults[tf].max_sl_usd
+            chart.set_engulfing_data(side=side, context_count=count if enabled else 0,
+                                     rr_multiple=rr, max_sl_usd=max_sl, timeframe_label=tf,
+                                     entry_rule=rule, entry_offset=offset,
+                                     min_body=getattr(cfg, f"{side.lower()}_min_c2_body", 0),
+                                     max_body=getattr(cfg, f"{side.lower()}_max_c2_body", 0))
 
     def _update_context_charts(
         self, body_pct, dominant_pct, small_pct, wick_side, is_green, is_doji: bool = False,
@@ -13074,22 +13449,13 @@ class BacktestDashboard(QMainWindow):
                     rows.append(("Entry / SL", doji_logic.describe_doji_entry_exit(cfg)))
                 except Exception:
                     pass
-            elif pattern == "Bullish Engulfing":
-                cfg = self._build_bullish_engulfing_strategy_config()
-                rows.append(("BUY setup", doji_logic.describe_bullish_engulfing(cfg)))
-                rows.append((
-                    "BUY entry / SL",
-                    f"{logic.coerce_entry_rule(cfg.entry_rule).value} · offset ${float(cfg.entry_offset or 0):g} · "
-                    f"SL {logic.coerce_stop_loss_mode(cfg.sl_mode).value}",
-                ))
-            elif pattern == "Bearish Engulfing":
-                cfg = self._build_bearish_engulfing_strategy_config()
-                rows.append(("SELL setup", doji_logic.describe_bearish_engulfing(cfg)))
-                rows.append((
-                    "SELL entry / SL",
-                    f"{logic.coerce_entry_rule(cfg.entry_rule).value} · offset ${float(cfg.entry_offset or 0):g} · "
-                    f"SL {logic.coerce_stop_loss_mode(cfg.sl_mode).value}",
-                ))
+            elif pattern == "Engulfing":
+                cfg = self._build_engulfing_strategy_config()
+                rows.append(("BUY setup", "C1 red → larger C2 green · stop = lower low of C1/C2"))
+                rows.append(("SELL setup", "C1 green → larger C2 red · stop = higher high of C1/C2"))
+                rows.append(("BUY entry", f"{logic.coerce_entry_rule(cfg.buy_entry_rule).value} · offset ${float(cfg.buy_entry_offset or 0):g}"))
+                rows.append(("SELL entry", f"{logic.coerce_entry_rule(cfg.sell_entry_rule).value} · offset ${float(cfg.sell_entry_offset or 0):g}"))
+                rows.append(("Context", engulfing_logic.describe_engulfing(cfg)))
             elif pattern == "Marubozu":
                 cfg = self._build_marubozu_strategy_config()
                 rows.append(("Detection", marubozu_logic.describe_marubozu(cfg)))
@@ -13183,6 +13549,9 @@ class BacktestDashboard(QMainWindow):
         except Exception:
             pass
         try:
+            be_on = bool(self._widget_value(self.field_widgets.get("break_even_stop_enabled")))
+            be_rr = self._read_ui_field("break_even_trigger_rr", 1.0, FIELD_TYPE_TEXT)
+            rows.append(("Break-even stop", f"on · move SL to entry at {be_rr:g}R" if be_on else "off"))
             if bool(self._widget_value(self.field_widgets.get("trailing_stop_enabled"))):
                 trigger = self._read_ui_field("trailing_break_even_rr", 1.0, FIELD_TYPE_TEXT)
                 lock = self._read_ui_field("trailing_lock_rr", 0.0, FIELD_TYPE_TEXT)
@@ -13893,6 +14262,8 @@ class BacktestDashboard(QMainWindow):
             notification_bots=self._notification_manager.to_snapshot(),
             account_id=_notify_acc_id,
             account_name=_notify_acc_name,
+            break_even_stop_enabled=bool(self._widget_value(self.field_widgets.get("break_even_stop_enabled"))),
+            break_even_trigger_rr=self._read_ui_field("break_even_trigger_rr", 1.0, FIELD_TYPE_TEXT),
             trailing_stop_enabled=bool(self._widget_value(self.field_widgets.get("trailing_stop_enabled"))),
             trailing_break_even_rr=self._read_ui_field("trailing_break_even_rr", 1.0, FIELD_TYPE_TEXT),
             trailing_lock_rr=self._read_ui_field("trailing_lock_rr", 0.0, FIELD_TYPE_TEXT),
@@ -14839,6 +15210,10 @@ class BacktestDashboard(QMainWindow):
             pattern, pattern_type, strategy_config, indicator_stack = (
                 self._collect_live_strategy_for_slot(slot)
             )
+            if slot.preset_file:
+                from API.runtime import stop_settings_from_preset
+                with open(self._preset_path(slot.preset_file), encoding="utf-8") as preset_file:
+                    live_cfg = dataclasses.replace(live_cfg, **stop_settings_from_preset(json.load(preset_file)))
             if hammer_context_logic.is_context_pattern_type(pattern_type):
                 pull = float(getattr(strategy_config, "entry_pullback_pct", 0.0) or 0.0)
                 if hammer_context_logic.is_35_pattern_type(pattern_type):
@@ -14990,6 +15365,8 @@ class BacktestDashboard(QMainWindow):
                 f"Logic params for {live_tf}: RR={tf_set.rr_multiple} max SL=${tf_set.max_sl_usd} "
                 f"(from Parameters → Timeframes)."
             )
+        preflight.append(f"Break-even stop: {'ON at '+str(live_cfg.break_even_trigger_rr)+'R' if live_cfg.break_even_stop_enabled else 'OFF'}")
+        preflight.append(f"RR trailing: {'ON' if live_cfg.trailing_stop_enabled else 'OFF'}")
         strategy_label = self._remember_slot_strategy_label(slot, pattern)
         summary = (
             f"• {strategy_label} on {live_cfg.symbol} @ {live_cfg.timeframe_label} "
@@ -15519,6 +15896,22 @@ class BacktestDashboard(QMainWindow):
         layout = QVBoxLayout(wrap)
         layout.setContentsMargins(8, 14, 14, 14)
 
+        self._dataset_results_bar = QWidget()
+        dataset_bar_layout = QHBoxLayout(self._dataset_results_bar)
+        dataset_bar_layout.setContentsMargins(0,0,0,0)
+        dataset_bar_layout.addWidget(QLabel("Results for:"))
+        self.dataset_result_combo = QComboBox()
+        self.dataset_result_combo.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Fixed)
+        self.dataset_result_combo.setMinimumContentsLength(12)
+        self.dataset_result_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.dataset_result_combo.activated.connect(self._activate_batch_result)
+        dataset_bar_layout.addWidget(self.dataset_result_combo,1)
+        self.dataset_result_count = QLabel("")
+        dataset_bar_layout.addWidget(self.dataset_result_count)
+        layout.addWidget(self._dataset_results_bar)
+        self._dataset_results_bar.hide()
+        self._batch_results=[]
+        self._batch_failures=[]
         # Above every Results tab, so a screenshot of any of them names the data it came from.
         banner_row = QHBoxLayout()
         self.run_data_banner = QLabel()
@@ -15547,6 +15940,10 @@ class BacktestDashboard(QMainWindow):
 
         self.results_tabs = QTabWidget()
         self.results_tabs.setObjectName("resultsMainTabs")
+        # A previous run can have several large PNGs. Do not decode them while
+        # restoring the session unless the user opens a chart tab.
+        self._pending_restored_charts_dir = ""
+        self.results_tabs.currentChanged.connect(self._load_restored_charts_if_needed)
         layout.addWidget(self.results_tabs, 1)
 
         metrics_tab = QWidget()
@@ -15565,8 +15962,30 @@ class BacktestDashboard(QMainWindow):
         self.run_params_all_btn.setToolTip("Every parameter this run used, tab by tab.")
         self.run_params_all_btn.clicked.connect(self._show_all_run_parameters_dialog)
         metrics_toolbar.addWidget(self.run_params_all_btn)
+        self.metrics_params_toggle = QPushButton("Parameters tested")
+        self.metrics_params_toggle.setCheckable(True)
+        self.metrics_params_toggle.setObjectName("secondaryButton")
+        self.metrics_params_toggle.toggled.connect(lambda checked:self._toggle_metrics_panel("params",checked))
+        metrics_toolbar.addWidget(self.metrics_params_toggle)
+        self.metrics_help_toggle = QPushButton("Help & legend")
+        self.metrics_help_toggle.setCheckable(True)
+        self.metrics_help_toggle.setObjectName("secondaryButton")
+        self.metrics_help_toggle.toggled.connect(lambda checked:self._toggle_metrics_panel("color_key",checked))
+        metrics_toolbar.addWidget(self.metrics_help_toggle)
         metrics_toolbar.addStretch(1)
         metrics_outer.addLayout(metrics_toolbar)
+        cards=QHBoxLayout()
+        self._metric_cards={}
+        for key,title in (("net_pnl","Net P&L"),("total_trades","Trades"),("win_rate_pct","Win rate"),
+                          ("profit_factor","Profit factor"),("max_drawdown_usd","Max drawdown"),("total_return_pct","Return")):
+            label=QLabel(f"<span style='color:#5F6368'>{title}</span><br><b>—</b>")
+            label.setToolTip("Worst-case exit model. Compare all three exit models in the table below.")
+            label.setObjectName("liveSummaryCard")
+            label.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
+            label.setMinimumHeight(48)
+            cards.addWidget(label,1)
+            self._metric_cards[key]=(title,label)
+        metrics_outer.addLayout(cards)
 
         self.run_params_box = QGroupBox("Parameters tested")
         params_lay = QVBoxLayout(self.run_params_box)
@@ -15626,7 +16045,7 @@ class BacktestDashboard(QMainWindow):
         metrics_layout.addWidget(self.buy_sell_summary)
 
         self.metrics_sub_tabs = QTabWidget()
-        metrics_layout.addWidget(self.metrics_sub_tabs)
+        metrics_layout.addWidget(self.metrics_sub_tabs, 1)
 
         self.overall_table = self._make_metrics_table()
         self.metrics_sub_tabs.addTab(self._wrap_table(self.overall_table), "Overall")
@@ -15663,8 +16082,39 @@ class BacktestDashboard(QMainWindow):
             for i in range(self.metrics_sub_tabs.count())
         }
         self._apply_metrics_layout_widgets()
+        if self._settings_list("metrics/panels_hidden") is None:
+            self.run_params_box.hide()
+            self.results_color_legend.hide()
+            self.metrics_params_toggle.setChecked(False)
+            self.metrics_help_toggle.setChecked(False)
 
         self.results_tabs.addTab(metrics_tab, "Metrics")
+        batch_tab=QWidget()
+        batch_layout=QVBoxLayout(batch_tab)
+        batch_controls=QHBoxLayout()
+        batch_controls.addWidget(QLabel("Compare datasets · exit model:"))
+        self.batch_exit_model_combo=QComboBox()
+        for label,value in (("Worst case","worst_case"),("Candle bias","candle_bias"),("Best case","best_case")):
+            self.batch_exit_model_combo.addItem(label,value)
+        self.batch_exit_model_combo.currentIndexChanged.connect(self._refresh_batch_comparison)
+        batch_controls.addWidget(self.batch_exit_model_combo)
+        self.batch_all_metrics=QCheckBox("All metrics")
+        self.batch_all_metrics.toggled.connect(self._refresh_batch_comparison)
+        batch_controls.addWidget(self.batch_all_metrics)
+        export_batch=QPushButton("Export comparison…")
+        export_batch.setObjectName("secondaryButton")
+        export_batch.clicked.connect(self._export_batch_comparison)
+        batch_controls.addWidget(export_batch)
+        batch_controls.addStretch()
+        batch_layout.addLayout(batch_controls)
+        comparison_hint=QLabel("Each row is an independent account + symbol dataset. Capital and drawdown are not pooled. Double-click a row to open its full results.")
+        comparison_hint.setWordWrap(True);comparison_hint.setObjectName("sectionHint")
+        batch_layout.addWidget(comparison_hint)
+        self.batch_comparison_table=self._make_metrics_table()
+        self.batch_comparison_table.cellDoubleClicked.connect(self._open_batch_comparison_row)
+        batch_layout.addWidget(self.batch_comparison_table,1)
+        self._dataset_results_tab=self.results_tabs.addTab(batch_tab,"Datasets")
+        self.results_tabs.setTabVisible(self._dataset_results_tab,False)
 
         trades_tab = QWidget()
         trades_layout = QVBoxLayout(trades_tab)
@@ -16145,7 +16595,7 @@ class BacktestDashboard(QMainWindow):
     def _wire_field_checks(self) -> None:
         sources = [
             logic.HammerRatioConfig(), doji_logic.DojiRatioConfig(), logic.StrategyConfig(),
-            doji_logic.DojiStrategyConfig(), doji_logic.BullishEngulfingConfig(), hammer_context_logic.HammerContextConfig(),
+            doji_logic.DojiStrategyConfig(), engulfing_logic.EngulfingConfig(), hammer_context_logic.HammerContextConfig(),
             backtest.BacktestConfig(),
         ]
         for name, widget in self.field_widgets.items():
@@ -16239,6 +16689,16 @@ class BacktestDashboard(QMainWindow):
             if for_live and where.startswith("Run Settings"):
                 continue
             bad.append({"widget": widget, "where": where, "text": widget.text(), "problem": problem})
+        if self.pattern_combo.currentText() == "Engulfing":
+            for side in ("buy", "sell"):
+                lo = self.field_widgets[f"engulfing_{side}_min_c2_body"]
+                hi = self.field_widgets[f"engulfing_{side}_max_c2_body"]
+                try:
+                    if float(hi.text()) > 0 and float(lo.text()) > float(hi.text()):
+                        bad.append({"widget": lo, "where": f"Body · {side.upper()}", "text": lo.text(),
+                                    "problem": "Minimum C2 body size cannot exceed maximum"})
+                except ValueError:
+                    pass
         start_w, end_w = self.field_widgets.get("start_date"), self.field_widgets.get("end_date")
         if not for_live and isinstance(start_w, QLineEdit) and isinstance(end_w, QLineEdit):
             order = field_checks.date_order_problem(start_w.text(), end_w.text())
@@ -16535,46 +16995,26 @@ class BacktestDashboard(QMainWindow):
 
         return doji_logic.DojiStrategyConfig(**kwargs)
 
-    def _build_bullish_engulfing_strategy_config(self) -> doji_logic.BullishEngulfingConfig:
-        defaults = doji_logic.BullishEngulfingConfig()
+    def _build_engulfing_strategy_config(self) -> engulfing_logic.EngulfingConfig:
+        defaults = engulfing_logic.EngulfingConfig()
         kwargs = {}
-        for name, _, ftype, _ in ENGULFING_BODY_FIELDS + ENGULFING_CONTEXT_FIELDS + DOJI_ENTRY_EXIT_FIELDS + RISK_CONTROL_FIELDS:
-            kwargs[name.removeprefix("engulfing_") if name.startswith("engulfing_") else name] = (
-                self._read_ui_field(name, getattr(defaults, name.removeprefix("engulfing_")), ftype)
-            )
-        return doji_logic.BullishEngulfingConfig(
-            min_body_ratio=kwargs["min_body_ratio"],
-            require_full_body_engulf=kwargs["require_full_body_engulf"],
-            lookback_candles=kwargs["lookback_candles"],
-            require_downtrend_context=kwargs["require_downtrend_context"],
-            entry_rule=kwargs["entry_rule"], entry_offset=kwargs["entry_offset"],
-            sl_mode=kwargs["sl_mode"], sl_fixed_distance=kwargs["sl_fixed_distance"],
-            buffer_mode=kwargs["buffer_mode"], sl_buffer_pct=kwargs["sl_buffer_pct"],
-            sl_buffer_flat=kwargs["sl_buffer_flat"], actual_buffer=kwargs["actual_buffer"],
-            enable_risk_limit=kwargs["enable_risk_limit"],
-            reject_zero_or_negative_risk=kwargs["reject_zero_or_negative_risk"],
-            timeframe_settings=self._collect_timeframe_settings_from_ui(),
-        )
-
-    def _build_bearish_engulfing_strategy_config(self) -> doji_logic.BearishEngulfingConfig:
-        defaults = doji_logic.BearishEngulfingConfig()
-        kwargs = {}
-        for name, _, ftype, _ in BEARISH_ENGULFING_BODY_FIELDS + BEARISH_ENGULFING_CONTEXT_FIELDS + DOJI_ENTRY_EXIT_FIELDS + RISK_CONTROL_FIELDS:
-            attr = name.removeprefix("bearish_engulfing_") if name.startswith("bearish_engulfing_") else name
+        for name, _, ftype, _ in ENGULFING_BODY_FIELDS + ENGULFING_CONTEXT_FIELDS + RISK_CONTROL_FIELDS:
+            attr = name.removeprefix("engulfing_") if name.startswith("engulfing_") else name
             kwargs[attr] = self._read_ui_field(name, getattr(defaults, attr), ftype)
-        return doji_logic.BearishEngulfingConfig(
-            min_body_ratio=kwargs["min_body_ratio"],
-            require_full_body_engulf=kwargs["require_full_body_engulf"],
-            lookback_candles=kwargs["lookback_candles"],
-            require_uptrend_context=kwargs["require_uptrend_context"],
-            entry_rule=kwargs["entry_rule"], entry_offset=kwargs["entry_offset"],
-            sl_mode=kwargs["sl_mode"], sl_fixed_distance=kwargs["sl_fixed_distance"],
-            buffer_mode=kwargs["buffer_mode"], sl_buffer_pct=kwargs["sl_buffer_pct"],
-            sl_buffer_flat=kwargs["sl_buffer_flat"], actual_buffer=kwargs["actual_buffer"],
-            enable_risk_limit=kwargs["enable_risk_limit"],
-            reject_zero_or_negative_risk=kwargs["reject_zero_or_negative_risk"],
-            timeframe_settings=self._collect_timeframe_settings_from_ui(),
-        )
+        # The existing classic and inverted UI rows become Engulfing BUY and SELL rows.
+        kwargs["buy_entry_rule"] = self._read_ui_field("entry_rule", defaults.buy_entry_rule, FIELD_TYPE_DROPDOWN)
+        kwargs["buy_entry_offset"] = self._read_ui_field("entry_offset", defaults.buy_entry_offset, FIELD_TYPE_TEXT)
+        kwargs["sell_entry_rule"] = self._read_ui_field("inverted_entry_rule", defaults.sell_entry_rule, FIELD_TYPE_DROPDOWN)
+        kwargs["sell_entry_offset"] = self._read_ui_field("inverted_entry_offset", defaults.sell_entry_offset, FIELD_TYPE_TEXT)
+        kwargs["buy_buffer_mode"] = self._read_ui_field("buffer_mode", defaults.buy_buffer_mode, FIELD_TYPE_DROPDOWN)
+        kwargs["buy_sl_buffer_pct"] = self._read_ui_field("sl_buffer_pct", defaults.buy_sl_buffer_pct, FIELD_TYPE_TEXT)
+        kwargs["buy_sl_buffer_flat"] = self._read_ui_field("sl_buffer_flat", defaults.buy_sl_buffer_flat, FIELD_TYPE_TEXT)
+        kwargs["buy_actual_buffer"] = self._read_ui_field("actual_buffer", defaults.buy_actual_buffer, FIELD_TYPE_CHECK)
+        kwargs["sell_buffer_mode"] = self._read_ui_field("inverted_buffer_mode", defaults.sell_buffer_mode, FIELD_TYPE_DROPDOWN)
+        kwargs["sell_sl_buffer_pct"] = self._read_ui_field("inverted_sl_buffer_pct", defaults.sell_sl_buffer_pct, FIELD_TYPE_TEXT)
+        kwargs["sell_sl_buffer_flat"] = self._read_ui_field("inverted_sl_buffer_flat", defaults.sell_sl_buffer_flat, FIELD_TYPE_TEXT)
+        kwargs["sell_actual_buffer"] = self._read_ui_field("inverted_actual_buffer", defaults.sell_actual_buffer, FIELD_TYPE_CHECK)
+        return engulfing_logic.EngulfingConfig(**kwargs, timeframe_settings=self._collect_timeframe_settings_from_ui())
 
     def _build_marubozu_strategy_config(self) -> marubozu_logic.MarubozuConfig:
         defaults = marubozu_logic.MarubozuConfig()
@@ -16590,10 +17030,8 @@ class BacktestDashboard(QMainWindow):
         pattern = self.pattern_combo.currentText()
         if pattern == "Doji":
             return self._build_doji_strategy_config()
-        if pattern == "Bullish Engulfing":
-            return self._build_bullish_engulfing_strategy_config()
-        if pattern == "Bearish Engulfing":
-            return self._build_bearish_engulfing_strategy_config()
+        if pattern == "Engulfing":
+            return self._build_engulfing_strategy_config()
         if pattern == "Marubozu":
             return self._build_marubozu_strategy_config()
         if hammer_context_logic.is_context_pattern_label(pattern):
@@ -16713,7 +17151,7 @@ class BacktestDashboard(QMainWindow):
         kwargs["output_root"] = DEFAULT_OUTPUT_DIR
         kwargs["run_name"] = f"dashboard_run_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         kwargs["indicator_stack"] = self._build_indicator_stack()
-        for name, _, ftype, _ in TRAILING_STOP_FIELDS:
+        for name, _, ftype, _ in TRAILING_STOP_FIELDS + BREAK_EVEN_STOP_FIELDS:
             kwargs[name] = self._read_ui_field(name, getattr(defaults, name), ftype)
 
         # Absolute data_root; market_data picks spot / futures / both.
@@ -16759,6 +17197,215 @@ class BacktestDashboard(QMainWindow):
     # ------------------------------------------------------------------
     # RUN BUTTON HANDLER (threaded, same pattern as dashboard.py)
     # ------------------------------------------------------------------
+    def _start_multi_dataset_run(self, base_config, preset_state):
+        import copy
+
+        datasets = self._backtest_datasets(checked_only=True)
+        if not datasets:
+            QMessageBox.warning(self, "No datasets selected", "Tick at least one dataset, or clear the list to run the current symbol.")
+            return
+        jobs, errors = [], []
+        snapshot = self._collect_preset_snapshot()
+        for index, data in enumerate(datasets):
+            cfg = copy.deepcopy(base_config)
+            cfg.data_root = backtest.resolve_data_root(data["data_root"], anchor_dir=APP_DIR)
+            cfg.symbol = data["symbol"]
+            try:
+                cfg.market_data = backtest.MarketDataSource(data.get("market", "spot"))
+            except ValueError:
+                errors.append(f"{cfg.symbol}: unsupported market {data.get('market')!r}")
+                continue
+            account_index = self.data_account_combo.findData(data.get("account_id", ""))
+            account_choice = self.data_account_combo.itemText(max(0, account_index))
+            label = f"{data.get('account_name') or 'Custom folder'} · {cfg.symbol} · {cfg.market_data.value}"
+            targets = backtest.expand_market_targets(cfg.data_root, cfg.symbol, cfg.market_data, anchor_dir=APP_DIR)
+            if not targets:
+                errors.append(f"{label}: no symbol data in {cfg.data_root}")
+                continue
+            missing = [tf for tf in cfg.timeframes_to_test if not any(
+                backtest.find_csv_files(root, symbol, tf, preferred=market)
+                for market, root, symbol in targets)]
+            if missing:
+                errors.append(f"{label}: missing CSVs for {', '.join(missing)}")
+                continue
+            if cfg.market_data != backtest.MarketDataSource.BOTH:
+                cfg.data_root, cfg.symbol = backtest.resolve_symbol_data_root(
+                    cfg.data_root, cfg.symbol, anchor_dir=APP_DIR, preferred=cfg.market_data)
+            cfg.run_name = f"{base_config.run_name}_{index+1:02d}_{re.sub(r'[^A-Za-z0-9_-]', '_', cfg.symbol)}"
+            params = self._run_parameter_rows(cfg)
+            for row in params:
+                if row["key"] == "Run|Data from account":
+                    row["value"] = account_choice
+            summary = self._run_summary_rows(cfg)
+            for row in summary:
+                if row[0] == "Data":
+                    row[1] = label
+            snap = copy.deepcopy(snapshot)
+            snap["datasets"] = []  # History reruns this dataset, not the entire batch.
+            snap["data_account"] = account_choice
+            for section in ("fields", "backtest"):
+                snap.setdefault(section, {}).update(symbol=cfg.symbol, data_root=cfg.data_root, market_data=cfg.market_data.value)
+            jobs.append(dict(config=cfg, label=label, account_name=data.get("account_name", "Custom folder"),
+                             symbol=cfg.symbol, market=cfg.market_data.value, data_root=cfg.data_root,
+                             params=params, summary=summary, preset_json=json.dumps(snap, default=str),
+                             manifest_extra={"preset":preset_state, "data_account_choice":account_choice}))
+        if errors:
+            QMessageBox.critical(self, "Dataset data missing", "Fix these datasets before running:\n\n" + "\n".join(errors))
+            return
+        self.run_button.setEnabled(False)
+        self.progress_bar.setVisible(True)
+        self._set_app_status(f"Running {len(jobs)} independent datasets…")
+        self._set_run_data_banner(f"<b>Running {len(jobs)} datasets…</b> Each uses the same strategy and independent capital.")
+        self._worker = BacktestWorker(base_config, jobs=jobs)
+        self._worker.progress.connect(self._on_batch_progress)
+        self._worker.finished.connect(self._on_run_complete)
+        self._worker.failed.connect(self._on_run_failed)
+        self._worker_thread = threading.Thread(target=self._worker.run, daemon=True)
+        self._worker_thread.start()
+
+    def _on_batch_progress(self, index, total, label):
+        self._set_app_status(f"Dataset {index}/{total}: {label}")
+
+    def _set_batch_results(self, results, errors=None, selected=0):
+        self._batch_results = list(results)
+        self._batch_failures = list(errors or [])
+        combo = self.dataset_result_combo
+        combo.blockSignals(True)
+        combo.clear()
+        for result in self._batch_results:
+            combo.addItem(result["label"])
+        if combo.count():
+            combo.setCurrentIndex(max(0, min(selected, combo.count()-1)))
+        combo.blockSignals(False)
+        count = len(results) + len(self._batch_failures)
+        self._dataset_results_bar.setVisible(count > 1)
+        self.dataset_result_count.setText(f"{len(results)}/{count} completed")
+        self.results_tabs.setTabVisible(self._dataset_results_tab, count > 1)
+        self._refresh_batch_comparison()
+
+    def _activate_batch_result(self, index):
+        if index < 0 or index >= len(self._batch_results):
+            return
+        result = self._batch_results[index]
+        tables = result.get("tables")
+        if tables is None:
+            tables = session_state.load_run_tables(result["output_dir"])
+        if tables is None:
+            QMessageBox.warning(self, "Results unavailable", f"Saved results are missing: {result['output_dir']}")
+            return
+        cfg = result.get("config") or session_state.load_run_config(session_state.run_config_path(result["output_dir"]))
+        self.dataset_result_combo.setCurrentIndex(index)
+        self.last_tables = tables
+        self.last_output_dir = result["output_dir"]
+        self.last_plots_dir = result["plots_dir"]
+        self.last_trade_ledger_path = os.path.join(self.last_output_dir, "trade_ledger.csv")
+        self.last_backtest_config = cfg
+        self._pending_restored_charts_dir = None
+        self._show_run_manifest(self.last_output_dir)
+        self._show_run_parameters(result.get("params") or results_views.load_run_parameters(self.last_output_dir),
+                                  result.get("summary") or results_views.load_run_summary(self.last_output_dir))
+        self._display_metrics(tables)
+        self._display_charts(self.last_plots_dir)
+        if cfg is not None:
+            session_state.save_run_config(session_state.run_config_path(DEFAULT_OUTPUT_DIR), cfg)
+        self._save_session_state(force=True)
+
+    def _refresh_batch_comparison(self, *_args):
+        if not hasattr(self, "batch_comparison_table"):
+            return
+        import polars as pl
+
+        keys = (self._visible_metric_columns(results_views.METRIC_KEYS) if self.batch_all_metrics.isChecked() else
+                ["total_trades", "wins", "losses", "win_rate_pct", "net_pnl", "profit_factor", "max_drawdown_usd", "total_return_pct"])
+        table = self.batch_comparison_table
+        table.setSortingEnabled(False)
+        table.clear()
+        headers = ["Account / source", "Symbol", "Market", "Status"] + [results_views.metric_label(k) for k in keys]
+        table.setColumnCount(len(headers))
+        table.setHorizontalHeaderLabels(headers)
+        table.setRowCount(len(self._batch_results)+len(self._batch_failures))
+        model = self.batch_exit_model_combo.currentData()
+        for index, result in enumerate(self._batch_results):
+            overall = (result.get("tables") or {}).get("overall")
+            if overall is None:
+                try:
+                    overall = pl.read_csv(os.path.join(result["output_dir"], "summary_overall.csv"))
+                except pl.exceptions.NoDataError:
+                    overall = pl.DataFrame()
+                except Exception:
+                    overall = None
+            rows = _rows_from_metrics_table(overall)
+            metrics = next((r for r in rows if r.get("exit_model")==model), {})
+            values = [result.get("account_name", result["label"]), result.get("symbol", ""), result.get("market", ""), "Complete" if rows else "No trades"]
+            values += [results_views.format_value(metrics.get(k)) for k in keys]
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                item.setData(Qt.UserRole, index)
+                item.setToolTip(result["output_dir"])
+                table.setItem(index, col, item)
+        for offset, failure in enumerate(self._batch_failures, len(self._batch_results)):
+            for col, value in enumerate([failure["label"], "", "", "Failed"]):
+                item = QTableWidgetItem(f"Failed: {failure['error']}" if col == 3 else value)
+                item.setToolTip(failure["error"])
+                table.setItem(offset, col, item)
+        table.resizeColumnsToContents()
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+
+    def _open_batch_comparison_row(self, row, _column):
+        item = self.batch_comparison_table.item(row, 0)
+        index = item.data(Qt.UserRole) if item is not None else None
+        if index is not None:
+            self._activate_batch_result(index)
+            self._show_results_metrics()
+
+    def _export_batch_comparison(self):
+        import csv
+
+        path, _ = QFileDialog.getSaveFileName(self, "Export dataset comparison", "dataset_comparison.csv", "CSV files (*.csv)")
+        if not path:
+            return
+        table = self.batch_comparison_table
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow([table.horizontalHeaderItem(c).text() for c in range(table.columnCount())])
+                for row in range(table.rowCount()):
+                    writer.writerow([table.item(row,c).text() if table.item(row,c) else "" for c in range(table.columnCount())])
+        except OSError as exc:
+            QMessageBox.critical(self, "Export failed", str(exc))
+
+    def _on_batch_run_complete(self):
+        results, errors = self._worker.results, list(self._worker.errors)
+        history_errors = []
+        if self.run_db is not None:
+            for result in results:
+                try:
+                    sid, duplicate, existing = self.run_db.save_run(
+                        result["config"], result["tables"], result["output_dir"], result["plots_dir"],
+                        params_rows=result["params"], preset_json=result["preset_json"])
+                    if duplicate:
+                        self._reattach_history_files(existing["run_id"], result["tables"], result["output_dir"], result["plots_dir"], False)
+                except Exception as exc:
+                    history_errors.append(f"{result['label']}: {exc}")
+            self._refresh_run_history_table()
+        else:
+            history_errors.append("History database unavailable; results remain in their output folders.")
+        self._pending_preset_json = None
+        self._rerun_target = None
+        self._set_batch_results(results, errors)
+        self._activate_batch_result(0)
+        # Completed tables live on disk. Keep only the currently displayed ledger
+        # in memory rather than retaining every account's full trade history.
+        for result in results:
+            result.pop("tables", None)
+        self.progress_bar.setVisible(False)
+        self.run_button.setEnabled(True)
+        self._show_results_metrics()
+        self._set_app_status(f"Done. {len(results)}/{len(results)+len(errors)} datasets completed." +
+                             (f" {len(errors)} failed — see Datasets." if errors else "") +
+                             (" History save needs attention." if history_errors else " Saved to History."),
+                             tooltip="\n".join(history_errors+[f"{e['label']}: {e['error']}" for e in errors]))
+
     def _on_run_clicked(self):
         self._on_data_account_combo_changed()
         if self._refuse_invalid_parameters("Fix the red fields first"):
@@ -16789,6 +17436,10 @@ class BacktestDashboard(QMainWindow):
         ):
             # basic HH:MM sanity — parse will clamp; empty already defaulted
             pass
+
+        if self._backtest_datasets():
+            self._start_multi_dataset_run(backtest_config, preset_state)
+            return
 
         market_pref = getattr(backtest_config, "market_data", backtest.MarketDataSource.SPOT)
         targets = backtest.expand_market_targets(
@@ -16913,6 +17564,10 @@ class BacktestDashboard(QMainWindow):
         self._worker_thread.start()
 
     def _on_run_complete(self, tables, output_dir: str, plots_dir: str):
+        if getattr(self._worker, "jobs", None) is not None:
+            self._on_batch_run_complete()
+            return
+        self._set_batch_results([])
         self.progress_bar.setVisible(False)
         self.run_button.setEnabled(True)
         self.last_output_dir = output_dir
@@ -17860,7 +18515,8 @@ class BacktestDashboard(QMainWindow):
         self._show_run_manifest(self.last_output_dir or "")
         print(traceback_str)
         QMessageBox.critical(self, "Backtest Failed",
-                              f"{error_msg}\n\n(Full details printed to console.)")
+                              f"{error_msg}\n\n{traceback_str}" if getattr(self._worker, "jobs", None) is not None
+                              else f"{error_msg}\n\n(Full details printed to console.)")
 
     # ------------------------------------------------------------------
     # DISPLAY RESULTS
@@ -17891,6 +18547,15 @@ class BacktestDashboard(QMainWindow):
             self._settings_list("metrics/hidden") or (),
         )
 
+    def _toggle_metrics_panel(self,key,visible):
+        hidden=set(self._settings_list("metrics/panels_hidden") or ())
+        if visible:
+            hidden.discard(key)
+        else:
+            hidden.add(key)
+        self._set_settings_list("metrics/panels_hidden",sorted(hidden))
+        self._apply_metrics_layout_widgets()
+
     def _apply_metrics_layout_widgets(self) -> None:
         """Tab order / hidden tabs and hidden panels from settings."""
         pages = getattr(self, "_metric_tab_pages", None) or {}
@@ -17920,6 +18585,9 @@ class BacktestDashboard(QMainWindow):
             if widget is None or not _qt_widget_valid(widget):
                 continue
             widget.setVisible(key not in hidden_panels)
+            button=getattr(self,"metrics_params_toggle" if key=="params" else "metrics_help_toggle" if key=="color_key" else "_no_button",None)
+            if button is not None:
+                button.blockSignals(True);button.setChecked(key not in hidden_panels);button.blockSignals(False)
 
     def _fill_metric_tables(self, tables) -> None:
         tables = tables or {}
@@ -18522,11 +19190,7 @@ class BacktestDashboard(QMainWindow):
             )
             return
         try:
-            # Prefer indicators from the run; if none were saved/enabled, use
-            # whatever is currently added on the Indicators tab so overlays still show.
             stack = getattr(cfg, "indicator_stack", None)
-            if stack is None or not stack.enabled_indicator_ids():
-                stack = self._build_indicator_stack()
             trades_list: List[dict] = []
             for r in range(table.rowCount()):
                 cell = table.item(r, 0)
@@ -18609,12 +19273,30 @@ class BacktestDashboard(QMainWindow):
                 table.setItem(i, j + 1, _table_item(text, col_bg))
 
         table.resizeColumnsToContents()
+        header=table.horizontalHeader()
+        header.setSectionResizeMode(0,QHeaderView.Interactive)
+        table.setColumnWidth(0,max(210,table.columnWidth(0)))
+        for col in range(1,table.columnCount()):
+            header.setSectionResizeMode(col,QHeaderView.Stretch)
 
     def _display_metrics(self, tables):
         self._fill_metric_tables(tables)
         self._fill_trade_ledger_table(tables.get("ledger"))
         self._refresh_session_results_legend()
         self._refresh_buy_sell_summary(tables.get("by_direction"))
+        rows=_rows_from_metrics_table(tables.get("overall"))
+        row=next((r for r in rows if r.get("exit_model")=="worst_case"),rows[0] if rows else {})
+        for key,(title,label) in getattr(self,"_metric_cards",{}).items():
+            value=row.get(key)
+            text="—" if value is None else (f"{value:,.2f}" if isinstance(value,(float,int)) else str(value))
+            if value is not None:
+                if key == "total_trades":
+                    text = f"{int(value):,}"
+                elif key in ("net_pnl", "max_drawdown_usd"):
+                    text = "$" + text
+                elif key in ("win_rate_pct", "total_return_pct"):
+                    text += "%"
+            label.setText(f"<span style='color:#5F6368'>{title}</span><br><b>{html_escape(text)}</b>")
 
     def _direction_side_key(self, row: Dict[str, Any]) -> str:
         side = _normalize_result_label(row.get("direction") or row.get("group"))
@@ -19467,36 +20149,33 @@ class BacktestDashboard(QMainWindow):
                 "red_doji": getattr(cfg.red_direction, "value", "SELL"),
                 "note": "Doji uses doji_direction_mode — not hammer green/red tabs unless mode is CANDLE_COLOR.",
             }
-        if pattern == "Bullish Engulfing":
-            cfg = self._build_bullish_engulfing_strategy_config()
+        if pattern == "Engulfing":
+            cfg = self._build_engulfing_strategy_config()
             return {
-                "pattern": "Bullish Engulfing",
-                "direction": "BUY",
-                "min_body_ratio": cfg.min_body_ratio,
-                "require_full_body_engulf": cfg.require_full_body_engulf,
-                "lookback_candles": cfg.lookback_candles,
-                "require_downtrend_context": cfg.require_downtrend_context,
-                "entry_rule": getattr(cfg.entry_rule, "value", str(cfg.entry_rule)),
-                "plain_english": doji_logic.describe_bullish_engulfing(cfg),
-            }
-        if pattern == "Bearish Engulfing":
-            cfg = self._build_bearish_engulfing_strategy_config()
-            return {
-                "pattern": "Bearish Engulfing",
-                "direction": "SELL",
-                "min_body_ratio": cfg.min_body_ratio,
-                "require_full_body_engulf": cfg.require_full_body_engulf,
-                "lookback_candles": cfg.lookback_candles,
-                "require_uptrend_context": cfg.require_uptrend_context,
-                "entry_rule": getattr(cfg.entry_rule, "value", str(cfg.entry_rule)),
-                "plain_english": doji_logic.describe_bearish_engulfing(cfg),
+                "pattern": "Engulfing",
+                "buy": "C1 red → C2 larger green; stop is the lower low of C1/C2",
+                "sell": "C1 green → C2 larger red; stop is the higher high of C1/C2",
+                "buy_min_c2_body": cfg.buy_min_c2_body,
+                "sell_min_c2_body": cfg.sell_min_c2_body,
+                "buy_max_c2_body": cfg.buy_max_c2_body,
+                "sell_max_c2_body": cfg.sell_max_c2_body,
+                "buy_lookback_candles": cfg.buy_lookback_candles,
+                "sell_lookback_candles": cfg.sell_lookback_candles,
+                "require_buy_context": cfg.require_buy_context,
+                "require_sell_context": cfg.require_sell_context,
+                "buy_entry_rule": getattr(cfg.buy_entry_rule, "value", str(cfg.buy_entry_rule)),
+                "sell_entry_rule": getattr(cfg.sell_entry_rule, "value", str(cfg.sell_entry_rule)),
+                "plain_english": engulfing_logic.describe_engulfing(cfg),
             }
         if pattern == "Marubozu":
             cfg = self._build_marubozu_strategy_config()
             return {
-                "pattern": "Marubozu", "min_body_pct": cfg.min_body_pct,
-                "max_upper_wick_pct": cfg.max_upper_wick_pct, "max_lower_wick_pct": cfg.max_lower_wick_pct,
-                "lookback_candles": cfg.lookback_candles, "enable_buy": cfg.enable_buy, "enable_sell": cfg.enable_sell,
+                "pattern": "Marubozu",
+                "buy": {attr: getattr(cfg, f"buy_{attr}") for attr in
+                        ("min_body", "max_body", "max_upper_wick_pct", "max_lower_wick_pct", "lookback_candles", "context_reference", "context_comparison")},
+                "sell": {attr: getattr(cfg, f"sell_{attr}") for attr in
+                         ("min_body", "max_body", "max_upper_wick_pct", "max_lower_wick_pct", "lookback_candles", "context_reference", "context_comparison")},
+                "enable_buy": cfg.enable_buy, "enable_sell": cfg.enable_sell,
                 "plain_english": marubozu_logic.describe_marubozu(cfg),
             }
         if hammer_context_logic.is_context_pattern_label(pattern):
@@ -19621,6 +20300,7 @@ class BacktestDashboard(QMainWindow):
             "saved_at": datetime.now().isoformat(timespec="seconds"),
             "pattern": pattern,
             "trade_rules": self._collect_preset_trade_rules(pattern),
+            "datasets": self._backtest_datasets(),
             "backtest": self._collect_preset_backtest_settings(),
             "fields": fields,
             "timeframes": timeframes,
@@ -19693,7 +20373,19 @@ class BacktestDashboard(QMainWindow):
                 widget.setCurrentText(text)
 
     def _migrate_preset_fields_for_pattern(self, pattern: str, fields: dict) -> dict:
-        """Fill Hammer-with-candles BUY/SELL fields from plain hammer fields when missing."""
+        """Migrate saved shared rules to the newer side-specific parameter rows."""
+        if pattern == "Marubozu":
+            for side in ("buy", "sell"):
+                for attr, default in (("max_upper_wick_pct", 5), ("max_lower_wick_pct", 5), ("lookback_candles", 2)):
+                    fields.setdefault(f"marubozu_{side}_{attr}", fields.get(f"marubozu_{attr}", default))
+            return fields
+        if pattern in ("Engulfing", "Bullish Engulfing", "Bearish Engulfing"):
+            for side in ("buy", "sell"):
+                fields.setdefault(f"engulfing_{side}_min_c2_body", 0)
+                fields.setdefault(f"engulfing_{side}_max_c2_body", fields.get("engulfing_max_c2_body", 0))
+                fields.setdefault(f"engulfing_{side}_lookback_candles", fields.get("engulfing_lookback_candles", 2))
+                fields.setdefault(f"engulfing_require_{side}_context", fields.get("engulfing_require_context", True))
+            return fields
         if not hammer_context_logic.is_context_pattern_label(pattern):
             return fields
         for side in ("buy", "sell"):
@@ -19704,7 +20396,10 @@ class BacktestDashboard(QMainWindow):
         return fields
 
     def _apply_preset_snapshot(self, data: dict):
+        self._set_backtest_datasets(data.get("datasets") or [])
         pattern = data.get("pattern", "Hammer")
+        if pattern in ("Bullish Engulfing", "Bearish Engulfing"):
+            pattern = "Engulfing"
         if self.pattern_combo.findText(pattern) >= 0:
             self.pattern_combo.setCurrentText(pattern)
         self._apply_pattern_field_visibility()
@@ -19728,6 +20423,8 @@ class BacktestDashboard(QMainWindow):
             fields["inverted_buffer_mode"] = fields.get("buffer_mode")
             fields["inverted_sl_buffer_pct"] = fields.get("sl_buffer_pct")
             fields["inverted_sl_buffer_flat"] = fields.get("sl_buffer_flat")
+        fields.setdefault("break_even_stop_enabled", False)
+        fields.setdefault("break_even_trigger_rr", 1.0)
         fields.setdefault("actual_buffer", False)
         fields.setdefault("inverted_actual_buffer", False)
         for key, value in CONTEXT_CUSTOM_PRESET_DEFAULTS.items():
@@ -20128,24 +20825,16 @@ class TradeInspectDialog(QDialog):
         self._indicator_stack = indicator_stack
         if self._indicator_stack is None:
             self._indicator_stack = getattr(backtest_config, "indicator_stack", None)
-        # If the saved run had no indicators, fall back to the live UI stack.
-        if (
-            self._indicator_stack is None
-            or not getattr(self._indicator_stack, "enabled_indicator_ids", lambda: [])()
-        ):
-            parent_dash = parent
-            if parent_dash is not None and hasattr(parent_dash, "_build_indicator_stack"):
-                ui_stack = parent_dash._build_indicator_stack()
-                if ui_stack.enabled_indicator_ids():
-                    self._indicator_stack = ui_stack
-
+        # Inspection uses the run's saved stack; current UI settings may describe a different strategy.
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
 
         nav = QHBoxLayout()
-        self._prev_btn = QPushButton("▲ Prev")
+        self._prev_btn = QPushButton("‹ Prev")
         self._prev_btn.setToolTip("Previous trade (↑ or ←)")
         self._prev_btn.clicked.connect(lambda: self._navigate(-1))
-        self._next_btn = QPushButton("▼ Next")
+        self._next_btn = QPushButton("Next ›")
         self._next_btn.setToolTip("Next trade (↓ or →)")
         self._next_btn.clicked.connect(lambda: self._navigate(1))
         self._nav_label = QLabel("")
@@ -20153,23 +20842,50 @@ class TradeInspectDialog(QDialog):
         nav.addWidget(self._prev_btn)
         nav.addWidget(self._next_btn)
         nav.addWidget(self._nav_label, 1)
-        nav_hint = QLabel("↑↓ / ←→ browse trades like a photo preview")
-        nav_hint.setObjectName("sectionHint")
-        nav.addWidget(nav_hint)
+        self._toolbox_toggle = QPushButton("Drawing tools")
+        self._toolbox_toggle.setCheckable(True)
+        self._toolbox_toggle.setToolTip("Show or hide drawing modes, colours, and chart navigation tools")
+        nav.addWidget(self._toolbox_toggle)
+        self._details_toggle = QPushButton("Details")
+        self._details_toggle.setCheckable(True)
+        self._details_toggle.setChecked(True)
+        self._details_toggle.setToolTip("Show or hide the resizable trade details panel")
+        nav.addWidget(self._details_toggle)
+        self._info_toggle = QPushButton("Trade info")
+        self._info_toggle.setCheckable(True)
+        self._info_toggle.setToolTip("Show the full trade summary and chart legend")
+        nav.addWidget(self._info_toggle)
+        self._focus_toggle = QPushButton("Chart only")
+        self._focus_toggle.setCheckable(True)
+        self._focus_toggle.setToolTip("Expand the chart; click again to restore your previous layout")
+        nav.addWidget(self._focus_toggle)
         copy_btn = QPushButton("Copy trade details")
         copy_btn.setToolTip("Copy the full breakdown (why, math checks, candle by candle) as text")
         copy_btn.clicked.connect(self._copy_details)
         nav.addWidget(copy_btn)
         layout.addLayout(nav)
+        for button in (self._prev_btn, self._next_btn, self._toolbox_toggle,
+                       self._details_toggle, self._info_toggle, self._focus_toggle, copy_btn):
+            button.setObjectName("secondaryButton")
+            button.setStyleSheet("QPushButton {padding:5px 12px; min-height:22px;} "
+                                "QPushButton:checked {background:#E6F4EA; color:#008C3A; border:1px solid #00B050;}")
         self._refresh_nav_controls()
 
+        self._compact_summary = QLabel(self._compact_trade_summary(trade))
+        self._compact_summary.setObjectName("sectionHint")
+        self._compact_summary.setWordWrap(True)
+        layout.addWidget(self._compact_summary)
+        self._trade_info_box = QFrame()
+        info_layout = QVBoxLayout(self._trade_info_box)
+        info_layout.setContentsMargins(4, 4, 4, 4)
+        info_layout.setSpacing(4)
         self._summary_label = QLabel(
             self._summary_html(trade, backtest_config, self._indicator_stack)
         )
         self._summary_label.setTextFormat(Qt.RichText)
         self._summary_label.setWordWrap(True)
         self._summary_label.setObjectName("sectionHint")
-        layout.addWidget(self._summary_label)
+        info_layout.addWidget(self._summary_label)
 
         stack = self._indicator_stack
         ind_bits = []
@@ -20192,6 +20908,11 @@ class TradeInspectDialog(QDialog):
                     f"({int(stack.rsi.period)}; BUY&gt;{stack.rsi.buy_above:g} "
                     f"SELL&lt;{stack.rsi.sell_below:g})"
                 )
+        if stack is not None:
+            for name in ("macd", "adx"):
+                indicator = getattr(stack, name, None)
+                if indicator is not None and indicator.enabled:
+                    ind_bits.append(name.upper() + " (separate panel)")
         context_legend = (
             f"<span style='background:{trade_explain.CONTEXT_BG}; padding:1px 6px;'>context candles</span> "
             f"(<span style='color:#188038'>●</span>/<span style='color:#D93025'>●</span> close passes/fails, "
@@ -20210,11 +20931,15 @@ class TradeInspectDialog(QDialog):
             "<span style='color:#D93025'>— SL</span> &nbsp; "
             "<span style='color:#5F6368'>× exit</span>"
             + ((" &nbsp; · &nbsp; " + " &nbsp; ".join(ind_bits)) if ind_bits else
-               " &nbsp; · &nbsp; <i>No indicators — add SuperTrend / VWAP / Rolling VWAP / RSI on Indicators tab, then Inspect again</i>")
+               " &nbsp; · &nbsp; <i>No enabled indicators in this saved run</i>")
         )
         legend.setTextFormat(Qt.RichText)
         legend.setObjectName("sectionHint")
-        layout.addWidget(legend)
+        legend.setWordWrap(True)
+        info_layout.addWidget(legend)
+        layout.addWidget(self._trade_info_box)
+        self._trade_info_box.hide()
+        self._info_toggle.toggled.connect(self._trade_info_box.setVisible)
 
         try:
             from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
@@ -20239,11 +20964,18 @@ class TradeInspectDialog(QDialog):
         self._crosshair_txt = None
         self._cid_click = self._cid_move = self._cid_key = None
 
+        self._toolbox = QFrame()
+        self._toolbox.setObjectName("inspectToolbox")
+        self._toolbox.setStyleSheet("QFrame#inspectToolbox {background:#FFFFFF; border:1px solid #DDE1E6; border-radius:6px;}"
+                                   "QFrame#inspectToolbox QPushButton {padding:4px 10px; min-height:20px;}")
+        toolbox_layout = QVBoxLayout(self._toolbox)
+        toolbox_layout.setContentsMargins(8, 6, 8, 6)
+        toolbox_layout.setSpacing(4)
         tools = QHBoxLayout()
         tools.setSpacing(6)
         self._draw_hint = QLabel("Tools: pick a draw mode, then click the chart. Esc cancels. ⌫ undoes.")
         self._draw_hint.setObjectName("sectionHint")
-        tools.addWidget(self._draw_hint, 1)
+        self._draw_hint.setWordWrap(True)
 
         self._draw_btn_group = QButtonGroup(self)
         self._draw_btn_group.setExclusive(True)
@@ -20279,7 +21011,8 @@ class TradeInspectDialog(QDialog):
         clear_btn.setToolTip("Remove all user drawings")
         clear_btn.clicked.connect(self._clear_drawings)
         tools.addWidget(clear_btn)
-        layout.addLayout(tools)
+        tools.addStretch(1)
+        toolbox_layout.addLayout(tools)
 
         # Color palette for new drawings (TradingView-style swatches + custom)
         color_row = QHBoxLayout()
@@ -20318,12 +21051,18 @@ class TradeInspectDialog(QDialog):
         custom_btn.clicked.connect(self._pick_custom_color)
         color_row.addWidget(custom_btn)
         color_row.addStretch(1)
-        layout.addLayout(color_row)
+        toolbox_layout.addLayout(color_row)
+        toolbox_layout.addWidget(self._draw_hint)
+        layout.addWidget(self._toolbox)
+        self._toolbox.hide()
+        self._toolbox_toggle.toggled.connect(self._toggle_inspect_toolbox)
         self._refresh_color_preview()
 
-        self._coord_label = QLabel("—")
+        self._coord_label = QLabel("Hover a candle to inspect its prices, body, wicks, and indicators.")
         self._coord_label.setObjectName("sectionHint")
-        layout.addWidget(self._coord_label)
+        self._coord_label.setWordWrap(False)
+        self._coord_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self._coord_label.setMaximumHeight(24)
 
         fig = Figure(figsize=(11.0, 7.4), dpi=110)
         canvas = FigureCanvasQTAgg(fig)
@@ -20331,9 +21070,14 @@ class TradeInspectDialog(QDialog):
         self._fig = fig
         self._canvas = canvas
 
-        chart_row = QHBoxLayout()
-        chart_row.setSpacing(10)
-        chart_row.addWidget(canvas, 1)
+        self._inspect_splitter = QSplitter(Qt.Horizontal)
+        self._inspect_splitter.setHandleWidth(8)
+        chart_scroll = QScrollArea()
+        chart_scroll.setWidgetResizable(True)
+        chart_scroll.setFrameShape(QFrame.NoFrame)
+        chart_scroll.setWidget(canvas)
+        chart_scroll.setMinimumWidth(280)
+        self._inspect_splitter.addWidget(chart_scroll)
 
         panel_css = (
             "QTextBrowser { background-color: #FFFFFF; border: 1px solid #DDE1E6; "
@@ -20347,23 +21091,76 @@ class TradeInspectDialog(QDialog):
         self._ind_panel.setStyleSheet(panel_css)
         self._ind_panel.setHtml(self._empty_indicator_panel_html())
         side_tabs = QTabWidget()
-        side_tabs.setMinimumWidth(420)
+        side_tabs.tabBar().setExpanding(False)
+        side_tabs.tabBar().setStyleSheet("QTabBar::tab {padding:6px 8px; min-width:0px; font-size:12px;}")
+        side_tabs.setMinimumWidth(300)
         side_tabs.setMaximumWidth(620)
         side_tabs.addTab(self._details_panel, "Trade details")
+        self._pattern_panel = QTextBrowser()
+        self._pattern_panel.setStyleSheet(panel_css)
+        side_tabs.addTab(self._pattern_panel, "Pattern rules")
         side_tabs.addTab(self._ind_panel, "Indicators")
-        chart_row.addWidget(side_tabs)
-        layout.addLayout(chart_row, 1)
+        self._inspect_side_tabs = side_tabs
+        self._inspect_splitter.addWidget(side_tabs)
+        self._inspect_splitter.setStretchFactor(0, 1)
+        self._inspect_splitter.setStretchFactor(1, 0)
+        self._inspect_splitter.setSizes([1040, 360])
+        self._inspect_splitter.setCollapsible(0, False)
+        self._inspect_splitter.setCollapsible(1, False)
+        layout.addWidget(self._inspect_splitter, 1)
+        self._details_toggle.toggled.connect(self._toggle_inspect_details)
+        self._focus_toggle.toggled.connect(self._toggle_inspect_focus)
 
         self._nav = NavigationToolbar2QT(canvas, self)
-        layout.addWidget(self._nav)
+        toolbox_layout.addWidget(self._nav)
         self._draw_chart(fig, trade, backtest_config)
         canvas.draw()
         self._install_draw_events()
         self._refresh_details(trade)
 
+        footer = QHBoxLayout()
+        footer.addWidget(self._coord_label, 1)
         close = QPushButton("Close")
+        close.setObjectName("secondaryButton")
+        close.setStyleSheet("padding:4px 14px; min-height:22px;")
         close.clicked.connect(self.accept)
-        layout.addWidget(close)
+        footer.addWidget(close)
+        layout.addLayout(footer)
+
+    @staticmethod
+    def _compact_trade_summary(trade):
+        def px(key):
+            value = trade.get(key)
+            return trade_explain._px(value)
+        return (f"{trade.get('direction') or '—'} · {trade.get('timeframe') or '—'} · "
+                f"{trade.get('outcome') or '—'} · Entry {px('entry_price')} · "
+                f"SL {px('stop_loss')} · TP {px('target')} · P&L {trade_explain._usd(trade.get('pnl_usd'))}")
+
+    def _toggle_inspect_toolbox(self, visible):
+        self._toolbox.setVisible(visible)
+        # Closing the toolbox returns the mouse to inspection mode; drawings are retained.
+        if not visible:
+            self._draw_mode_buttons["cursor"].setChecked(True)
+            self._set_draw_mode("cursor")
+
+    def _toggle_inspect_details(self, visible):
+        if not visible:
+            self._inspect_saved_sizes = self._inspect_splitter.sizes()
+        self._inspect_side_tabs.setVisible(visible)
+        if visible:
+            self._inspect_splitter.setSizes(getattr(self, "_inspect_saved_sizes", [1040, 360]))
+
+    def _toggle_inspect_focus(self, enabled):
+        toggles = (self._toolbox_toggle, self._details_toggle, self._info_toggle)
+        if enabled:
+            self._inspect_before_focus = [button.isChecked() for button in toggles]
+            for button in toggles:
+                button.setChecked(False)
+            self._focus_toggle.setText("Restore layout")
+        else:
+            for button, checked in zip(toggles, getattr(self, "_inspect_before_focus", [False, True, False])):
+                button.setChecked(checked)
+            self._focus_toggle.setText("Chart only")
 
     def _refresh_nav_controls(self) -> None:
         n = len(getattr(self, "_trades", []) or [])
@@ -20396,6 +21193,8 @@ class TradeInspectDialog(QDialog):
         self._trade_index = index
         trade = trades[index]
         self._refresh_nav_controls()
+        if hasattr(self, "_compact_summary"):
+            self._compact_summary.setText(self._compact_trade_summary(trade))
         if hasattr(self, "_summary_label"):
             self._summary_label.setText(
                 self._summary_html(trade, self._cfg, self._indicator_stack)
@@ -20429,14 +21228,16 @@ class TradeInspectDialog(QDialog):
             table.selectRow(index)
             table.setCurrentCell(index, 0)
 
-    def _context_lookback(self) -> int:
-        """Prior candles the Hammer with candles rule checked; 0 for other patterns."""
-        if not hammer_context_logic.is_context_pattern_type(getattr(self._cfg, "pattern_type", "")):
-            return 0
-        try:
-            return max(0, int(getattr(self._cfg.strategy_config, "lookback_candles", 0) or 0))
-        except (TypeError, ValueError):
-            return 0
+    def _context_lookback(self, trade=None) -> int:
+        """Context belongs to the selected pattern AND the selected trade's side."""
+        if trade is None:
+            trades = getattr(self, "_trades", [])
+            index = getattr(self, "_trade_index", 0)
+            trade = trades[index] if 0 <= index < len(trades) else {}
+        return trade_explain.pattern_context_lookback(
+            getattr(self._cfg, "strategy_config", None), getattr(self._cfg, "pattern_type", ""),
+            str(trade.get("direction") or "BUY").upper() == "BUY",
+        )
 
     def _max_sl_for(self, timeframe, attr: str = "max_sl_usd") -> Optional[float]:
         settings = getattr(getattr(self._cfg, "strategy_config", None), "timeframe_settings", None) or {}
@@ -20465,12 +21266,29 @@ class TradeInspectDialog(QDialog):
                 max_sl=self._max_sl_for(trade.get("timeframe")),
                 min_sl=self._max_sl_for(trade.get("timeframe"), "min_sl_usd"),
                 commission_per_trade=float(getattr(self._cfg, "commission_per_trade", 0.0) or 0.0),
-                slippage_usd=float(getattr(self._cfg, "slippage_usd", 0.0) or 0.0),
-                context_lookback=self._context_lookback(),
+                slippage_usd=(float(getattr(self._cfg, "slippage_usd", 0.0) or 0.0)
+                              + float(getattr(self._cfg, "spread_price_units", 0.0) or 0.0) / 2),
+                usd_per_price_unit=float(getattr(self._cfg, "usd_per_price_unit", 1.0)),
+                context_lookback=self._context_lookback(trade),
                 context_config=getattr(self._cfg, "strategy_config", None),
+                pattern_type=getattr(self._cfg, "pattern_type", ""),
+                backtest_config=self._cfg,
             )
             self._details_text = explanation.to_text()
             panel.setHtml(explanation.to_html())
+            pattern_panel = getattr(self, "_pattern_panel", None)
+            if pattern_panel is not None:
+                from html import escape
+                parts = ["<h3>Pattern inspection — saved run parameters</h3>"]
+                for title, entries in explanation.sections:
+                    if title not in ("Pattern rules", "Saved pattern parameters", "Saved execution parameters"):
+                        continue
+                    parts.append(f"<h3>{escape(title)}</h3><table>")
+                    for label, value in entries:
+                        parts.append(f"<tr><td style='padding:3px;color:#5F6368'>{escape(label)}</td>"
+                                     f"<td style='padding:3px'>{escape(str(value))}</td></tr>")
+                    parts.append("</table>")
+                pattern_panel.setHtml("".join(parts))
         except Exception as e:
             self._details_text = ""
             panel.setHtml(f"<b>Could not build trade details:</b> {e}")
@@ -20499,9 +21317,8 @@ class TradeInspectDialog(QDialog):
     def _empty_indicator_panel_html() -> str:
         return (
             "<b>Indicator values</b><br>"
-            "<span style='color:#5F6368'>Enable SuperTrend / VWAP / Rolling VWAP / RSI / ADX "
-            "on the Indicators tab, then Inspect again. Values at the "
-            "<b>signal</b> and <b>entry</b> bars appear here so you can verify the trade.</span>"
+            "<span style='color:#5F6368'>No indicators are enabled in this run's saved configuration. "
+            "Inspection uses the parameters saved with this backtest.</span>"
         )
 
     @staticmethod
@@ -20547,6 +21364,10 @@ class TradeInspectDialog(QDialog):
         rsi_ent=None,
         adx_sig=None,
         adx_ent=None,
+        macd_sig=None,
+        macd_ent=None,
+        macd_checks=None,
+        signal_gate=None,
     ) -> str:
         """HTML side panel: every enabled indicator at signal + entry bars."""
         if stack is None or not getattr(stack, "enabled_indicator_ids", lambda: [])():
@@ -20593,6 +21414,12 @@ class TradeInspectDialog(QDialog):
             "<hr style='border:none;border-top:1px solid #E8EAED;margin:8px 0;'>",
         ]
 
+        if signal_gate is not None:
+            gate_ok, gate_reason = signal_gate
+            mode = getattr(getattr(stack, "combine_mode", "ALL"), "value", "ALL")
+            rows.append(f"<b>Signal filter decision ({html_escape(str(mode))})</b>{_pass_fail(gate_ok)}<br>"
+                        + html_escape(gate_reason or "All required filter conditions passed.") + "<br><br>")
+        rows.append("<span style='color:#5F6368'>Signal values decide the trade. Entry values are for comparison.</span><br><br>")
         any_ind = False
 
         if getattr(stack.supertrend, "enabled", False):
@@ -20621,7 +21448,9 @@ class TradeInspectDialog(QDialog):
                     if d_i is not None and not math.isnan(st_f):
                         state = "GREEN (bullish)" if d_i >= 0 else "RED (bearish)"
                         if stack.supertrend.apply_trade_filter:
-                            ok = (d_i >= 0) if is_buy else (d_i < 0)
+                            from indicators.filter import _supertrend_passes
+                            ok = _supertrend_passes(logic.TradeDirection.BUY if is_buy else logic.TradeDirection.SELL,
+                                                    float(c_v), st_f, d_i)[0]
                     rows.append(
                         f"· {label}: {state}<br>"
                         f"&nbsp;&nbsp;line {self._fmt_ind_num(st_f)} · "
@@ -20642,7 +21471,7 @@ class TradeInspectDialog(QDialog):
             ):
                 side = _side_vs(c_v, vv)
                 ok = None
-                if stack.vwap.apply_trade_filter and side in ("above", "below"):
+                if stack.vwap.apply_trade_filter and side in ("above", "below", "at"):
                     ok = (side == "above") if is_buy else (side == "below")
                 rows.append(
                     f"· {label}: {self._fmt_ind_num(vv)} · close {side}"
@@ -20664,7 +21493,7 @@ class TradeInspectDialog(QDialog):
             ):
                 side = _side_vs(c_v, vv)
                 ok = None
-                if stack.rolling_vwap.apply_trade_filter and side in ("above", "below"):
+                if stack.rolling_vwap.apply_trade_filter and side in ("above", "below", "at"):
                     ok = (side == "above") if is_buy else (side == "below")
                 rows.append(
                     f"· {label}: {self._fmt_ind_num(vv)} · close {side}"
@@ -20696,6 +21525,21 @@ class TradeInspectDialog(QDialog):
                     f"· {label}: <b>{self._fmt_ind_num(rv)}</b>{_pass_fail(ok)}<br>"
                 )
 
+        macd_cfg = getattr(stack, "macd", None)
+        if macd_cfg is not None and macd_cfg.enabled:
+            any_ind = True
+            rows.append(f"<br><b style='color:#7E57C2'>MACD</b> ({macd_cfg.fast_period}, {macd_cfg.slow_period}, "
+                        f"{macd_cfg.signal_period}; {'filter ON' if macd_cfg.apply_trade_filter else 'filter OFF'})<br>"
+                        f"{html_escape(macd_cfg.source)} · {html_escape(macd_cfg.rule)} · "
+                        f"cross window {macd_cfg.cross_within_bars} bars<br>")
+            for label, vals in (("Signal", macd_sig), ("Entry", macd_ent)):
+                m, sig, hist = vals if vals else (None, None, None)
+                check = (macd_checks or {}).get(label)
+                rows.append(f"· {label}: line <b>{self._fmt_ind_num(m)}</b> · "
+                            f"signal {self._fmt_ind_num(sig)} · histogram {self._fmt_ind_num(hist)}"
+                            + (_pass_fail(check[0]) if check is not None and macd_cfg.apply_trade_filter else "") + "<br>")
+                if check is not None and check[1] and macd_cfg.apply_trade_filter:
+                    rows.append(html_escape(check[1]) + "<br>")
         adx_cfg = getattr(stack, "adx", None)
         if adx_cfg is not None and getattr(adx_cfg, "enabled", False):
             from indicators.filter import _adx_passes
@@ -20906,6 +21750,10 @@ class TradeInspectDialog(QDialog):
                     f"RSI {int(stack.rsi.period)} BUY&gt;{stack.rsi.buy_above:g} "
                     f"SELL&lt;{stack.rsi.sell_below:g} ({filt})"
                 )
+            for name in ("macd", "adx"):
+                indicator = getattr(stack, name, None)
+                if indicator is not None and indicator.enabled:
+                    parts.append(f"{name.upper()} (filter {'ON' if indicator.apply_trade_filter else 'OFF'})")
             if parts:
                 ind_note = " · indicators: " + ", ".join(parts)
 
@@ -20983,7 +21831,7 @@ class TradeInspectDialog(QDialog):
                 if times[i] == signal_time:
                     signal_idx = i
                     break
-        lookback = self._context_lookback()
+        lookback = self._context_lookback(trade)
         bars_held = trade.get("bars_held") or 0
         try:
             bars_held = int(bars_held)
@@ -21007,7 +21855,14 @@ class TradeInspectDialog(QDialog):
         show_rsi = bool(stack and getattr(stack.rsi, "enabled", False))
         show_adx = bool(stack and getattr(getattr(stack, "adx", None), "enabled", False))
         st_win = dir_win = vwap_win = rolling_win = rsi_win = None
+        show_macd = bool(stack and getattr(getattr(stack, "macd", None), "enabled", False))
+        macd_all = None
+        if show_macd:
+            from indicators.macd import compute_macd
+            macd_all = compute_macd(df["close"].to_numpy(), stack.macd.fast_period, stack.macd.slow_period,
+                                    stack.macd.signal_period, stack.macd.source)
         adx_all = None
+        st_line = st_dir = vwap_all = rolling_all = rsi_all = None
         if show_adx:
             from indicators.adx import compute_adx
 
@@ -21052,14 +21907,20 @@ class TradeInspectDialog(QDialog):
         local_signal = signal_idx - start
         local_entry = entry_idx - start
 
-        ax_rsi = None
-        if show_rsi:
+        ax_rsi = ax_macd = ax_adx = None
+        pane_names = [name for name, on in (("RSI", show_rsi), ("MACD", show_macd), ("ADX", show_adx)) if on]
+        panes = {}
+        if getattr(self, "_canvas", None) is not None:
+            self._canvas.setMinimumHeight(440 + 140 * len(pane_names))
+        if pane_names:
             fig.clear()
-            gs = fig.add_gridspec(2, 1, height_ratios=[3.2, 1.15], hspace=0.07)
+            gs = fig.add_gridspec(1+len(pane_names), 1, height_ratios=[3.2]+[1.1]*len(pane_names), hspace=.10)
             ax = fig.add_subplot(gs[0])
-            ax_rsi = fig.add_subplot(gs[1], sharex=ax)
+            for index, name in enumerate(pane_names, 1):
+                panes[name] = fig.add_subplot(gs[index], sharex=ax)
+            ax_rsi, ax_macd, ax_adx = (panes.get(name) for name in ("RSI", "MACD", "ADX"))
             self._ax = ax
-            fig.set_size_inches(12.2, 7.8, forward=True)
+            fig.set_size_inches(12.2, 7.8+max(0,len(pane_names)-1)*1.3, forward=True)
 
         for i in x:
             o, h, l, c = opens[i], highs[i], lows[i], closes[i]
@@ -21134,7 +21995,24 @@ class TradeInspectDialog(QDialog):
                     for t, o, h, lo, c in zip(w_times, opens, highs, lows, closes)]
         ctx_is_buy = str(trade.get("direction") or "").upper() == "BUY"
         ctx_cfg = getattr(self._cfg, "strategy_config", None)
-        ctx_rule, ctx = trade_explain.context_candles(ctx_rows, local_signal, lookback, ctx_is_buy, ctx_cfg)
+        pattern_type = getattr(cfg, "pattern_type", "")
+        ctx_rule, ctx = trade_explain.context_candles(ctx_rows, local_signal, lookback, ctx_is_buy, ctx_cfg, pattern_type)
+        if pattern_type == "engulfing" and local_signal > 0:
+            c1_x = local_signal - 1
+            ax.axvspan(c1_x-.45, c1_x+.45, color="#FFE0B2", alpha=.65, zorder=1)
+            ax.annotate("C1", (c1_x, highs[c1_x]), xytext=(-12, 16), textcoords="offset points",
+                        ha="center", color="#B06000", fontsize=9, fontweight="bold", arrowprops=dict(arrowstyle="-", color="#B06000"))
+            ax.annotate("C2", (local_signal, highs[local_signal]), xytext=(12, 30), textcoords="offset points",
+                        ha="center", color="#B06000", fontsize=9, fontweight="bold")
+            pair_anchor = min(lows[c1_x], lows[local_signal]) if ctx_is_buy else max(highs[c1_x], highs[local_signal])
+            ax.hlines(pair_anchor, c1_x-.45, local_signal+.45, color="#E37400", linestyle=":",
+                      linewidth=1.6, label=f"C1/C2 stop anchor {pair_anchor:g}")
+        self._chart_bars = ctx_rows
+        self._chart_context = {c["index"]: c for c in ctx}
+        self._chart_roles = {local_signal: "C2 signal" if pattern_type == "engulfing" else "Signal",
+                             local_entry: "Fill"}
+        if pattern_type == "engulfing":
+            self._chart_roles[local_signal-1] = "C1"
         for cc in ctx:
             i = cc["index"]
             ax.axvspan(i - 0.45, i + 0.45, color=trade_explain.CONTEXT_BG, alpha=0.8, zorder=1)
@@ -21144,7 +22022,10 @@ class TradeInspectDialog(QDialog):
                        color="#E37400" if cc.get("allowed") else "#188038" if cc["ok"] else "#D93025")
         if ctx:
             custom_rule = hammer_context_logic.custom.side_rule(ctx_cfg, ctx_is_buy) if ctx[0]["custom"] else None
-            if custom_rule is None:
+            if ctx[0].get("kind") == "trend":
+                ax.plot([c["index"] for c in ctx], [c["price"] for c in ctx], color="#7E57C2",
+                        linewidth=1.5, zorder=7, label="Context: prior close trend")
+            elif custom_rule is None:
                 ax.hlines(ctx[0]["level"], ctx[0]["index"] - 0.45, local_signal + 0.45, colors="#7E57C2",
                           linestyles="--", linewidth=1.3, zorder=7, label=f"Context: {ctx_rule}")
             else:
@@ -21162,7 +22043,7 @@ class TradeInspectDialog(QDialog):
                         if b.get("step_ok") is False:
                             ax.plot([a["index"], b["index"]], [a["price"], b["price"]], zorder=7.5,
                                     color="#E37400" if b.get("allowed") else "#D93025", linewidth=2.2)
-            ctx_ok, ctx_check = trade_explain.context_check(ctx_rows, local_signal, lookback, ctx_is_buy, ctx_cfg)
+            ctx_ok, ctx_check = trade_explain.context_check(ctx_rows, local_signal, lookback, ctx_is_buy, ctx_cfg, pattern_type)
             if ctx_check:
                 ax.plot([], [], " ", label=f"Context result: {ctx_check[-1][1].split(' — ')[0]}")
 
@@ -21208,7 +22089,7 @@ class TradeInspectDialog(QDialog):
         if sl_e is not None:
             ax.axhline(
                 float(sl_e), color="#D93025", linewidth=1.2, linestyle="-",
-                label=f"SL {float(sl_e):,.2f}", zorder=5,
+                label=f"{'Initial SL' if (getattr(cfg, 'trailing_stop_enabled', False) or getattr(cfg, 'break_even_stop_enabled', False)) else 'SL'} {float(sl_e):,.2f}", zorder=5,
             )
         if tp_e is not None:
             ax.axhline(
@@ -21216,6 +22097,16 @@ class TradeInspectDialog(QDialog):
                 label=f"TP {float(tp_e):,.2f}", zorder=5,
             )
 
+        trailing = trade_explain.trailing_inspection(trade, ctx_rows, cfg)
+        if trailing and trailing["trace"]:
+            by_time = {t:i for i,t in enumerate(w_times)}
+            visible = [r for r in trailing["trace"] if r["time"] in by_time]
+            ax.step([by_time[r["time"]] for r in visible], [r["stop"] for r in visible], where="post",
+                    color="#FF6D00", linewidth=1.8, label=f"Active {trailing['mode']} stop", zorder=7)
+            if trailing["trigger"] is not None:
+                ax.axhline(trailing["trigger"], color="#FF6D00", linestyle=":", linewidth=.8, label="Trailing activation")
+            if trailing["break_even_trigger"] is not None:
+                ax.axhline(trailing["break_even_trigger"], color="#9334E6", linestyle=":", linewidth=.8, label="Break-even activation")
         # Floating price tags on the right — easy to read on the chart
         self._draw_floating_price_tags(
             ax,
@@ -21242,6 +22133,11 @@ class TradeInspectDialog(QDialog):
                     if ts == exit_time or (ts is not None and ts >= exit_time):
                         ax.scatter([i], [float(exit_price)], marker="X", s=80, color="#5F6368",
                                    zorder=7, label="Exit")
+                        if trailing:
+                            reason = str(trade.get("exit_reason") or trailing["mode"] + " exit")
+                            ax.annotate(f"{reason}\n{float(exit_price):,.2f}", (i, float(exit_price)),
+                                        xytext=(8, 14), textcoords="offset points", fontsize=7,
+                                        color="#5F6368", arrowprops=dict(arrowstyle="-",color="#5F6368"))
                         break
 
         # Tick labels: sparse timestamps
@@ -21308,6 +22204,32 @@ class TradeInspectDialog(QDialog):
             ax.set_xticks(tick_x)
             ax.set_xticklabels(tick_lbl, rotation=25, ha="right", fontsize=8)
 
+        if ax_macd is not None and macd_all is not None:
+            line, sig, hist = [arr[start:end] for arr in macd_all]
+            ax_macd.plot(x, line, color="#7E57C2", label="MACD", linewidth=1.2)
+            ax_macd.plot(x, sig, color="#E37400", label="Signal", linewidth=1.2)
+            ax_macd.bar(x, hist, color=["#188038" if v>=0 else "#D93025" for v in hist], alpha=.45, label="Histogram")
+            ax_macd.axhline(0, color="#9AA0A6", linewidth=.7)
+            ax_macd.set_ylabel("MACD")
+        if ax_adx is not None and adx_all is not None:
+            for arr, name, color in zip(adx_all, ("ADX", "+DI", "−DI"), ("#00897B", "#188038", "#D93025")):
+                ax_adx.plot(x, arr[start:end], color=color, label=name, linewidth=1.2)
+            for level, label in ((stack.adx.min_adx, "Min"), (stack.adx.max_adx, "Max")):
+                if level > 0:
+                    ax_adx.axhline(level, color="#9AA0A6", linestyle="--", linewidth=.8, label=f"{label} {level:g}")
+            ax_adx.set_ylabel("ADX / DI")
+        if panes:
+            for name, pane in panes.items():
+                pane.axvspan(local_signal-.45, local_signal+.45, color="#FFF2A8", alpha=.35, zorder=0)
+                pane.axvspan(local_entry-.45, local_entry+.45, color="#D2E3FC", alpha=.35, zorder=0)
+                pane.grid(True, alpha=.2)
+                pane.legend(loc="upper left", fontsize=7, ncol=3)
+                pane.tick_params(labelbottom=False)
+            ax.tick_params(labelbottom=False)
+            last = panes[pane_names[-1]]
+            last.tick_params(labelbottom=True)
+            last.set_xticks(tick_x)
+            last.set_xticklabels(tick_lbl, rotation=25, ha="right", fontsize=8)
         direction = trade.get("direction") or ""
         ind_title = []
         if show_st:
@@ -21318,16 +22240,29 @@ class TradeInspectDialog(QDialog):
             ind_title.append("RVWAP" + ("✓" if rolling_plotted else "?"))
         if show_rsi:
             ind_title.append("RSI" + ("✓" if rsi_plotted else "?"))
+        if show_macd:
+            ind_title.append("MACD")
+        if show_adx:
+            ind_title.append("ADX/DI")
         ind_sfx = (" + " + "/".join(ind_title)) if ind_title else ""
         ax.set_title(
-            f"{cfg.symbol} {tf_folder} — {direction} — prior + signal + exit{ind_sfx}",
+            f"{cfg.symbol} {tf_folder} — {getattr(cfg, 'pattern_type', '').replace('_', ' ').title()} — {direction}{ind_sfx}",
             fontsize=11,
         )
-        if ax_rsi is None:
+        if not panes:
             fig.tight_layout()
         else:
-            fig.subplots_adjust(left=0.07, right=0.985, top=0.93, bottom=0.11, hspace=0.08)
+            fig.subplots_adjust(left=0.07, right=0.86, top=0.93, bottom=0.11, hspace=0.10)
 
+        self._chart_indicator_values = {}
+        for name, arr in (("ST", st_win), ("VWAP", vwap_win), ("RVWAP", rolling_win), ("RSI", rsi_win)):
+            if arr is not None:
+                self._chart_indicator_values[name] = arr
+        for label, arrays, names in (("MACD", macd_all, ("line", "signal", "hist")),
+                                      ("ADX", adx_all, ("ADX", "+DI", "−DI"))):
+            if arrays is not None:
+                for name, arr in zip(names, arrays):
+                    self._chart_indicator_values[f"{label} {name}"] = arr[start:end]
         # Side panel: numeric indicator values at signal + entry bars
         def _at(arr, idx):
             if arr is None or idx is None or idx < 0 or idx >= len(arr):
@@ -21346,6 +22281,25 @@ class TradeInspectDialog(QDialog):
             except (TypeError, ValueError, IndexError):
                 return None
 
+        signal_gate = None
+        macd_checks = {}
+        if stack is not None:
+            from indicators.filter import _indicator_checks_at_index, _combine_checks, _macd_passes
+            direction_enum = logic.TradeDirection.BUY if ctx_is_buy else logic.TradeDirection.SELL
+            missing = np.full(df.height, np.nan)
+            checks = _indicator_checks_at_index(direction_enum, signal_idx, df["close"].to_numpy(),
+                        st_line if st_line is not None else missing,
+                        st_dir if st_dir is not None else np.zeros(df.height, dtype=int),
+                        vwap_all if vwap_all is not None else missing,
+                        rolling_all if rolling_all is not None else missing,
+                        rsi_all if rsi_all is not None else missing, stack,
+                        macd=macd_all[:2] if macd_all is not None else None, adx=adx_all)
+            signal_gate = _combine_checks(stack, checks)
+            if not checks:
+                signal_gate = (True, "No active indicator filters; enabled indicators are display only.")
+            if macd_all is not None:
+                for label, idx in (("Signal", signal_idx), ("Entry", entry_idx)):
+                    macd_checks[label] = _macd_passes(direction_enum, idx, macd_all[0], macd_all[1], stack.macd)
         self._set_indicator_panel_html(
             self._build_indicator_panel_html(
                 trade,
@@ -21366,6 +22320,9 @@ class TradeInspectDialog(QDialog):
                 rsi_ent=_at(rsi_win, local_entry),
                 adx_sig=tuple(_at(arr, signal_idx) for arr in adx_all) if adx_all else None,
                 adx_ent=tuple(_at(arr, entry_idx) for arr in adx_all) if adx_all else None,
+                macd_sig=tuple(_at(arr, signal_idx) for arr in macd_all) if macd_all is not None else None,
+                macd_ent=tuple(_at(arr, entry_idx) for arr in macd_all) if macd_all is not None else None,
+                macd_checks=macd_checks, signal_gate=signal_gate,
             )
         )
 
@@ -21483,7 +22440,29 @@ class TradeInspectDialog(QDialog):
             return
         x, y = xy
         if hasattr(self, "_coord_label"):
-            self._coord_label.setText(f"Bar ≈ {x:.1f}   Price {y:,.2f}")
+            bars = getattr(self, "_chart_bars", [])
+            i = int(round(x))
+            if 0 <= i < len(bars):
+                bar = bars[i]
+                o, hi, lo, c = (float(bar[k]) for k in ("open", "high", "low", "close"))
+                body, rng = abs(c-o), hi-lo
+                upper, lower = hi-max(o,c), min(o,c)-lo
+                role = getattr(self, "_chart_roles", {}).get(i, "Candle")
+                cc = getattr(self, "_chart_context", {}).get(i)
+                if cc:
+                    role = f"Context {cc['offset']}: {'PASS' if cc['ok'] else 'FAIL'}"
+                values = [f"{name} {self._fmt_ind_num(arr[i])}" for name, arr in
+                          getattr(self, "_chart_indicator_values", {}).items() if i < len(arr)]
+                indicator_text = ("\n" + " · ".join(values)) if values else ""
+                readout = (
+                    f"{role} · {bar['datetime']} · O {o:g} H {hi:g} L {lo:g} C {c:g} · "
+                    f"body {body:g} ({100*body/rng if rng else 0:.1f}%) · "
+                    f"upper {upper:g} · lower {lower:g} · midpoint {(o+c)/2:g}" + indicator_text)
+                self._coord_label.setToolTip(readout)
+                self._coord_label.setText(QFontMetrics(self._coord_label.font()).elidedText(
+                    readout.replace("\n", " · "), Qt.ElideRight, max(80, self._coord_label.width())))
+            else:
+                self._coord_label.setText(f"Bar ≈ {x:.1f}   Price {y:,.2f}")
 
         # Crosshair
         if self._ax is not None:
@@ -21704,8 +22683,9 @@ def _generate_checkmark_icon() -> str:
 # ============================================================================
 def launch(app=None) -> None:
     """Start the Qt dashboard. Used by python dashboard.py and by frozen main.py."""
-    from hammer_boot import boot_log, write_crash
+    from hammer_boot import boot_log, startup_timing, write_crash
 
+    startup_timing("dashboard.launch entered")
     boot_log("launch: start")
     # Never inherit offscreen/minimal platform from CI smoke or parent env
     os.environ.pop("QT_QPA_PLATFORM", None)
@@ -21761,9 +22741,11 @@ def launch(app=None) -> None:
             break
 
     try:
+        phase = startup_timing("main window construction begins")
         boot_log("launch: BacktestDashboard() ...")
         window = BacktestDashboard()
         boot_log("launch: BacktestDashboard OK")
+        startup_timing("main window construction complete", phase)
     except Exception as exc:
         boot_log(f"launch: BacktestDashboard FAILED: {exc}")
         write_crash(exc)
@@ -21771,8 +22753,10 @@ def launch(app=None) -> None:
 
     if not app.windowIcon().isNull():
         window.setWindowIcon(app.windowIcon())
+    phase = startup_timing("window show begins")
     boot_log("launch: window.show() ...")
     window.show()
+    startup_timing("window.show returned", phase)
     boot_log("launch: app.exec() ...")
     sys.exit(app.exec())
 

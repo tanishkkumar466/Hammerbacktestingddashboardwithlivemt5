@@ -19,6 +19,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import doji_logic
 import hammer_context_logic as hc
+from strategy import engulfing as engulfing_logic
 from strategy import marubozu_candle as marubozu_logic
 import live as live_trading
 import logic
@@ -251,44 +252,34 @@ def build_doji_strategy(data: dict) -> doji_logic.DojiStrategyConfig:
     )
 
 
-def build_bullish_engulfing_strategy(data: dict) -> doji_logic.BullishEngulfingConfig:
+def build_engulfing_strategy(data: dict) -> engulfing_logic.EngulfingConfig:
     fields = data.get("fields") or {}
-    d = doji_logic.BullishEngulfingConfig()
-    return doji_logic.BullishEngulfingConfig(
-        min_body_ratio=_float(_f(fields, "engulfing_min_body_ratio"), d.min_body_ratio),
-        require_full_body_engulf=_bool(_f(fields, "engulfing_require_full_body_engulf"), d.require_full_body_engulf),
-        lookback_candles=_int(_f(fields, "engulfing_lookback_candles"), d.lookback_candles),
-        require_downtrend_context=_bool(_f(fields, "engulfing_require_downtrend_context"), d.require_downtrend_context),
-        entry_rule=logic.coerce_entry_rule(_f(fields, "entry_rule", d.entry_rule.value)),
-        entry_offset=_float(_f(fields, "entry_offset"), d.entry_offset),
-        sl_mode=logic.coerce_stop_loss_mode(_f(fields, "sl_mode", d.sl_mode.value)),
-        sl_fixed_distance=_float(_f(fields, "sl_fixed_distance"), d.sl_fixed_distance),
-        buffer_mode=logic.coerce_buffer_mode(_f(fields, "buffer_mode", d.buffer_mode.value)),
-        sl_buffer_pct=_float(_f(fields, "sl_buffer_pct"), d.sl_buffer_pct),
-        sl_buffer_flat=_float(_f(fields, "sl_buffer_flat"), d.sl_buffer_flat),
-        actual_buffer=_bool(_f(fields, "actual_buffer"), d.actual_buffer),
-        timeframe_settings=_timeframes_from_preset(data),
-        enable_risk_limit=_bool(_f(fields, "enable_risk_limit"), d.enable_risk_limit),
-        reject_zero_or_negative_risk=_bool(_f(fields, "reject_zero_or_negative_risk"), d.reject_zero_or_negative_risk),
-    )
-
-
-def build_bearish_engulfing_strategy(data: dict) -> doji_logic.BearishEngulfingConfig:
-    fields = data.get("fields") or {}
-    d = doji_logic.BearishEngulfingConfig()
-    return doji_logic.BearishEngulfingConfig(
-        min_body_ratio=_float(_f(fields, "bearish_engulfing_min_body_ratio"), d.min_body_ratio),
-        require_full_body_engulf=_bool(_f(fields, "bearish_engulfing_require_full_body_engulf"), d.require_full_body_engulf),
-        lookback_candles=_int(_f(fields, "bearish_engulfing_lookback_candles"), d.lookback_candles),
-        require_uptrend_context=_bool(_f(fields, "bearish_engulfing_require_uptrend_context"), d.require_uptrend_context),
-        entry_rule=logic.coerce_entry_rule(_f(fields, "entry_rule", d.entry_rule.value)),
-        entry_offset=_float(_f(fields, "entry_offset"), d.entry_offset),
-        sl_mode=logic.coerce_stop_loss_mode(_f(fields, "sl_mode", d.sl_mode.value)),
-        sl_fixed_distance=_float(_f(fields, "sl_fixed_distance"), d.sl_fixed_distance),
-        buffer_mode=logic.coerce_buffer_mode(_f(fields, "buffer_mode", d.buffer_mode.value)),
-        sl_buffer_pct=_float(_f(fields, "sl_buffer_pct"), d.sl_buffer_pct),
-        sl_buffer_flat=_float(_f(fields, "sl_buffer_flat"), d.sl_buffer_flat),
-        actual_buffer=_bool(_f(fields, "actual_buffer"), d.actual_buffer),
+    d = engulfing_logic.EngulfingConfig()
+    # Older combined presets had shared values. Use them for both sides when side values are absent.
+    legacy_cap = _float(_f(fields, "engulfing_max_c2_body"), 0.0)
+    legacy_lookback = _int(_f(fields, "engulfing_lookback_candles"), 2)
+    legacy_context = _bool(_f(fields, "engulfing_require_context"), True)
+    return engulfing_logic.EngulfingConfig(
+        buy_min_c2_body=_float(_f(fields, "engulfing_buy_min_c2_body"), 0.0),
+        sell_min_c2_body=_float(_f(fields, "engulfing_sell_min_c2_body"), 0.0),
+        buy_max_c2_body=_float(_f(fields, "engulfing_buy_max_c2_body"), legacy_cap),
+        sell_max_c2_body=_float(_f(fields, "engulfing_sell_max_c2_body"), legacy_cap),
+        buy_lookback_candles=_int(_f(fields, "engulfing_buy_lookback_candles"), legacy_lookback),
+        sell_lookback_candles=_int(_f(fields, "engulfing_sell_lookback_candles"), legacy_lookback),
+        require_buy_context=_bool(_f(fields, "engulfing_require_buy_context"), legacy_context),
+        require_sell_context=_bool(_f(fields, "engulfing_require_sell_context"), legacy_context),
+        buy_entry_rule=logic.coerce_entry_rule(_f(fields, "entry_rule", d.buy_entry_rule.value)),
+        buy_entry_offset=_float(_f(fields, "entry_offset"), d.buy_entry_offset),
+        sell_entry_rule=logic.coerce_entry_rule(_f(fields, "inverted_entry_rule", d.sell_entry_rule.value)),
+        sell_entry_offset=_float(_f(fields, "inverted_entry_offset"), d.sell_entry_offset),
+        buy_buffer_mode=logic.coerce_buffer_mode(_f(fields, "buffer_mode", d.buy_buffer_mode.value)),
+        buy_sl_buffer_pct=_float(_f(fields, "sl_buffer_pct"), d.buy_sl_buffer_pct),
+        buy_sl_buffer_flat=_float(_f(fields, "sl_buffer_flat"), d.buy_sl_buffer_flat),
+        buy_actual_buffer=_bool(_f(fields, "actual_buffer"), d.buy_actual_buffer),
+        sell_buffer_mode=logic.coerce_buffer_mode(_f(fields, "inverted_buffer_mode", d.sell_buffer_mode.value)),
+        sell_sl_buffer_pct=_float(_f(fields, "inverted_sl_buffer_pct"), d.sell_sl_buffer_pct),
+        sell_sl_buffer_flat=_float(_f(fields, "inverted_sl_buffer_flat"), d.sell_sl_buffer_flat),
+        sell_actual_buffer=_bool(_f(fields, "inverted_actual_buffer"), d.sell_actual_buffer),
         timeframe_settings=_timeframes_from_preset(data),
         enable_risk_limit=_bool(_f(fields, "enable_risk_limit"), d.enable_risk_limit),
         reject_zero_or_negative_risk=_bool(_f(fields, "reject_zero_or_negative_risk"), d.reject_zero_or_negative_risk),
@@ -299,7 +290,20 @@ def build_marubozu_strategy(data: dict) -> marubozu_logic.MarubozuConfig:
     fields = data.get("fields") or {}
     d = marubozu_logic.MarubozuConfig()
     return marubozu_logic.MarubozuConfig(
-        min_body_pct=_float(_f(fields, "marubozu_min_body_pct"), d.min_body_pct),
+        buy_min_body=_float(_f(fields, "marubozu_buy_min_body"), d.buy_min_body),
+        buy_max_body=_float(_f(fields, "marubozu_buy_max_body"), d.buy_max_body),
+        sell_min_body=_float(_f(fields, "marubozu_sell_min_body"), d.sell_min_body),
+        sell_max_body=_float(_f(fields, "marubozu_sell_max_body"), d.sell_max_body),
+        buy_max_upper_wick_pct=_float(_f(fields, "marubozu_buy_max_upper_wick_pct"), _float(_f(fields, "marubozu_max_upper_wick_pct"), d.max_upper_wick_pct)),
+        buy_max_lower_wick_pct=_float(_f(fields, "marubozu_buy_max_lower_wick_pct"), _float(_f(fields, "marubozu_max_lower_wick_pct"), d.max_lower_wick_pct)),
+        sell_max_upper_wick_pct=_float(_f(fields, "marubozu_sell_max_upper_wick_pct"), _float(_f(fields, "marubozu_max_upper_wick_pct"), d.max_upper_wick_pct)),
+        sell_max_lower_wick_pct=_float(_f(fields, "marubozu_sell_max_lower_wick_pct"), _float(_f(fields, "marubozu_max_lower_wick_pct"), d.max_lower_wick_pct)),
+        buy_lookback_candles=_int(_f(fields, "marubozu_buy_lookback_candles"), _int(_f(fields, "marubozu_lookback_candles"), d.lookback_candles)),
+        sell_lookback_candles=_int(_f(fields, "marubozu_sell_lookback_candles"), _int(_f(fields, "marubozu_lookback_candles"), d.lookback_candles)),
+        buy_context_reference=_f(fields, "marubozu_buy_context_reference", d.buy_context_reference),
+        sell_context_reference=_f(fields, "marubozu_sell_context_reference", d.sell_context_reference),
+        buy_context_comparison=_f(fields, "marubozu_buy_context_comparison", d.buy_context_comparison),
+        sell_context_comparison=_f(fields, "marubozu_sell_context_comparison", d.sell_context_comparison),
         max_upper_wick_pct=_float(_f(fields, "marubozu_max_upper_wick_pct"), d.max_upper_wick_pct),
         max_lower_wick_pct=_float(_f(fields, "marubozu_max_lower_wick_pct"), d.max_lower_wick_pct),
         lookback_candles=_int(_f(fields, "marubozu_lookback_candles"), d.lookback_candles),
@@ -420,10 +424,9 @@ def strategy_from_preset(data: dict) -> Tuple[str, str, Any, IndicatorStackConfi
         return pattern, hc.pattern_type_for_label(pattern), build_hammer_context_strategy(data), stack
     if pattern == "Doji":
         return pattern, "doji", build_doji_strategy(data), stack
-    if pattern == "Bullish Engulfing":
-        return pattern, "bullish_engulfing", build_bullish_engulfing_strategy(data), stack
-    if pattern == "Bearish Engulfing":
-        return pattern, "bearish_engulfing", build_bearish_engulfing_strategy(data), stack
+    if pattern in ("Engulfing", "Bullish Engulfing", "Bearish Engulfing"):
+        # Existing presets remain loadable but now run the single combined engine.
+        return "Engulfing", "engulfing", build_engulfing_strategy(data), stack
     if pattern == "Marubozu":
         return pattern, "marubozu", build_marubozu_strategy(data), stack
     return pattern, "hammer", build_hammer_strategy(data), stack
@@ -482,6 +485,19 @@ class ApiTradeStart:
     pattern_type: str
     strategy_config: Any
     indicator_stack: IndicatorStackConfig
+
+
+def stop_settings_from_preset(data: dict) -> Dict[str, Any]:
+    """Optional stop management is part of the selected preset, not another slot's UI state."""
+    fields = data.get("fields") or {}
+    return {
+        "trailing_stop_enabled": _bool(_f(fields,"trailing_stop_enabled"),False),
+        "trailing_break_even_rr": _float(_f(fields,"trailing_break_even_rr"),1.0),
+        "trailing_lock_rr": _float(_f(fields,"trailing_lock_rr"),0.0),
+        "trailing_distance_rr": _float(_f(fields,"trailing_distance_rr"),1.0),
+        "break_even_stop_enabled": _bool(_f(fields,"break_even_stop_enabled"),False),
+        "break_even_trigger_rr": _float(_f(fields,"break_even_trigger_rr"),1.0),
+    }
 
 
 def build_api_trade_start(
@@ -577,6 +593,7 @@ def build_api_trade_start(
         account_id=acc.id,
         account_name=acc.name,
         notify_enabled=True,
+        **stop_settings_from_preset(data),
     )
     for key, value in (shared_live_settings or {}).items():
         if key in SHARED_LIVE_SETTING_KEYS:

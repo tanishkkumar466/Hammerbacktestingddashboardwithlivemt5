@@ -13,6 +13,9 @@ from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Optional, Tuple
 
 import csv
+import math
+import hashlib
+import shutil
 import json
 
 import data_paths
@@ -539,6 +542,25 @@ def warmup_mt5_history(mt5, symbol: str, mt5_timeframe_name: str, log=None, api_
         _log(f"[WARN] History warm-up failed for {symbol}: {exc}")
 
 
+def validate_download(candles, start, end, timeframe_label):
+    """Reject a bad response before it can replace any stored history."""
+    lo, hi = _as_utc(start).replace(tzinfo=None), _as_utc(end).replace(tzinfo=None)
+    minutes = TIMEFRAME_MINUTES.get(timeframe_label)
+    for c in candles:
+        dt = c["datetime"]
+        prices = [float(c[k]) for k in ("open", "high", "low", "close")]
+        if not lo <= dt <= hi:
+            raise ValueError(f"Broker returned {dt} outside requested range {lo} → {hi}")
+        if not all(math.isfinite(v) and v > 0 for v in prices):
+            raise ValueError(f"Non-finite or non-positive price at {dt}")
+        o, h, low, close = prices
+        if h < max(o, low, close) or low > min(o, h, close):
+            raise ValueError(f"Impossible OHLC at {dt}")
+        if minutes and (dt.second or dt.microsecond or (dt.hour*60+dt.minute) % minutes):
+            raise ValueError(f"Off-grid {timeframe_label} candle at {dt}")
+    return merge_candles([], candles)
+
+
 def fetch_from_mt5(mt5, symbol: str, mt5_timeframe_name: str, start: datetime, end: datetime,
                  api_lock=None):
     """
@@ -575,7 +597,18 @@ def fetch_from_mt5(mt5, symbol: str, mt5_timeframe_name: str, start: datetime, e
             if rates is not None and len(rates) == 0:
                 return []  # genuinely no data for this period (e.g. before history starts)
 
-            return _rates_to_candles(rates)
+            try:
+                candles = _rates_to_candles(rates)
+                if rates is None or len(candles) != len(rates):
+                    raise ValueError("MT5 response contains unreadable candles")
+                label = next((k for k, v in TIMEFRAMES.items() if v == mt5_timeframe_name), "")
+                return validate_download(candles, start, end, label)
+            except (ValueError, TypeError, KeyError) as exc:
+                last_error = exc
+                _safe_print(f"    [WARN] Rejected broker response: {exc}")
+                if attempt < MAX_RETRIES:
+                    time.sleep(RETRY_DELAY_SECONDS)
+                continue
 
         # rates is None -> request failed, retry
         try:
@@ -682,6 +715,16 @@ def fetch_from_mock(symbol: str, timeframe_label: str, start: datetime, end: dat
 CSV_COLUMNS = ["datetime", "open", "high", "low", "close", "volume"]
 
 
+def preserve_csv(filepath):
+    """Keep recoverable originals when replacing or repairing stored history."""
+    if os.path.isfile(filepath):
+        with open(filepath, "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()[:16]
+        backup = filepath + f".before-fetch-{digest}.bak"
+        if not os.path.exists(backup):
+            shutil.copy2(filepath, backup)
+
+
 def write_csv(filepath: str, candles: List[dict]) -> None:
     # Written beside the target and swapped in, so a crash mid-write never leaves half a month.
     tmp = filepath + ".tmp"
@@ -696,16 +739,34 @@ def write_csv(filepath: str, candles: List[dict]) -> None:
 
 
 def remove_full_copy(symbol: str, timeframe_label: str, output_root: Optional[str] = None) -> Optional[str]:
-    """
-    Delete <symbol>_<tf>_FULL.csv (all candles again in one file, written by older builds)
-    once monthly CSVs hold the timeframe — the backtest reads the monthly files, so the
-    FULL file is only a second, possibly stale copy. Returns the removed path.
-    """
+    """Migrate FULL-only history before removing a verified redundant copy."""
     path = os.path.join(_root(output_root), symbol, timeframe_label, f"{symbol}_{timeframe_label}_FULL.csv")
-    if os.path.isfile(path) and list_monthly_csv_files(symbol, timeframe_label, output_root):
-        os.remove(path)
-        return path
-    return None
+    if not os.path.isfile(path):
+        return None
+    rows = read_csv_candles(path)
+    with open(path, newline="") as handle:
+        raw_count = sum(1 for _ in csv.DictReader(handle))
+    if len(rows) != raw_count:
+        raise ValueError(f"Cannot safely migrate unreadable FULL history: {path}")
+    if not rows:
+        return None
+    rows = validate_download(rows, min(c["datetime"] for c in rows), max(c["datetime"] for c in rows), timeframe_label)
+    by_month = {}
+    for c in rows:
+        by_month.setdefault((c["datetime"].year, c["datetime"].month), []).append(c)
+    for (year, month), old in by_month.items():
+        monthly = monthly_csv_path(symbol, timeframe_label, year, month, output_root)
+        current = read_csv_candles(monthly)
+        # Existing monthly candles have priority over the older FULL copy.
+        combined = merge_candles(old, current)
+        if combined != current:
+            preserve_csv(monthly)
+            write_csv(monthly, combined)
+        if not {c["datetime"] for c in old}.issubset({c["datetime"] for c in read_csv_candles(monthly)}):
+            raise OSError(f"FULL migration verification failed: {monthly}")
+    preserve_csv(path)
+    os.remove(path)
+    return path
 
 
 def read_csv_candles(filepath: str) -> List[dict]:
@@ -729,7 +790,7 @@ def read_csv_candles(filepath: str) -> List[dict]:
                     "close": float(row["close"]),
                     "volume": int(float(row.get("volume") or 0)),
                 })
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, OverflowError):
                 continue
     return out
 
@@ -742,6 +803,54 @@ def merge_candles(existing: List[dict], new: List[dict]) -> List[dict]:
     for c in new:
         by_dt[c["datetime"]] = c
     return [by_dt[k] for k in sorted(by_dt.keys())]
+
+
+def repair_local_history(symbol_dir: str, timeframe_label: str, *, dry_run: bool = False) -> dict:
+    """Repartition/deduplicate existing valid candles without inventing data.
+
+    Refuse conflicting or unreadable candles. Original bytes are backed up before
+    replacement/removal, and every target is written before obsolete files go away.
+    """
+    paths = data_paths.csv_files_for_timeframe(symbol_dir, timeframe_label)
+    by_time, raw_rows = {}, 0
+    for path in paths:
+        rows = read_csv_candles(path)
+        with open(path, newline="") as handle:
+            count = sum(1 for _ in csv.DictReader(handle))
+        if count != len(rows):
+            raise ValueError(f"Unreadable rows in {path}; original files left untouched")
+        raw_rows += count
+        for row in rows:
+            validate_download([row], row["datetime"], row["datetime"], timeframe_label)
+            previous = by_time.get(row["datetime"])
+            if previous is not None and previous != row:
+                raise ValueError(f"Conflicting candles at {row['datetime']} in {path}; originals left untouched")
+            by_time[row["datetime"]] = row
+    groups = {}
+    symbol = os.path.basename(os.path.normpath(symbol_dir))
+    for dt in sorted(by_time):
+        path = os.path.join(symbol_dir, timeframe_label, str(dt.year), f"{symbol}_{timeframe_label}_{dt:%Y-%m}.csv")
+        groups.setdefault(path, []).append(by_time[dt])
+    changes = [path for path, rows in groups.items() if read_csv_candles(path) != rows]
+    obsolete = [path for path in paths if path not in groups]
+    digest = hashlib.sha256()
+    for dt in sorted(by_time):
+        digest.update(json.dumps(by_time[dt], sort_keys=True, default=str).encode("utf-8"))
+    result = dict(candles_sha256=digest.hexdigest(), rows_before=raw_rows, candles=len(by_time), duplicates_removed=raw_rows-len(by_time),
+                  files_rewritten=len(changes), obsolete_files=len(obsolete), dry_run=dry_run)
+    if dry_run:
+        return result
+    # Back up the whole affected set first. Failures here do not alter originals.
+    for path in changes + obsolete:
+        preserve_csv(path)
+    for path in changes:
+        ensure_dir(os.path.dirname(path))
+        write_csv(path, groups[path])
+        if read_csv_candles(path) != groups[path]:
+            raise OSError(f"Repair verification failed: {path}; backups retained")
+    for path in obsolete:
+        os.remove(path)
+    return result
 
 
 def list_monthly_csv_files(symbol: str, timeframe_label: str,
@@ -994,7 +1103,7 @@ def connected_source(mt5, *, use_mock: bool, expected_login: int = 0, api_lock=N
             info = mt5.account_info()
         except Exception:
             info = None
-    if term is not None and getattr(term, "connected", True) is False:
+    if term is None or not getattr(term, "connected", False):
         raise RuntimeError(
             "MT5 terminal is open but not connected to the broker server — its history "
             "would be stale. Reconnect MT5 (bottom-right status must show a ping), then Fetch again."
@@ -1005,7 +1114,9 @@ def connected_source(mt5, *, use_mock: bool, expected_login: int = 0, api_lock=N
         "company": str(getattr(info, "company", "") or ""),
         "name": str(getattr(info, "name", "") or ""),
     }
-    if expected_login and source["login"] and int(expected_login) != source["login"]:
+    if not source["login"] or not source["server"]:
+        raise RuntimeError("Cannot verify MT5 account login/server. Nothing was written; reconnect and retry.")
+    if expected_login and int(expected_login) != source["login"]:
         raise RuntimeError(
             f"MT5 is logged into {source['login']} @ {source['server'] or '?'}, but this Fetch is "
             f"for login {int(expected_login)}. Nothing was written. Log that terminal into "
@@ -1021,6 +1132,8 @@ def _same_server(a: str, b: str) -> bool:
 def check_source_stamp(symbol_dir: str, source: dict) -> None:
     """Refuse to add candles from another server to a folder already stamped with one."""
     stamped = read_source_stamp(symbol_dir).get("server", "")
+    if os.path.isfile(os.path.join(symbol_dir, SOURCE_FILE)) and not stamped:
+        raise RuntimeError(f"Cannot verify source stamp in {symbol_dir}; original data left untouched.")
     current = source.get("server", "")
     if stamped and current and not _same_server(stamped, current):
         raise RuntimeError(
@@ -1068,205 +1181,147 @@ def write_source_stamp(symbol_dir: str, source: dict, mt5_symbol: str,
 
 def fetch_and_save(mt5, symbol: str, timeframe_label: str, mt5_timeframe_name: str,
                     start: datetime, end: datetime, use_mock: bool,
-                    output_root: Optional[str] = None,
-                    update_existing: bool = False,
-                    log=None,
-                    history_warmed: bool = False,
-                    api_lock=None,
-                    disk_symbol: Optional[str] = None,
-                    live_tail: bool = False) -> dict:
-    """
-    Fetches + saves one symbol+timeframe across the date range.
-
-    update_existing=True: merge into existing monthly CSVs and only fetch from
-    `start` (typically the last stored bar) through `end`.
-    symbol is the MT5 name; disk_symbol the folder / file name (default: symbol).
-    live_tail=True: the range runs up to now, so the bar still forming is not saved.
-    """
-    _log = log or (lambda msg: print(msg))
-    mt5_symbol, symbol = symbol, (disk_symbol or symbol)
-    total_saved = 0
-    failed_chunks = []
-    quality_sample: List[dict] = []
-    QUALITY_SAMPLE_MAX = 8000
-
-    if not use_mock and mt5 is not None and not history_warmed:
+                    output_root: Optional[str] = None, update_existing: bool = False,
+                    log=None, history_warmed: bool = False, api_lock=None,
+                    disk_symbol: Optional[str] = None, live_tail: bool = False,
+                    should_stop=None, validate_source=None) -> dict:
+    """Commit complete, validated months; a failed/cancelled month is never written."""
+    _log = log or _safe_print
+    stop = should_stop or (lambda: False)
+    mt5_symbol, symbol = symbol, disk_symbol or symbol
+    start, end = _as_utc(start), _as_utc(end)
+    total_saved, failed, unavailable, preserved, sample = 0, [], [], [], []
+    cancelled, dropped = False, None
+    if stop():
+        return dict(total_saved=0, failed_chunks=[], unavailable_chunks=[], preserved_chunks=[],
+                    cancelled=True, quality=check_data_quality(timeframe_label, []), dropped_forming_bar=None)
+    if validate_source:
+        validate_source()
+    # Migration precedes any incremental/full rewrite so old years cannot vanish.
+    migrated = remove_full_copy(symbol, timeframe_label, output_root)
+    if migrated:
+        _log(f"Migrated and removed {os.path.basename(migrated)} after verifying all timestamps.")
+    if not use_mock and not history_warmed:
         warmup_mt5_history(mt5, mt5_symbol, mt5_timeframe_name, log=_log, api_lock=api_lock)
-
-    if CHUNK_BY == "month":
-        chunks = list(iter_month_chunks(start, end))
-    else:
-        chunks = [(s, e, y, None) for (s, e, y) in iter_year_chunks(start, end)]
-
-    dropped_forming = None
-    for chunk in chunks:
-        if CHUNK_BY == "month":
-            chunk_start, chunk_end, year, month = chunk
-        else:
-            chunk_start, chunk_end, year = chunk
-            month = None
-
-        period_label = f"{year}-{month:02d}" if month else str(year)
-
-        candles: List[dict] = []
-        sub_failed = False
-        if use_mock:
-            candles = fetch_from_mock(mt5_symbol, timeframe_label, chunk_start, chunk_end)
-            if candles is None:
-                sub_failed = True
-        else:
-            for sub_start, sub_end in iter_fetch_subchunks(
-                chunk_start, chunk_end, timeframe_label,
-            ):
-                part = fetch_from_mt5(mt5, mt5_symbol, mt5_timeframe_name, sub_start, sub_end, api_lock=api_lock)
-                if part is None:
-                    sub_failed = True
-                    continue
-                if part:
-                    candles.extend(part)
-
-        # `end` runs a day past now, so the forming bar can sit in the last two chunks.
-        if live_tail and candles and chunk_end >= end - timedelta(days=2):
-            if use_mock:
-                step = timedelta(minutes=TIMEFRAME_MINUTES.get(timeframe_label, 60))
-                now = datetime.now(timezone.utc).replace(tzinfo=None)
-                cutoff = max(c["datetime"] for c in candles) if candles[-1]["datetime"] + step > now else None
-                kept = [c for c in candles if cutoff is None or c["datetime"] < cutoff]
-            else:
-                # Asked after the copy, so it is at or past any bar that copy saw forming.
+    chunks = (iter_month_chunks(start, end) if CHUNK_BY == "month" else
+              ((a, b, y, None) for a, b, y in iter_year_chunks(start, end)))
+    for chunk_start, chunk_end, year, month in chunks:
+        if stop():
+            cancelled = True
+            break
+        label = f"{year}-{month:02d}" if month else str(year)
+        candles, broken = [], False
+        for lo, hi in iter_fetch_subchunks(chunk_start, chunk_end, timeframe_label):
+            if stop():
+                cancelled = True
+                break
+            if validate_source:
+                validate_source()
+            # Snapshot BEFORE copying: rollover after the copy cannot promote an
+            # unfinished OHLC snapshot to a closed candle.
+            cutoff = None
+            tail = live_tail and hi >= end - timedelta(days=2)
+            if tail and not use_mock:
                 cutoff = forming_bar_open(mt5, mt5_symbol, mt5_timeframe_name, api_lock=api_lock)
-                kept = drop_forming_bar(candles, cutoff)
-            if len(kept) < len(candles):
-                dropped_forming = candles[-1]["datetime"]
-            candles = kept
-
-        if sub_failed and not candles:
-            failed_chunks.append(period_label)
+                if cutoff is None:
+                    broken = True
+                    _log(f"[WARN] {label}: cannot establish the last closed candle; preserving existing data.")
+                    break
+            part = (fetch_from_mock(mt5_symbol, timeframe_label, lo, hi) if use_mock else
+                    fetch_from_mt5(mt5, mt5_symbol, mt5_timeframe_name, lo, hi, api_lock=api_lock))
+            if part is None:
+                broken = True
+                break
+            try:
+                part = validate_download(part, lo, hi, timeframe_label)
+            except (ValueError, KeyError, TypeError) as exc:
+                _log(f"[WARN] {label}: {exc}")
+                broken = True
+                break
+            if tail:
+                if use_mock:
+                    now = datetime.now(timezone.utc).replace(tzinfo=None)
+                    step = timedelta(minutes=TIMEFRAME_MINUTES.get(timeframe_label, 60))
+                    kept = [c for c in part if c["datetime"] + step <= now]
+                else:
+                    kept = drop_forming_bar(part, cutoff)
+                if len(kept) < len(part):
+                    dropped = part[-1]["datetime"]
+                part = kept
+            candles.extend(part)
+        if cancelled or stop():
+            cancelled = True
+            _log(f"[STOP] {label}: unfinished month discarded; existing file preserved.")
+            break
+        if broken:
+            failed.append(label)
+            _log(f"[FAIL] {label}: no changes to this month's existing file.")
             continue
-
-        if not candles:
-            continue
-
+        candles = merge_candles([], candles)
         if CHUNK_BY == "month":
-            out_path = monthly_csv_path(
-                symbol, timeframe_label, year, month, output_root=output_root,
-            )
+            out_path = monthly_csv_path(symbol, timeframe_label, year, month, output_root)
         else:
-            folder = month_folder(symbol, timeframe_label, year, output_root=output_root)
-            out_path = os.path.join(folder, f"{symbol}_{timeframe_label}_{year}.csv")
-
-        before = 0
-        if update_existing and os.path.isfile(out_path):
-            before = len(read_csv_candles(out_path))
-        written = write_or_merge_monthly(out_path, candles, merge=update_existing)
-        new_rows = max(0, written - before) if update_existing else len(candles)
-
-        if len(quality_sample) < QUALITY_SAMPLE_MAX:
-            room = QUALITY_SAMPLE_MAX - len(quality_sample)
-            quality_sample.extend(candles[:room])
+            out_path = os.path.join(month_folder(symbol, timeframe_label, year, output_root), f"{symbol}_{timeframe_label}_{year}.csv")
+        if not candles:
+            unavailable.append(label)
+            if os.path.isfile(out_path):
+                preserved.append(label)
+            _log(f"[NO DATA] {label}: broker returned no closed candles; any existing file is preserved, not refreshed.")
+            continue
+        if validate_source:
+            validate_source()
+        existing = read_csv_candles(out_path)
+        original = list(existing)
+        unreadable_existing = False
+        if os.path.isfile(out_path):
+            with open(out_path, newline="") as handle:
+                unreadable_existing = sum(1 for _ in csv.DictReader(handle)) != len(original)
+        # Never merge known-invalid rows back into a freshly validated download.
+        month_lo = datetime(year, month or 1, 1)
+        month_hi = (datetime(year+1, 1, 1) if month is None or month == 12
+                    else datetime(year, month+1, 1)) - timedelta(microseconds=1)
+        valid_existing = []
+        for c in existing:
+            try:
+                validate_download([c], month_lo, month_hi, timeframe_label)
+                valid_existing.append(c)
+            except (ValueError, TypeError, KeyError):
+                pass
+        existing = valid_existing
+        if update_existing:
+            combined = merge_candles(existing, candles)
+        else:
+            lo, hi = chunk_start.replace(tzinfo=None), chunk_end.replace(tzinfo=None)
+            # Partial date requests must not delete the rest of that month.
+            outside = [c for c in existing if not lo <= c["datetime"] <= hi]
+            if tail and cutoff is not None:
+                outside = [c for c in outside if c["datetime"] < cutoff]
+            combined = merge_candles(outside, candles)
+        if tail and cutoff is not None:
+            combined = [c for c in combined if c["datetime"] < cutoff]
+        final_by_time = {c["datetime"]: c for c in combined}
+        changes_existing = (len(original) != len({c["datetime"] for c in original}) or
+                            any(final_by_time.get(c["datetime"]) != c for c in original))
+        if unreadable_existing or (original != combined and (not update_existing or changes_existing)):
+            preserve_csv(out_path)
+        write_csv(out_path, combined)
+        new_rows = len({c["datetime"] for c in candles} - {c["datetime"] for c in existing})
         total_saved += new_rows if update_existing else len(candles)
-        _log(
-            f"  [{symbol} | {timeframe_label}] {period_label}: "
-            f"{len(candles)} fetched"
-            + (f", +{new_rows} new" if update_existing else "")
-            + f" -> {out_path}"
-        )
-
-    if failed_chunks:
-        _log(
-            f"  [WARN] {symbol} | {timeframe_label}: "
-            f"{len(failed_chunks)} period(s) FAILED after retries: {failed_chunks}"
-        )
-
-    if dropped_forming is not None:
-        _log(
-            f"  [{symbol} | {timeframe_label}] not saved: bar {dropped_forming} is still forming "
-            "(the next Fetch picks it up once it has closed)"
-        )
-
-    removed = remove_full_copy(symbol, timeframe_label, output_root=output_root)
-    if removed:
-        _log(f"  [{symbol} | {timeframe_label}] removed {os.path.basename(removed)} "
-             "(a second copy of the monthly files; the backtest reads the monthly files)")
-
-    quality = check_data_quality(timeframe_label, quality_sample)
-
-    return {
-        "total_saved": total_saved,
-        "failed_chunks": failed_chunks,
-        "quality": quality,
-        "dropped_forming_bar": dropped_forming.strftime("%Y-%m-%d %H:%M:%S") if dropped_forming else None,
-    }
+        sample.extend(candles[:max(0, 8000-len(sample))])
+        _log(f"  [{symbol} | {timeframe_label}] {label}: {len(candles)} fetched, +{new_rows} new -> {out_path}")
+    if dropped is not None:
+        _log(f"Not saved: bar {dropped} was still forming before the download.")
+    return dict(total_saved=total_saved, failed_chunks=failed, unavailable_chunks=unavailable,
+                preserved_chunks=preserved, cancelled=cancelled,
+                quality=check_data_quality(timeframe_label, sample),
+                dropped_forming_bar=dropped.strftime("%Y-%m-%d %H:%M:%S") if dropped else None)
 
 
 def run_fetcher(use_mock: bool) -> None:
-    ensure_dir(OUTPUT_ROOT)
-    mode_label = "MOCK (test data)" if use_mock else "LIVE (real MT5 data)"
-    print(f"Starting fetch in {mode_label} mode")
-    print(f"Symbols: {SYMBOLS}")
-    print(f"Timeframes: {list(TIMEFRAMES.keys())}")
-    print(f"Date range: {START_DATE.date()} to {END_DATE.date()}")
-    print(f"Output folder: ./{OUTPUT_ROOT}/")
-    print("-" * 70)
-
-    mt5 = None
-    if not use_mock:
-        mt5 = connect_to_mt5()
-
-    all_results = []
-
-    try:
-        for symbol in SYMBOLS:
-            if not use_mock:
-                ok, mt5_symbol = verify_symbol(mt5, symbol)
-                if not ok:
-                    print(f"[SKIP] Skipping symbol '{symbol}' entirely -- not found/enabled.")
-                    continue
-            else:
-                mt5_symbol = symbol
-
-            for timeframe_label, mt5_timeframe_name in TIMEFRAMES.items():
-                print(f"\nFetching {mt5_symbol} [{timeframe_label}] ...")
-                result = fetch_and_save(
-                    mt5=mt5,
-                    symbol=mt5_symbol,
-                    timeframe_label=timeframe_label,
-                    mt5_timeframe_name=mt5_timeframe_name,
-                    start=START_DATE,
-                    end=END_DATE,
-                    use_mock=use_mock,
-                    output_root=OUTPUT_ROOT,
-                    update_existing=False,
-                    disk_symbol=disk_symbol_folder(OUTPUT_ROOT, symbol, mt5_symbol),
-                )
-                all_results.append((symbol, timeframe_label, result))
-                print(f"  -> Total candles saved for {symbol} [{timeframe_label}]: "
-                      f"{result['total_saved']}")
-                print_quality_report(symbol, result["quality"])
-    finally:
-        if mt5 is not None:
-            disconnect_from_mt5(mt5, owned=True)
-
-    print("\n" + "-" * 70)
-    grand_total = sum(r["total_saved"] for _, _, r in all_results)
-    print(f"DONE. Grand total candles saved across all symbols/timeframes: {grand_total}")
-    print(f"Check the '{OUTPUT_ROOT}/' folder for your sorted CSV files.")
-
-    any_failures = [(s, tf, r["failed_chunks"]) for s, tf, r in all_results if r["failed_chunks"]]
-    if any_failures:
-        print("\n[ATTENTION] Some periods FAILED after retries and were NOT saved:")
-        for symbol, tf, chunks in any_failures:
-            print(f"    {symbol} [{tf}]: {chunks}")
-        print("    Re-run the script (or narrow START_DATE/END_DATE to just these "
-              "periods) to retry them.")
-    else:
-        print("\n[OK] No failed chunks -- every requested period was fetched successfully.")
-
-    any_dirty = [(s, tf) for s, tf, r in all_results if r["quality"].get("is_clean") is False]
-    if any_dirty:
-        print("\n[ATTENTION] Some datasets need review (duplicates/bad prices/high<low):")
-        for symbol, tf in any_dirty:
-            print(f"    {symbol} [{tf}]")
+    """CLI uses the same checked pipeline as the dashboard."""
+    run_fetch_job(output_root=OUTPUT_ROOT, symbols=SYMBOLS, timeframes=list(TIMEFRAMES),
+                  start_date=START_DATE, end_date=END_DATE, update_existing=False,
+                  use_mock=use_mock)
 
 
 def run_fetch_job(
@@ -1344,6 +1399,9 @@ def run_fetch_job(
     if default_start.tzinfo is None:
         default_start = default_start.replace(tzinfo=timezone.utc)
 
+    default_start, end = _as_utc(default_start), _as_utc(end)
+    if default_start >= end:
+        raise ValueError("Fetch start must be earlier than end")
     forced_market = normalize_market_type(market_type) if market_type else None
     mode = "UPDATE existing" if update_existing else "FULL refresh"
     _log(f"Data folder: {root}")
@@ -1392,13 +1450,18 @@ def run_fetch_job(
     verify_problems = 0
     try:
         source = connected_source(
-            mt5, use_mock=use_mock, expected_login=int(expected_login or 0), api_lock=api_lock,
+            mt5, use_mock=use_mock, expected_login=int(expected_login or login or 0), api_lock=api_lock,
         )
         _log(
             f"Candles come from: server {source['server'] or '?'} | login {source['login'] or '?'}"
             + (f" | {source['company']}" if source.get("company") else "")
             + (f" | Live account '{account_name}'" if account_name else "")
         )
+        def validate_source():
+            current = connected_source(mt5, use_mock=use_mock, expected_login=int(expected_login or login or 0), api_lock=api_lock)
+            if current["login"] != source["login"] or not _same_server(current["server"], source["server"]):
+                raise RuntimeError("MT5 account/server changed during Fetch. Remaining writes stopped.")
+
         for symbol in syms:
             if stop():
                 _log("[STOP] Fetch cancelled.")
@@ -1445,7 +1508,6 @@ def run_fetch_job(
             check_source_stamp(symbol_dir, source)
             stamp_tfs: Dict[str, dict] = {}
 
-            history_warmed = False
             for timeframe_label in tfs:
                 if stop():
                     _log("[STOP] Fetch cancelled.")
@@ -1453,6 +1515,15 @@ def run_fetch_job(
                 mt5_tf = TIMEFRAMES[timeframe_label]
                 tf_start = default_start
                 updating = False
+                migrated = remove_full_copy(disk_symbol, timeframe_label, output_root=write_root)
+                if migrated:
+                    _log(f"Migrated and removed {os.path.basename(migrated)} safely.")
+                before_verify = data_quality.verify_timeframe(symbol_dir, timeframe_label)
+                if (not before_verify["ok"] and not any(before_verify[k] for k in
+                        ("unreadable_files", "unreadable_rows", "bad_ohlc", "off_grid"))):
+                    repaired = repair_local_history(symbol_dir, timeframe_label)
+                    _log(f"[REPAIR] Local monthly layout repaired with backups: {repaired}")
+                    before_verify = data_quality.verify_timeframe(symbol_dir, timeframe_label)
                 if update_existing:
                     latest = detect_latest_bar(disk_symbol, timeframe_label, output_root=write_root)
                     if latest is not None:
@@ -1460,6 +1531,30 @@ def run_fetch_job(
                         # before it closed; the merge replaces it with the final candle.
                         tf_start = latest.replace(tzinfo=timezone.utc)
                         updating = True
+                        repair_starts = []
+                        requested = default_start.replace(tzinfo=None)
+                        for a, b, _reason in before_verify.get("unexpected_gaps", []):
+                            if b >= requested and a < end.replace(tzinfo=None):
+                                repair_starts.append(max(requested, a))
+                        if not before_verify["ok"]:
+                            repair_starts.append(requested)
+                        first = before_verify.get("first")
+                        previous = read_source_stamp(symbol_dir).get("timeframes", {}).get(timeframe_label, {})
+                        # An earlier requested month must be attempted once; remember
+                        # attempted bounds so unavailable broker history isn't redownloaded every update.
+                        attempted = previous.get("requested_start")
+                        if previous.get("cancelled"):
+                            repair_starts.append(requested)
+                        if first and (requested.year, requested.month) < (first.year, first.month) and (not attempted or default_start.isoformat() < attempted):
+                            repair_starts.append(requested)
+                        for period in previous.get("failed_chunks", []):
+                            try:
+                                repair_starts.append(max(requested, datetime.strptime(period, "%Y-%m" if "-" in period else "%Y")))
+                            except ValueError:
+                                pass
+                        if repair_starts:
+                            tf_start = min(repair_starts + [latest]).replace(tzinfo=timezone.utc)
+                            _log(f"[REPAIR] Rechecking earlier history from {tf_start} for gaps / invalid files / requested coverage.")
                         _log(
                             f"\n{symbol} [{timeframe_label}]: existing {sym_market} data through "
                             f"{latest} — updating from {latest} (re-checking that bar) …"
@@ -1477,12 +1572,14 @@ def run_fetch_job(
 
                 if tf_start >= end:
                     _log(f"  Already up to date (latest on disk: {latest if updating else 'n/a'}).")
-                    up_to_date_count += 1
+                    if before_verify.get("complete"):
+                        up_to_date_count += 1
                     all_results.append((symbol, timeframe_label, {
                         "total_saved": 0,
                         "failed_chunks": [],
                         "market_type": sym_market,
                         "write_root": write_root,
+                        "verify": data_quality.to_json(before_verify),
                         "quality": {
                             "timeframe": timeframe_label,
                             "total_candles": 0,
@@ -1506,12 +1603,13 @@ def run_fetch_job(
                     output_root=write_root,
                     update_existing=updating or update_existing,
                     log=_log,
-                    history_warmed=history_warmed,
+                    history_warmed=False,
                     api_lock=api_lock,
                     disk_symbol=disk_symbol,
                     live_tail=live_tail,
+                    should_stop=stop,
+                    validate_source=validate_source,
                 )
-                history_warmed = True
                 result["market_type"] = sym_market
                 result["write_root"] = write_root
                 all_results.append((symbol, timeframe_label, result))
@@ -1519,7 +1617,9 @@ def run_fetch_job(
                     f"  -> {symbol} [{timeframe_label}] ({sym_market}): "
                     f"{result['total_saved']} candle(s) written"
                 )
-                if result["total_saved"] == 0 and not result["failed_chunks"]:
+                if (updating and result["total_saved"] == 0 and not result["failed_chunks"]
+                        and not result.get("unavailable_chunks") and not result.get("cancelled")
+                        and before_verify.get("complete")):
                     up_to_date_count += 1
 
                 # Check the files as the backtest will read them, not just what came down.
@@ -1537,6 +1637,13 @@ def run_fetch_job(
                     "last_bar": result["verify"]["last"],
                     "ok": verify["ok"],
                     "unexpected_gaps": verify["gaps_unexpected"],
+                    "complete": verify.get("complete", False),
+                    "requested_start": default_start.isoformat(),
+                    "requested_end": end.isoformat(),
+                    "failed_chunks": result.get("failed_chunks", []),
+                    "unavailable_chunks": result.get("unavailable_chunks", []),
+                    "preserved_chunks": result.get("preserved_chunks", []),
+                    "cancelled": result.get("cancelled", False),
                 }
             if stamp_tfs:
                 write_source_stamp(symbol_dir, source, mt5_symbol, stamp_tfs, account_name=account_name)
@@ -1582,6 +1689,10 @@ def run_fetch_job(
         "verify_problems": verify_problems,
         "source": source,
         "results": all_results,
+        "cancelled": bool(stop()) or any(r.get("cancelled") for _, _, r in all_results),
+        "failed_chunks": sum(len(r.get("failed_chunks", [])) for _, _, r in all_results),
+        "unavailable_chunks": sum(len(r.get("unavailable_chunks", [])) for _, _, r in all_results),
+        "preserved_chunks": sum(len(r.get("preserved_chunks", [])) for _, _, r in all_results),
     }
 
 

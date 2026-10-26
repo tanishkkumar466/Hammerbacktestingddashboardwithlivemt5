@@ -97,3 +97,18 @@ def test_api_pipeline_documents_real_bridge():
 
     assert "order_send" in (rt.__doc__ or "")
     assert "LiveTradingEngine" in (rt.__doc__ or "")
+
+
+def test_new_pattern_presets_load_independent_break_even_and_existing_trailing(tmp_path):
+    for pattern in ('Engulfing','Marubozu'):
+        payload={'pattern':pattern,'fields':{'trailing_stop_enabled':True,'trailing_break_even_rr':'2',
+                 'trailing_lock_rr':'.25','trailing_distance_rr':'.5',
+                 'break_even_stop_enabled':True,'break_even_trigger_rr':'1.25'}}
+        (tmp_path/'stop-options.json').write_text(json.dumps(payload))
+        acc=ApiAccount.new('Offline Demo');acc.login='123';acc.server='Offline-Demo';acc.password='dummy'
+        binding=StrategyBinding.new(acc.id,'stop-options.json','3m',volume='.01')
+        start=build_api_trade_start(acc,binding,presets_dir=str(tmp_path))
+        cfg=start.live_config
+        assert start.pattern_label==pattern and cfg.dry_run
+        assert (cfg.trailing_stop_enabled,cfg.trailing_break_even_rr,cfg.trailing_lock_rr,cfg.trailing_distance_rr)==(True,2,.25,.5)
+        assert cfg.break_even_stop_enabled and cfg.break_even_trigger_rr==1.25

@@ -247,12 +247,210 @@ class TradeExplanation:
         return "".join(parts)
 
 
+def pattern_context_lookback(config: Any, pattern_type: str, is_buy: bool) -> int:
+    """Number of actual context candles for the inspected trade's side."""
+    from strategy import hammer_context_logic as hc
+    if config is None:
+        return 0
+    side = "buy" if is_buy else "sell"
+    if pattern_type == "engulfing":
+        enabled = getattr(config, f"require_{side}_context", False)
+        count = getattr(config, f"{side}_lookback_candles", 0)
+    elif pattern_type == "marubozu":
+        enabled = getattr(config, "require_buy_downtrend_context" if is_buy else "require_sell_uptrend_context", False)
+        count = getattr(config, f"{side}_lookback_candles", 0)
+    elif hc.is_context_pattern_type(pattern_type):
+        enabled, count = True, getattr(config, "lookback_candles", 0)
+    else:
+        return 0
+    return max(0, int(count or 0)) if enabled else 0
+
+
+def _side_context(rows, signal_idx, lookback, is_buy, config, pattern_type):
+    """Context rows for Engulfing and Marubozu, with the engine's exact boundary."""
+    if lookback <= 0 or signal_idx is None or not 0 <= signal_idx < len(rows):
+        return "", []
+    side = "buy" if is_buy else "sell"
+    anchor_idx = signal_idx - 1 if pattern_type == "engulfing" else signal_idx
+    if anchor_idx < 0:
+        return "C1 is missing from the loaded data", []
+    signal = rows[anchor_idx]
+    reference = "Prior close trend" if pattern_type == "engulfing" else getattr(config, f"{side}_context_reference", "Prior close trend")
+    comparison = getattr(config, f"{side}_context_comparison", "At or above" if is_buy else "At or below")
+    level = {"C1 body midpoint": (float(signal["open"])+float(signal["close"]))/2,
+             "C1 high": float(signal["high"]), "C1 low": float(signal["low"])}.get(reference)
+    trend = reference == "Prior close trend"
+    rule = (f"{'BUY: lower' if is_buy else 'SELL: higher'} prior closes, strictly before C1"
+            if trend else f"Every prior close {comparison.lower()} {reference} {_px(level)}, before C1")
+    out = []
+    for j in range(max(0, anchor_idx-lookback), anchor_idx):
+        r = rows[j]; close = float(r["close"]); previous = out[-1]["close"] if out else None
+        step = close - previous if previous is not None else None
+        ok = ((step < 0 if is_buy else step > 0) if step is not None else True) if trend else (
+            close >= level if comparison == "At or above" else close <= level)
+        out.append(dict(index=j, offset=j-anchor_idx, time=_ts(r["datetime"]),
+                        open=float(r["open"]), high=float(r["high"]), low=float(r["low"]), close=close,
+                        colour="green" if close>float(r["open"]) else "red" if close<float(r["open"]) else "doji",
+                        ok=ok, allowed=False, level=level, price=close, source="close", custom=False,
+                        kind="trend" if trend else "level", anchor_index=anchor_idx,
+                        step=step if trend else None, step_ok=ok,
+                        note=("first prior close (no preceding step)" if trend and step is None else
+                              (f"step {step:+g}" if trend else f"close {_px(close)} vs {_px(level)}"))))
+    return rule, out
+
+
+def trailing_inspection(trade, rows, config):
+    """Reconstruct the bar-close stop path for display using the saved RR rules."""
+    if config is None or not (getattr(config, "trailing_stop_enabled", False) or getattr(config, "break_even_stop_enabled", False)):
+        return None
+    from strategy import logic
+    from backtest import resolve_rr_trailing_exit
+    entry, stop, target = (_f(trade.get(k)) for k in ("entry_price", "stop_loss", "target"))
+    if None in (entry, stop, target) or not rows:
+        return None
+    is_buy = str(trade.get("direction")).upper() == "BUY"
+    entry_idx = _index_at_or_after([r["datetime"] for r in rows], _dt(trade.get("entry_time")))
+    if entry_idx is None:
+        return None
+    at_close = str(trade.get("entry_order_type") or "MARKET") == "MARKET" and str(trade.get("entry_rule")) == "NEXT_CANDLE_CLOSE"
+    start = entry_idx + int(at_close)
+    bars = rows[start:start+int(getattr(config, "max_forward_candles", 5000))]
+    risk = abs(entry-stop)
+    direction = logic.TradeDirection.BUY if is_buy else logic.TradeDirection.SELL
+    trace=[]
+    results = resolve_rr_trailing_exit(direction, stop, target, entry, risk,
+                [r["high"] for r in bars], [r["low"] for r in bars], [r["datetime"] for r in bars], config,
+                open_prices=[r["open"] for r in bars],
+                skip_first_open_check=_b(trade.get("filled_mid_bar")), trace=trace)
+    if results is None:
+        return None
+    sign = 1 if is_buy else -1
+    trailing_on=bool(getattr(config,"trailing_stop_enabled",False))
+    be_on=bool(getattr(config,"break_even_stop_enabled",False))
+    trigger = entry+sign*risk*max(0.0,float(config.trailing_break_even_rr)) if trailing_on else None
+    be_trigger = entry+sign*risk*max(0.0,float(getattr(config,"break_even_trigger_rr",1))) if be_on else None
+    lock = entry+sign*risk*float(config.trailing_lock_rr) if trailing_on else entry
+    distance = risk*max(0.0,float(config.trailing_distance_rr)) if trailing_on else 0
+    mode="RR trailing + break-even" if trailing_on and be_on else "RR trailing" if trailing_on else "Break-even"
+    return dict(trace=trace,result=next(iter(results.values())),trigger=trigger,lock=lock,distance=distance,
+                break_even_trigger=be_trigger,mode=mode)
+
+
+def _pattern_sections(rows, signal_idx, config, pattern_type, trade):
+    """Replay detection with saved parameters and expose the complete saved rule set."""
+    from dataclasses import asdict, is_dataclass
+    from enum import Enum
+    from strategy import logic, doji_logic, engulfing, marubozu_candle, hammer_context_logic as hc
+    side = "BUY" if str(trade.get("direction")).upper() == "BUY" else "SELL"
+    sections, checks = [], []
+    detail = [("Pattern", pattern_type.replace("_", " ").title()), ("Settings row", side)]
+    if signal_idx is None or config is None:
+        detail.append(("Detection replay", "Unavailable: saved configuration or signal candle is missing"))
+        return [("Pattern rules", detail)], []
+    def candle(j):
+        r=rows[j]
+        return logic.Candle(r["datetime"], float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]))
+    c = candle(signal_idx)
+    detail += [("Body size (price units)", _px(c.body)), ("Body midpoint", _px((c.open+c.close)/2)),
+               ("Upper / lower wick (price units)", f"{_px(c.upper_wick)} / {_px(c.lower_wick)}")]
+    if pattern_type == "engulfing" and signal_idx > 0:
+        c1 = candle(signal_idx-1)
+        detail += [("C1 time", _ts(c1.timestamp)),
+                   ("C1 OHLC", " / ".join(_px(v) for v in (c1.open,c1.high,c1.low,c1.close))),
+                   ("C1 / C2 body", f"{_px(c1.body)} / {_px(c.body)}"),
+                   ("Body ratio C2 / C1", f"{c.body/c1.body:.4g}" if c1.body else "undefined (C1 has zero body)"),
+                   ("Stop anchor (before buffer)", _px(min(c1.low,c.low) if side=="BUY" else max(c1.high,c.high)))]
+    else:
+        detail.append(("Stop anchor (before buffer)", _px(c.low if side=="BUY" else c.high)))
+    if pattern_type == "marubozu":
+        prefix=side.lower()
+        minimum=float(getattr(config,f"{prefix}_min_body")); maximum=float(getattr(config,f"{prefix}_max_body"))
+        detail.append(("Body size check", f"{_px(c.body)} ≥ {_px(minimum)}; " +
+                       (f"≤ {_px(maximum)}" if maximum else "no maximum") +
+                       (" → PASS" if c.body>=minimum and (not maximum or c.body<=maximum) else " → FAIL")))
+        for name, amount in (("upper",c.upper_wick),("lower",c.lower_wick)):
+            actual=100*amount/c.range_ if c.range_ else 0
+            cap=float(getattr(config,f"{prefix}_max_{name}_wick_pct"))
+            detail.append((f"{name.title()} wick check",f"{actual:.3f}% ≤ {cap:g}% → {'PASS' if actual<=cap else 'FAIL'}"))
+    elif pattern_type == "engulfing" and signal_idx > 0:
+        c1=candle(signal_idx-1)
+        detail.append(("C2 body > C1 body", f"{_px(c.body)} > {_px(c1.body)} → {'PASS' if c.body>c1.body else 'FAIL'}"))
+        minimum = float(getattr(config, f"{side.lower()}_min_c2_body", 0) or 0)
+        body = logic.clean_price(c.body)
+        detail.append(("C2 body minimum", "off (no minimum)" if not minimum else
+                       f"{_px(body)} ≥ {_px(minimum)} → {'PASS' if body >= minimum else 'FAIL'}"))
+        cap=float(getattr(config,f"{side.lower()}_max_c2_body") or 0)
+        detail.append(("C2 body cap", "off (no maximum)" if not cap else
+                       f"{_px(c.body)} ≤ {_px(cap)} → {'PASS' if c.body<=cap else 'FAIL'}"))
+    elif pattern_type == "doji":
+        detail.append(("Detection rules", doji_logic.describe_doji_detection(config)))
+        detail.append(("Direction mode", str(getattr(config.doji_direction_mode,"value",config.doji_direction_mode))))
+    elif pattern_type == "hammer":
+        detail.append(("Measured shape vs bounds",logic.describe_hammer_probe(c,config)))
+        detail.append(("Colour / direction mapping",logic.describe_hammer_direction_matrix(config)))
+    elif hc.is_context_pattern_type(pattern_type):
+        detail.append(("Detection rules",hc.describe_hammer_context_rules(config)))
+    lookback=pattern_context_lookback(config,pattern_type,side=="BUY")
+    detail.append(("Context", f"{lookback} candles before {'C1' if pattern_type=='engulfing' else 'signal'}" if lookback else "off / not used by this pattern"))
+    engines = {"hammer":logic, "doji":doji_logic, "engulfing":engulfing, "marubozu":marubozu_candle}
+    if hc.is_context_pattern_type(pattern_type):
+        from strategy import hammer_with_candles_35_logic as hc35
+        engine = hc35 if pattern_type == hc.PATTERN_TYPE_35 else hc
+    else:
+        engine=engines.get(pattern_type)
+    if engine is not None and signal_idx+1<len(rows):
+        try:
+            from candle_resample import logic_label_for_folder
+            tf=logic_label_for_folder(str(trade.get("timeframe") or "1hour"))
+            first=max(0,signal_idx-lookback-2)
+            signals=engine.run_strategy([candle(j) for j in range(first,signal_idx+2)], tf, config)
+            matches=[x for x in signals if x.hammer_candle.timestamp==c.timestamp and x.direction.value==side]
+            ok=bool(matches)
+            checks.append((ok, f"{pattern_type.replace('_',' ').title()} detection reproduces {side} on the recorded signal candle"))
+            detail.append(("Detection replay", "PASS" if ok else "FAIL — recorded candles do not match saved pattern rules"))
+            if matches and matches[0].ignored:
+                detail.append(("Engine eligibility", matches[0].ignore_reason or "Rejected by risk settings"))
+        except Exception as err:
+            detail.append(("Detection replay", f"Unavailable: {err}"))
+    else:
+        detail.append(("Detection replay", "Unavailable: next completed candle or pattern engine missing"))
+    try:
+        from live_history import side_params
+        probe=SimpleNamespace(direction=logic.TradeDirection.BUY if side=="BUY" else logic.TradeDirection.SELL,
+                              pattern_variant=trade.get("pattern_variant") or "CLASSIC")
+        params=side_params(config,pattern_type,probe)
+        if params is not None:
+            detail += [("Entry rule / offset", f"{params.entry_rule.value} / {params.entry_offset:+g} price units"),
+                       ("Stop mode", params.sl_mode.value), ("Buffer mode", params.buffer_mode.value),
+                       ("Buffer % / flat", f"{params.sl_buffer_pct:g}% / {params.sl_buffer_flat:g} price units"),
+                       ("Fixed stop distance", _px(params.sl_fixed_distance))]
+    except (AttributeError, TypeError, ValueError) as err:
+        detail.append(("Entry / stop settings", f"Unavailable: {err}"))
+    sections.append(("Pattern rules",detail))
+    def flatten(value, prefix=""):
+        out=[]
+        for key, val in value.items():
+            if key=="timeframe_settings":
+                continue
+            name=f"{prefix}{key.replace('_',' ')}"
+            if isinstance(val,dict):
+                out.extend(flatten(val, name+" / "))
+            else:
+                out.append((name, str(val.value if isinstance(val,Enum) else val)))
+        return out
+    settings=asdict(config) if is_dataclass(config) else vars(config)
+    sections.append(("Saved pattern parameters",flatten(settings)))
+    return sections,checks
+
+
 def context_candles(rows: Sequence[dict], signal_idx: Optional[int], lookback: int,
-                    is_buy: bool, config: Any = None) -> Tuple[str, List[Dict[str, Any]]]:
+                    is_buy: bool, config: Any = None, pattern_type: str = "") -> Tuple[str, List[Dict[str, Any]]]:
     """The `lookback` candles before the signal (oldest first) and the Context rule they were
     checked with. Standard: BUY close ≥ signal low, SELL close ≤ signal high. With a Custom-mode
     config, the same hammer_context_custom.evaluate() the engine used decides each candle.
     rows: dicts with datetime/open/high/low/close; 'index' in the result indexes rows."""
+    if pattern_type in ("engulfing", "marubozu"):
+        return _side_context(rows, signal_idx, lookback, is_buy, config, pattern_type)
     if lookback <= 0 or signal_idx is None or not 0 <= signal_idx < len(rows):
         return "", []
     level = float(rows[signal_idx]["low"] if is_buy else rows[signal_idx]["high"])
@@ -306,11 +504,16 @@ def _context_eval(rows: Sequence[dict], signal_idx: int, lookback: int, is_buy: 
 
 
 def context_check(rows: Sequence[dict], signal_idx: Optional[int], lookback: int, is_buy: bool,
-                  config: Any = None) -> Tuple[Optional[bool], List[Tuple[str, str]]]:
+                  config: Any = None, pattern_type: str = "") -> Tuple[Optional[bool], List[Tuple[str, str]]]:
     """Each Context check with its numbers, and whether the rule passes on these candles.
     (None, []) when there is no context to check."""
     if lookback <= 0 or signal_idx is None or not 0 <= signal_idx < len(rows):
         return None, []
+    if pattern_type in ("engulfing", "marubozu"):
+        rule, ctx = _side_context(rows, signal_idx, lookback, is_buy, config, pattern_type)
+        ok = len(ctx) == lookback and all(c["ok"] for c in ctx)
+        return ok, [("Rule", rule), ("Candles available", f"{len(ctx)} of {lookback}, before C1"),
+                    ("Result", "PASS" if ok else "FAIL — missing candles or a context rule failed")]
     is_custom, r, ev = _context_eval(rows, signal_idx, lookback, is_buy, config)
     side, word = ("BUY", "low") if is_buy else ("SELL", "high")
     src, n, level = r.source, ev["lookback"], ev["level"]
@@ -421,6 +624,9 @@ def explain_trade(
     slippage_usd: float = 0.0,
     context_lookback: int = 0,
     context_config: Any = None,
+    pattern_type: str = "",
+    backtest_config: Any = None,
+    usd_per_price_unit: float = 1.0,
 ) -> TradeExplanation:
     """
     trade: one ledger row (dict). candles: Polars frame (datetime/open/high/low/close)
@@ -458,13 +664,16 @@ def explain_trade(
     live_idx = None if entry_idx is None else entry_idx + (1 if entry_at_close else 0)
     limit_mid_fill = mid_bar and order in ("LIMIT", "PULLBACK_LIMIT")
     stop_mid_fill = mid_bar and order == "STOP"
+    trailing = trailing_inspection(trade, rows, backtest_config)
+    trailing_stops = {r["time"]: r["stop"] for r in trailing["trace"]} if trailing else {}
 
     def touches(bar) -> Tuple[bool, bool, bool, bool]:
         if sl is None or tp is None:
             return False, False, False, False
-        hit_sl = bar["low"] <= sl if is_buy else bar["high"] >= sl
+        active_sl = trailing_stops.get(bar["datetime"], sl)
+        hit_sl = bar["low"] <= active_sl if is_buy else bar["high"] >= active_sl
         hit_tp = bar["high"] >= tp if is_buy else bar["low"] <= tp
-        open_sl = bar["open"] <= sl if is_buy else bar["open"] >= sl
+        open_sl = bar["open"] <= active_sl if is_buy else bar["open"] >= active_sl
         open_tp = bar["open"] >= tp if is_buy else bar["open"] <= tp
         return hit_sl, hit_tp, open_sl, open_tp
 
@@ -476,7 +685,7 @@ def explain_trade(
     sc = _f(trade.get("signal_close")) if trade.get("signal_close") is not None else (sig_bar or {}).get("close")
     signal_rows: List[Tuple[str, str]] = [
         ("Signal candle", _ts(signal_t or (sig_bar or {}).get("datetime"))),
-        ("Hammer colour", str(trade.get("hammer_color") or "—")),
+        ("Signal colour", str(trade.get("hammer_color") or "—")),
         ("Pattern variant", str(trade.get("pattern_variant") or "—")),
     ]
     if None not in (so, sh, slo, sc):
@@ -489,8 +698,12 @@ def explain_trade(
             signal_rows.append(("Range", _px(rng)))
             signal_rows.append(("Body / upper wick / lower wick", f"{body:.1f}% / {upper:.1f}% / {lower:.1f}%"))
     ex.sections.append(("Signal", signal_rows))
-    ex.context_rule, ex.context = context_candles(rows, signal_idx, context_lookback, is_buy, context_config)
-    context_ok, ex.context_check = context_check(rows, signal_idx, context_lookback, is_buy, context_config)
+    if pattern_type:
+        context_lookback = pattern_context_lookback(context_config, pattern_type, is_buy)
+    ex.context_rule, ex.context = context_candles(rows, signal_idx, context_lookback, is_buy, context_config, pattern_type)
+    context_ok, ex.context_check = context_check(rows, signal_idx, context_lookback, is_buy, context_config, pattern_type)
+    pattern_sections, pattern_checks = _pattern_sections(rows, signal_idx, context_config, pattern_type, trade) if pattern_type else ([], [])
+    ex.sections.extend(pattern_sections)
 
     entry_rows: List[Tuple[str, str]] = [
         ("Entry rule", rule or "—"),
@@ -533,7 +746,27 @@ def explain_trade(
     if min_sl:
         risk_rows.append(("Min SL for timeframe", _px(min_sl)))
     risk_rows += [("Position size", _px(size)), ("Risk $", _usd(risk_usd))]
+    if trailing:
+        risk_rows += [("Stop management", trailing["mode"] + " — updates apply to the following bar"),
+                      ("Trailing activation price", _px(trailing["trigger"])),
+                      ("Break-even activation price", _px(trailing["break_even_trigger"])),
+                      ("Locked stop price", _px(trailing["lock"])),
+                      ("Trailing distance", _px(trailing["distance"]))]
+    else:
+        risk_rows.append(("RR trailing", "off" if backtest_config is not None else "saved execution settings unavailable"))
     ex.sections.append(("Risk & target", risk_rows))
+    if backtest_config is not None:
+        execution_names=("symbol", "market", "position_sizing_mode", "position_size", "risk_pct_of_equity",
+                         "fixed_risk_usd", "starting_capital", "usd_per_price_unit", "commission_per_trade",
+                         "slippage_usd", "spread_price_units", "allow_overlapping_trades", "sessions_enabled",
+                         "max_forward_candles", "trailing_stop_enabled", "trailing_break_even_rr",
+                         "trailing_lock_rr", "trailing_distance_rr", "break_even_stop_enabled", "break_even_trigger_rr")
+        execution=[]
+        for name in execution_names:
+            if hasattr(backtest_config,name):
+                value=getattr(backtest_config,name)
+                execution.append((name.replace("_"," "),str(getattr(value,"value",value))))
+        ex.sections.append(("Saved execution parameters",execution))
 
     r_mult = pnl / risk_usd if pnl is not None and risk_usd else None
     exit_rows: List[Tuple[str, str]] = [
@@ -572,6 +805,11 @@ def explain_trade(
         limit_mid_fill, stop_mid_fill, entry_at_close, ledger_rows, sl, tp,
     )
 
+    if trailing and outcome in ("WIN", "LOSS", "STILL_OPEN"):
+        result_out, result_px, result_time, _ = trailing["result"]
+        ex.verdict = (f"{trailing['mode']} stop: recorded {outcome}. Saved-rule replay produces {result_out.value} "
+                      f"at {_px(result_px)} on {_ts(result_time)}. The current stop is checked before "
+                      "each bar can improve it for the following bar; a stop exit can lock in a profit or break even.")
     # ------------------------------------------------------------ candle path
     if entry_idx is not None:
         first = signal_idx if signal_idx is not None and signal_idx < entry_idx else entry_idx
@@ -589,6 +827,8 @@ def explain_trade(
             bar = rows[k]
             hit_sl, hit_tp, open_sl, open_tp = touches(bar)
             notes = []
+            if times[k] in trailing_stops:
+                notes.append(f"active SL {_px(trailing_stops[times[k]])}")
             bg = None
             if k == signal_idx and k < entry_idx:
                 notes.append("signal candle (not traded)")
@@ -633,10 +873,20 @@ def explain_trade(
     ex.checks = _checks(
         trade, rows, entry_idx, exit_idx, live_idx, touches, is_buy, outcome, entry, sl, tp,
         signal_entry, rr, exit_px, size, pnl, risk, max_sl, commission_per_trade, slippage_usd,
-        limit_mid_fill, stop_mid_fill, min_sl,
+        limit_mid_fill, stop_mid_fill, min_sl, usd_per_price_unit,
     )
+    if trailing and outcome in ("WIN", "LOSS", "STILL_OPEN"):
+        prefixes=("WIN exits at", "LOSS exits at", "Gap loss exits at", "Exit candle")
+        ex.checks=[(ok,msg) for ok,msg in ex.checks if not msg.startswith(prefixes)]
+        replay_out, replay_px, replay_time, _ = trailing["result"]
+        ok = replay_out.value == outcome
+        if outcome != "STILL_OPEN":
+            ok = ok and _close(replay_px,exit_px) and _dt(replay_time)==exit_t
+        ex.checks.append((ok,f"{trailing['mode']} replay matches the recorded outcome, exit price and exit time"))
+    ex.checks[0:0] = pattern_checks
     if context_ok is not None:
-        mode = "Custom" if context_config is not None and hc_custom.is_custom(context_config) else "Standard"
+        mode = (pattern_type if pattern_type in ("engulfing", "marubozu") else
+                "Custom" if context_config is not None and hc_custom.is_custom(context_config) else "Standard")
         ex.checks.insert(0, (context_ok, f"Context rule ({mode}, {context_lookback} candles) passes on the "
                                          f"candles before the signal — required for any trade in the ledger"))
     return ex
@@ -724,7 +974,7 @@ def _verdict(trade, rows, entry_idx, exit_idx, live_idx, touches, is_buy, model,
 
 def _checks(trade, rows, entry_idx, exit_idx, live_idx, touches, is_buy, outcome, entry, sl, tp,
             signal_entry, rr, exit_px, size, pnl, risk, max_sl, commission, slippage,
-            limit_mid_fill, stop_mid_fill, min_sl=None) -> List[Tuple[bool, str]]:
+            limit_mid_fill, stop_mid_fill, min_sl=None, usd_per_price_unit=1.0) -> List[Tuple[bool, str]]:
     out: List[Tuple[bool, str]] = []
     ledger_risk = _f(trade.get("risk_price_distance"))
     if risk is not None:
@@ -775,10 +1025,11 @@ def _checks(trade, rows, entry_idx, exit_idx, live_idx, touches, is_buy, outcome
         if None not in (size, pnl, entry):
             e_adj = entry + slippage if is_buy else entry - slippage
             x_adj = exit_px - slippage if is_buy else exit_px + slippage
-            want = ((x_adj - e_adj) if is_buy else (e_adj - x_adj)) * size - commission
+            want = ((x_adj - e_adj) if is_buy else (e_adj - x_adj)) * size * usd_per_price_unit - commission
             move = f"({_px(exit_px)} − {_px(entry)})" if is_buy else f"({_px(entry)} − {_px(exit_px)})"
             out.append((abs(want - pnl) <= 0.01 + 1e-9 * abs(want),
                         f"P&L = {move} × {_px(size)}"
+                        + (f" × {_px(usd_per_price_unit)} USD per price unit" if usd_per_price_unit != 1 else "")
                         + (" − costs" if commission or slippage else "")
                         + f" = {_usd(want)} (ledger {_usd(pnl)})"))
     return out

@@ -86,14 +86,26 @@ def side_params(strategy_config, pattern_type: str, sig) -> Optional[SideParams]
     if strategy_config is None or sig is None:
         return None
     is_buy = sig.direction == logic.TradeDirection.BUY
+    cfg = strategy_config
     if hammer_context_logic.is_context_pattern_type(pattern_type):
         cfg = (
             strategy_config.to_buy_trade_config() if is_buy
             else strategy_config.to_sell_trade_config()
         )
         inverted = not is_buy
-    elif pattern_type in ("doji", "bullish_engulfing", "bearish_engulfing"):
-        cfg = strategy_config
+    elif pattern_type == "engulfing":
+        # Engulfing has no configurable single-candle stop row: its stop is
+        # always C1/C2's shared wick extreme.
+        return SideParams(
+            entry_rule=logic.coerce_entry_rule(cfg.buy_entry_rule if is_buy else cfg.sell_entry_rule),
+            entry_offset=_f(cfg.buy_entry_offset if is_buy else cfg.sell_entry_offset),
+            sl_mode=logic.StopLossMode.CANDLE_EXTREME,
+            buffer_mode=logic.coerce_buffer_mode(cfg.buy_buffer_mode if is_buy else cfg.sell_buffer_mode),
+            sl_buffer_pct=_f(cfg.buy_sl_buffer_pct if is_buy else cfg.sell_sl_buffer_pct),
+            sl_buffer_flat=_f(cfg.buy_sl_buffer_flat if is_buy else cfg.sell_sl_buffer_flat),
+            sl_fixed_distance=0.0,
+        )
+    elif pattern_type == "doji":
         inverted = False
     else:
         cfg = strategy_config
@@ -137,7 +149,9 @@ def configured_entry_offsets(strategy_config, pattern_type: str) -> List[Tuple[s
     buy, sell = logic.TradeDirection.BUY, logic.TradeDirection.SELL
     if hammer_context_logic.is_context_pattern_type(pattern_type):
         probes = [("BUY row", buy, ""), ("SELL row", sell, "")]
-    elif pattern_type in ("doji", "bullish_engulfing", "bearish_engulfing"):
+    elif pattern_type == "engulfing":
+        probes = [("BUY row", buy, ""), ("SELL row", sell, "")]
+    elif pattern_type == "doji":
         probes = [("Entry", buy, "")]
     else:
         probes = [("Classic", buy, "CLASSIC"), ("Inverted", buy, "INVERTED")]
@@ -270,7 +284,15 @@ def signal_breakdown(sig, strategy_config, pattern_type: str) -> Dict[str, Any]:
         ),
         sl_buffer_setting=buffer_setting_text(p),
     )
-    if p.sl_mode == logic.StopLossMode.FIXED_FROM_ENTRY:
+    if pattern_type == "engulfing":
+        c1 = getattr(sig, "pattern_candle_1", None)
+        if c1 is not None and hasattr(c1, "low"):
+            anchor = min(float(c1.low), float(c.low)) if is_buy else max(float(c1.high), float(c.high))
+            label = "C1/C2 lower low" if is_buy else "C1/C2 higher high"
+        else:
+            # Preserve the stored stop when an older journal has no C1 details.
+            anchor, label = sl, "stored C1/C2 wick extreme"
+    elif p.sl_mode == logic.StopLossMode.FIXED_FROM_ENTRY:
         anchor, label = signal_entry, "signal entry"
     else:
         anchor = float(c.low) if is_buy else float(c.high)

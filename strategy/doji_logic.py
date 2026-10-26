@@ -57,52 +57,6 @@ class DojiDirectionMode(Enum):
     NEXT_CANDLE_COLOR = "NEXT_CANDLE_COLOR"
 
 
-@dataclass
-class BullishEngulfingConfig:
-    """Rules for a bullish engulfing reversal and its preceding-candle context."""
-    min_body_ratio: float = 1.0
-    require_full_body_engulf: bool = True
-    lookback_candles: int = 2
-    require_downtrend_context: bool = True
-    entry_rule: logic.EntryRule = logic.EntryRule.NEXT_CANDLE_OPEN
-    entry_offset: float = 0.0
-    sl_mode: logic.StopLossMode = logic.StopLossMode.CANDLE_EXTREME
-    sl_fixed_distance: float = 5.0
-    buffer_mode: logic.BufferMode = logic.BufferMode.PERCENT_OF_RANGE
-    sl_buffer_pct: float = 5.0
-    sl_buffer_flat: float = 0.0
-    actual_buffer: bool = False
-    timeframe_settings: Dict[str, logic.TimeframeSetting] = field(
-        default_factory=lambda: dict(logic.DEFAULT_TIMEFRAME_SETTINGS)
-    )
-    enable_risk_limit: bool = True
-    reject_zero_or_negative_risk: bool = True
-    min_range: float = 1e-9
-
-
-@dataclass
-class BearishEngulfingConfig:
-    """Rules for a bearish engulfing reversal and its preceding-candle context."""
-    min_body_ratio: float = 1.0
-    require_full_body_engulf: bool = True
-    lookback_candles: int = 2
-    require_uptrend_context: bool = True
-    entry_rule: logic.EntryRule = logic.EntryRule.NEXT_CANDLE_OPEN
-    entry_offset: float = 0.0
-    sl_mode: logic.StopLossMode = logic.StopLossMode.CANDLE_EXTREME
-    sl_fixed_distance: float = 5.0
-    buffer_mode: logic.BufferMode = logic.BufferMode.PERCENT_OF_RANGE
-    sl_buffer_pct: float = 5.0
-    sl_buffer_flat: float = 0.0
-    actual_buffer: bool = False
-    timeframe_settings: Dict[str, logic.TimeframeSetting] = field(
-        default_factory=lambda: dict(logic.DEFAULT_TIMEFRAME_SETTINGS)
-    )
-    enable_risk_limit: bool = True
-    reject_zero_or_negative_risk: bool = True
-    min_range: float = 1e-9
-
-
 # ============================================================================
 # SECTION 2: DOJI SHAPE CONFIG
 # ============================================================================
@@ -558,10 +512,6 @@ def run_strategy(
     config: Optional[DojiStrategyConfig] = None,
 ) -> List[logic.TradeSignal]:
     """Runs doji detection + signal building over a candle sequence."""
-    if isinstance(config, BullishEngulfingConfig):
-        return run_bullish_engulfing_strategy(candles, timeframe, config)
-    if isinstance(config, BearishEngulfingConfig):
-        return run_bearish_engulfing_strategy(candles, timeframe, config)
     if config is None:
         config = DojiStrategyConfig()
 
@@ -584,144 +534,6 @@ def run_strategy(
 
     return signals
 
-
-def describe_bullish_engulfing(config: BullishEngulfingConfig) -> str:
-    context = (
-        f"downtrend context: {config.lookback_candles} prior closes"
-        if config.require_downtrend_context and config.lookback_candles else "prior context off"
-    )
-    return f"Bullish engulfing · body ratio ≥ {config.min_body_ratio:g} · {context}"
-
-
-def _downtrend_context(candles: List[logic.Candle], previous_index: int,
-                       config: BullishEngulfingConfig) -> bool:
-    count = max(0, int(config.lookback_candles))
-    if not config.require_downtrend_context or count == 0:
-        return True
-    start = previous_index - count
-    if start < 0:
-        return False
-    # The N bars leading into the red candle must make lower closes.
-    return all(candles[i].close < candles[i - 1].close for i in range(start + 1, previous_index + 1))
-
-
-def is_bullish_engulfing(previous: logic.Candle, current: logic.Candle,
-                         config: BullishEngulfingConfig) -> bool:
-    if not (previous.is_red and current.is_green):
-        return False
-    if previous.body <= config.min_range or current.body <= config.min_range:
-        return False
-    if current.body / previous.body < float(config.min_body_ratio):
-        return False
-    if config.require_full_body_engulf:
-        return current.open <= previous.close and current.close >= previous.open
-    return current.close > previous.open
-
-
-def _build_bullish_engulfing_signal(signal_candle: logic.Candle, next_candle: logic.Candle,
-                                    timeframe: str, config: BullishEngulfingConfig) -> logic.TradeSignal:
-    direction = logic.TradeDirection.BUY
-    entry = logic.clean_price(calculate_entry_price(signal_candle, next_candle, config))
-    stop = logic.clean_price(calculate_stop_loss(signal_candle, direction, config, entry_price=entry))
-    risk = logic.clean_price(entry - stop)
-    setting = logic.resolve_timeframe_setting(config.timeframe_settings, timeframe)
-    tp_buffer = logic.tp_buffer_for(signal_candle, direction, stop, config)
-    ignored, reason = False, None
-    if config.reject_zero_or_negative_risk and risk <= 0:
-        ignored, reason = True, "Risk is zero or negative -- invalid setup (check entry vs SL)."
-    elif config.reject_zero_or_negative_risk and risk - tp_buffer <= 0:
-        ignored, reason = True, logic.ACTUAL_BUFFER_NO_TARGET_REASON
-    elif config.enable_risk_limit and risk > setting.max_sl_usd:
-        ignored, reason = True, f"Risk (${risk:.2f}) exceeds max allowed SL (${setting.max_sl_usd}) for timeframe '{timeframe}'."
-    if not ignored and config.enable_risk_limit:
-        min_reason = logic.below_min_sl_reason(risk, setting, timeframe)
-        if min_reason:
-            ignored, reason = True, min_reason
-    target = logic.clean_price(entry + (risk - tp_buffer) * setting.rr_multiple)
-    return logic.TradeSignal(direction, signal_candle, next_candle, entry, stop, risk,
-        setting.rr_multiple, target, timeframe, ignored=ignored, ignore_reason=reason,
-        pattern_variant="BULLISH_ENGULFING", entry_rule=logic.coerce_entry_rule(config.entry_rule).value,
-        tp_buffer=tp_buffer)
-
-
-def run_bullish_engulfing_strategy(candles: List[logic.Candle], timeframe: str,
-                                   config: Optional[BullishEngulfingConfig] = None) -> List[logic.TradeSignal]:
-    config = config or BullishEngulfingConfig()
-    signals: List[logic.TradeSignal] = []
-    for i in range(1, len(candles) - 1):
-        previous, current = candles[i - 1], candles[i]
-        if is_bullish_engulfing(previous, current, config) and _downtrend_context(candles, i - 1, config):
-            signals.append(_build_bullish_engulfing_signal(current, candles[i + 1], timeframe, config))
-    return signals
-
-
-def describe_bearish_engulfing(config: BearishEngulfingConfig) -> str:
-    context = (
-        f"uptrend context: {config.lookback_candles} prior closes"
-        if config.require_uptrend_context and config.lookback_candles else "prior context off"
-    )
-    return f"Bearish engulfing · body ratio ≥ {config.min_body_ratio:g} · {context}"
-
-
-def _uptrend_context(candles: List[logic.Candle], previous_index: int,
-                     config: BearishEngulfingConfig) -> bool:
-    count = max(0, int(config.lookback_candles))
-    if not config.require_uptrend_context or count == 0:
-        return True
-    start = previous_index - count
-    if start < 0:
-        return False
-    return all(candles[i].close > candles[i - 1].close for i in range(start + 1, previous_index + 1))
-
-
-def is_bearish_engulfing(previous: logic.Candle, current: logic.Candle,
-                         config: BearishEngulfingConfig) -> bool:
-    if not (previous.is_green and current.is_red):
-        return False
-    if previous.body <= config.min_range or current.body <= config.min_range:
-        return False
-    if current.body / previous.body < float(config.min_body_ratio):
-        return False
-    if config.require_full_body_engulf:
-        return current.open >= previous.close and current.close <= previous.open
-    return current.close < previous.open
-
-
-def _build_bearish_engulfing_signal(signal_candle: logic.Candle, next_candle: logic.Candle,
-                                    timeframe: str, config: BearishEngulfingConfig) -> logic.TradeSignal:
-    direction = logic.TradeDirection.SELL
-    entry = logic.clean_price(calculate_entry_price(signal_candle, next_candle, config))
-    stop = logic.clean_price(calculate_stop_loss(signal_candle, direction, config, entry_price=entry))
-    risk = logic.clean_price(stop - entry)
-    setting = logic.resolve_timeframe_setting(config.timeframe_settings, timeframe)
-    tp_buffer = logic.tp_buffer_for(signal_candle, direction, stop, config)
-    ignored, reason = False, None
-    if config.reject_zero_or_negative_risk and risk <= 0:
-        ignored, reason = True, "Risk is zero or negative -- invalid setup (check entry vs SL)."
-    elif config.reject_zero_or_negative_risk and risk - tp_buffer <= 0:
-        ignored, reason = True, logic.ACTUAL_BUFFER_NO_TARGET_REASON
-    elif config.enable_risk_limit and risk > setting.max_sl_usd:
-        ignored, reason = True, f"Risk (${risk:.2f}) exceeds max allowed SL (${setting.max_sl_usd}) for timeframe '{timeframe}'."
-    if not ignored and config.enable_risk_limit:
-        min_reason = logic.below_min_sl_reason(risk, setting, timeframe)
-        if min_reason:
-            ignored, reason = True, min_reason
-    target = logic.clean_price(entry - (risk - tp_buffer) * setting.rr_multiple)
-    return logic.TradeSignal(direction, signal_candle, next_candle, entry, stop, risk,
-        setting.rr_multiple, target, timeframe, ignored=ignored, ignore_reason=reason,
-        pattern_variant="BEARISH_ENGULFING", entry_rule=logic.coerce_entry_rule(config.entry_rule).value,
-        tp_buffer=tp_buffer)
-
-
-def run_bearish_engulfing_strategy(candles: List[logic.Candle], timeframe: str,
-                                   config: Optional[BearishEngulfingConfig] = None) -> List[logic.TradeSignal]:
-    config = config or BearishEngulfingConfig()
-    signals: List[logic.TradeSignal] = []
-    for i in range(1, len(candles) - 1):
-        previous, current = candles[i - 1], candles[i]
-        if is_bearish_engulfing(previous, current, config) and _uptrend_context(candles, i - 1, config):
-            signals.append(_build_bearish_engulfing_signal(current, candles[i + 1], timeframe, config))
-    return signals
 
 
 # ============================================================================

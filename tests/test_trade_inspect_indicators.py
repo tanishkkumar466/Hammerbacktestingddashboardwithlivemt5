@@ -108,3 +108,34 @@ def test_inspect_context_lookback_only_for_hammer_with_candles_patterns():
     for pattern_type in ("hammer", "doji"):
         dlg._cfg = SimpleNamespace(pattern_type=pattern_type, strategy_config=SimpleNamespace(lookback_candles=5))
         assert dlg._context_lookback() == 0
+
+
+def test_inspect_context_uses_the_trades_side_for_new_patterns():
+    from types import SimpleNamespace
+    from strategy.engulfing import EngulfingConfig
+    from strategy.marubozu_candle import MarubozuConfig
+    dlg = TradeInspectDialog.__new__(TradeInspectDialog)
+    for pattern_type, cfg in (("engulfing", EngulfingConfig(buy_lookback_candles=2, sell_lookback_candles=5)),
+                              ("marubozu", MarubozuConfig(buy_lookback_candles=3, sell_lookback_candles=7))):
+        dlg._cfg = SimpleNamespace(pattern_type=pattern_type, strategy_config=cfg)
+        assert dlg._context_lookback({"direction": "BUY"}) == cfg.buy_lookback_candles
+        assert dlg._context_lookback({"direction": "SELL"}) == cfg.sell_lookback_candles
+
+
+def test_inspector_macd_and_supertrend_use_the_actual_rules():
+    from indicators.config import IndicatorStackConfig
+    stack = IndicatorStackConfig()
+    stack.macd.enabled = True
+    stack.supertrend.enabled = True
+    dlg = TradeInspectDialog.__new__(TradeInspectDialog)
+    html = dlg._build_indicator_panel_html(
+        {"direction":"BUY"}, stack, close_sig=98, close_ent=101, signal_ts=None, entry_ts=None,
+        st_sig=99, st_ent=99, dir_sig=1, dir_ent=1,
+        macd_sig=(1., .5, .5), macd_ent=(.5, 1., -.5),
+        macd_checks={"Signal":(True,""),"Entry":(False,"MACD must be above the signal line")},
+        signal_gate=(False,"SuperTrend requires close above the line"),
+    )
+    assert "MACD" in html and "histogram" in html
+    assert "FAIL" in html and "PASS" in html
+    assert "Signal filter decision" in html
+    assert "Entry values are for comparison" in html

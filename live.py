@@ -23,6 +23,7 @@ import polars as pl
 import doji_logic
 import hammer_context_logic
 import logic
+from strategy import engulfing as engulfing_logic
 from strategy import hammer_with_candles_35_logic as hwc35_logic
 from strategy import hammer_with_candles_logic as hwc_logic
 from strategy import marubozu_candle as marubozu_logic
@@ -72,10 +73,8 @@ def summarize_strategy_params(strategy_config, timeframe_label: str, pattern_typ
     if pattern_type == "doji":
         parts.append(doji_logic.describe_doji_detection(strategy_config))
         parts.append(doji_logic.describe_doji_entry_exit(strategy_config))
-    elif pattern_type == "bullish_engulfing":
-        parts.append(doji_logic.describe_bullish_engulfing(strategy_config))
-    elif pattern_type == "bearish_engulfing":
-        parts.append(doji_logic.describe_bearish_engulfing(strategy_config))
+    elif pattern_type == "engulfing":
+        parts.append(engulfing_logic.describe_engulfing(strategy_config))
     elif pattern_type == "marubozu":
         parts.append(marubozu_logic.describe_marubozu(strategy_config))
     elif hammer_context_logic.is_context_pattern_type(pattern_type):
@@ -144,6 +143,8 @@ class LiveRunConfig:
     trailing_break_even_rr: float = 1.0
     trailing_lock_rr: float = 0.0
     trailing_distance_rr: float = 1.0
+    break_even_stop_enabled: bool = False
+    break_even_trigger_rr: float = 1.0
 
 
 def reanchor_sl_tp_to_fill(
@@ -191,6 +192,8 @@ def reanchor_sl_tp_to_fill(
 
 def validate_risk_config(cfg: LiveRunConfig, *, real_money: bool) -> Optional[str]:
     """Return error message if risk settings are insufficient for real orders."""
+    if cfg.break_even_stop_enabled and (not math.isfinite(cfg.break_even_trigger_rr) or cfg.break_even_trigger_rr < 0):
+        return "Break-even stop: trigger RR must be a finite number, zero or greater."
     if cfg.trailing_stop_enabled:
         if cfg.trailing_break_even_rr < 0:
             return "RR trailing stop: break-even trigger must be zero or greater."
@@ -637,8 +640,12 @@ def find_bar_signal_outcome(
         return None, None
 
     extended = closed + [forming]
-    if pattern_type in ("doji", "bullish_engulfing", "bearish_engulfing"):
+    if pattern_type == "doji":
         signals = doji_logic.run_strategy(
+            extended, timeframe=timeframe_logic_label, config=strategy_config,
+        )
+    elif pattern_type == "engulfing":
+        signals = engulfing_logic.run_strategy(
             extended, timeframe=timeframe_logic_label, config=strategy_config,
         )
     elif pattern_type == "marubozu":
@@ -683,7 +690,7 @@ def find_bar_signal_outcome(
         if sig.ignored:
             ignored_match = sig
             continue
-        if pattern_type not in ("doji", "bullish_engulfing", "bearish_engulfing", "marubozu") and not hammer_context_logic.is_context_pattern_type(pattern_type):
+        if pattern_type not in ("doji", "engulfing", "marubozu") and not hammer_context_logic.is_context_pattern_type(pattern_type):
             ok, vmsg = logic.verify_hammer_trade_signal(sig, strategy_config)
             if not ok:
                 sig = logic.TradeSignal(
@@ -814,6 +821,8 @@ class LiveTradingEngine:
             self._telegram = NotificationManager.from_snapshot(bots, log=log)
         else:
             self._telegram = telegram_notify.TelegramNotifier.from_live_config(live_config, log)
+        if live_config.break_even_stop_enabled:
+            self.log(f"[BE] Enabled: move SL to the actual fill price at {live_config.break_even_trigger_rr:g}R (before costs).")
         if live_config.trailing_stop_enabled:
             self.log(
                 "[TRAIL] Enabled: break-even at "
@@ -1638,6 +1647,33 @@ class LiveTradingEngine:
             self.log(f"[WARN] Exit check skipped: {e}")
             return
         open_tickets = {int(r["ticket"]) for r in open_rows if r.get("ticket")}
+        if cfg.break_even_stop_enabled:
+            for row in open_rows:
+                ticket = int(row.get("ticket") or 0)
+                snap = self._tracked_positions.get(ticket)
+                if not snap:
+                    continue
+                is_buy = str(row.get("direction") or snap.get("direction")) == "BUY"
+                entry = float(row.get("price_open") or snap.get("entry_price") or 0)
+                old_sl = float(row.get("sl") or snap.get("stop_loss") or 0)
+                current = float(row.get("price_current") or 0)
+                initial_sl = float(snap.setdefault("break_even_initial_sl", old_sl))
+                risk = entry - initial_sl if is_buy else initial_sl - entry
+                if entry <= 0 or initial_sl <= 0 or risk <= 0:
+                    continue
+                trigger = entry + (1 if is_buy else -1) * risk * cfg.break_even_trigger_rr
+                reached = current >= trigger and current > entry if is_buy else current <= trigger and current < entry
+                improves = entry > old_sl if is_buy else entry < old_sl
+                if not reached or not improves:
+                    continue
+                with self._broker_lock:
+                    ok, msg = self.broker.modify_position_stops(ticket, sym, entry, float(row.get("tp") or snap.get("target") or 0))
+                if ok:
+                    snap["stop_loss"] = entry
+                    row["sl"] = entry  # Following trailing check must never move this protection backwards.
+                    self.log(f"[BE] Position #{ticket}: SL → actual entry {entry:g} at {cfg.break_even_trigger_rr:g}R.")
+                else:
+                    self.log(f"[WARN] Break-even SL update for #{ticket} failed: {msg}")
         if cfg.trailing_stop_enabled:
             for row in open_rows:
                 ticket = int(row.get("ticket") or 0)

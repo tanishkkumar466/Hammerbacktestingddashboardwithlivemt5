@@ -98,6 +98,10 @@ def load_run_tables(output_dir: str) -> Optional[Dict[str, Any]]:
             continue
         try:
             tables[key] = pl.read_csv(path, infer_schema_length=10000, try_parse_dates=True)
+        except pl.exceptions.NoDataError:
+            # The exporter writes an empty CSV when a dataset has no signals.
+            # It is still a completed run that must remain selectable/recoverable.
+            tables[key] = pl.DataFrame()
         except Exception:
             continue
     return tables if "overall" in tables else None

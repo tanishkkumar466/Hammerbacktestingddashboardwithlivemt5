@@ -137,10 +137,9 @@ def resample_ohlc_candles(
     bucket_starts = sorted(buckets)
     for start in bucket_starts:
         rows = sorted(buckets[start], key=lambda r: r["datetime"])
-        # Only the final bucket is known to be incomplete. A first partial
-        # bucket may be complete in data fetched before this batch started.
-        if start == bucket_starts[-1] and len(rows) != m:
-            continue
+        expected = [start + timedelta(minutes=i) for i in range(m)]
+        if [r["datetime"] for r in rows] != expected:
+            continue  # Every bucket needs every distinct minute, including interior buckets.
         try:
             o = float(rows[0]["open"])
             h = max(float(r["high"]) for r in rows)

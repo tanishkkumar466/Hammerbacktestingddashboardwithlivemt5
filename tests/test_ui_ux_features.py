@@ -409,3 +409,255 @@ def test_compare_uses_chosen_metrics_models_and_shows_parameter_differences(save
     sections = {w.compare_params_table.item(r, 0).text() for r in range(w.compare_params_table.rowCount())}
     assert sections == {"Saved settings"}
     assert f"#{sid_c}" in w.compare_params_box.title()
+
+
+# Multiple sources are independent runs, including matching symbols from two accounts.
+def test_dataset_selection_deduplicates_source_not_symbol_and_roundtrips_preset(dash, tmp_path):
+    from PySide6.QtCore import Qt
+    w, _, _, _ = dash
+    datasets = [dict(account_name=name, data_root=str(tmp_path / name), symbol="XAUUSD", market="spot")
+                for name in ("Primary", "Demo")]
+    w._set_backtest_datasets(datasets + [datasets[0]])
+    assert w.backtest_dataset_table.rowCount() == 2
+    w.backtest_dataset_table.item(1, 0).setCheckState(Qt.Unchecked)
+    assert len(w._backtest_datasets(True)) == 1
+    snapshot = w._collect_preset_snapshot()
+    w._set_backtest_datasets([])
+    w._apply_preset_snapshot(snapshot)
+    assert len(w._backtest_datasets()) == 2
+    assert len(w._backtest_datasets(True)) == 1
+    w._apply_preset_snapshot({k: v for k, v in snapshot.items() if k != "datasets"})
+    assert w._backtest_datasets() == []  # Legacy presets still run a single source.
+
+
+def test_batch_result_selection_switches_all_source_state_and_restores_session(dash, tmp_path, monkeypatch):
+    import dataclasses
+    from PySide6.QtCore import Qt
+    w, _, _, d = dash
+    monkeypatch.setattr(w, "_display_charts", lambda path: None)
+    cfg = w._build_backtest_config(w._build_strategy_config())
+    results = []
+    for index, name in enumerate(("Primary", "Demo")):
+        out = tmp_path / name
+        out.mkdir()
+        tables = _tables()
+        tables["overall"] = tables["overall"].with_columns(pl.lit(100.0 + index).alias("net_pnl"))
+        for key, filename in d.session_state.RUN_TABLE_FILES.items():
+            if key in tables:
+                tables[key].write_csv(out / filename)
+        source_cfg = dataclasses.replace(cfg, data_root=str(out), symbol="XAUUSD")
+        d.session_state.save_run_config(d.session_state.run_config_path(str(out)), source_cfg)
+        results.append(dict(label=f"{name} · XAUUSD", account_name=name, symbol="XAUUSD", market="spot",
+                            output_dir=str(out), plots_dir=str(out / "plots"), config=source_cfg, tables=tables))
+    w._set_batch_results(results, [{"label":"Missing source", "error":"CSV missing"}])
+    w._activate_batch_result(1)
+    assert w.last_backtest_config.data_root == str(tmp_path / "Demo")
+    assert w.last_trade_ledger_path == str(tmp_path / "Demo" / "trade_ledger.csv")
+    assert w.last_tables["overall"]["net_pnl"][0] == 101.0
+    assert w.batch_comparison_table.rowCount() == 3
+    assert w.batch_comparison_table.item(2, 0).data(Qt.UserRole) is None
+    # Comparing is not a portfolio sum. Each source has its own net P&L.
+    pnl_col = next(c for c in range(w.batch_comparison_table.columnCount())
+                   if w.batch_comparison_table.horizontalHeaderItem(c).text() == rv.metric_label("net_pnl"))
+    assert [w.batch_comparison_table.item(r, pnl_col).text() for r in (0, 1)] == ["100", "101"]
+    state = w._collect_session_state()
+    assert "tables" not in state["last_run"]["datasets"][0]
+    w._set_batch_results([])
+    w._apply_session_state(state)
+    assert w.dataset_result_combo.currentIndex() == 1
+    assert len(w._batch_results) == 2
+    w._activate_batch_result(0)
+    assert w.last_backtest_config.data_root == str(tmp_path / "Primary")
+    assert w.last_tables["overall"]["net_pnl"][0] == 100.0
+    w._open_batch_comparison_row(1, 0)
+    assert w.last_backtest_config.data_root == str(tmp_path / "Demo")
+
+
+def test_batch_missing_timeframe_blocks_entire_run_and_no_checked_rows_warn(dash, tmp_path, monkeypatch):
+    w, popups, _, d = dash
+    w._set_backtest_datasets([dict(account_name="Demo", data_root=str(tmp_path), symbol="XAUUSD", market="spot")])
+    cfg = w._build_backtest_config(w._build_strategy_config())
+    monkeypatch.setattr(d.backtest, "expand_market_targets", lambda *a, **k: [("spot", str(tmp_path), "XAUUSD")])
+    monkeypatch.setattr(d.backtest, "find_csv_files", lambda *a, **k: [])
+    w._start_multi_dataset_run(cfg, {})
+    assert popups[-1][1] == "Dataset data missing"
+    assert w.run_button.isEnabled()
+    from PySide6.QtCore import Qt
+    w.backtest_dataset_table.item(0, 0).setCheckState(Qt.Unchecked)
+    w._start_multi_dataset_run(cfg, {})
+    assert popups[-1][1] == "No datasets selected"
+
+
+@pytest.mark.parametrize("pattern", ["Hammer", "Hammer with candles", "Hammer with candle 35%", "Doji", "Engulfing", "Marubozu"])
+def test_batch_exports_match_individual_runs_for_every_pattern(dash, tmp_path, monkeypatch, pattern):
+    import dataclasses
+    import hashlib
+    import random
+    from datetime import timedelta
+    import plotting
+
+    w, _, _, d = dash
+    assert w.pattern_combo.findText(pattern) >= 0
+    w.pattern_combo.setCurrentText(pattern)
+    base = w._build_backtest_config(w._build_strategy_config())
+    base.timeframes_to_test = ["1hour"]
+    base.start_date = base.end_date = None
+    base.output_root = str(tmp_path / "output")
+    base.max_forward_candles = 50
+    jobs = []
+    for index in range(2):
+        root = tmp_path / f"account{index}"
+        folder = root / "XAUUSD" / "1hour" / "2024"
+        folder.mkdir(parents=True)
+        rnd, px = random.Random(index), 2000.0
+        rows = []
+        for bar in range(320):
+            close = round(px + rnd.gauss(0, 2), 2)
+            rows.append(dict(datetime=datetime(2024, 1, 1) + timedelta(hours=bar), open=px,
+                             high=max(px, close)+rnd.random(), low=min(px, close)-rnd.random(), close=close, volume=100))
+            px = close
+        pl.DataFrame(rows).with_columns(pl.col("datetime").dt.strftime("%Y-%m-%d %H:%M:%S")).write_csv(folder / "XAUUSD_1hour_2024.csv")
+        cfg = dataclasses.replace(base, data_root=str(root), symbol="XAUUSD", run_name=f"batch_{index}")
+        jobs.append(dict(config=cfg, label=f"Account {index} · XAUUSD", params=[], summary=[]))
+    monkeypatch.setattr(plotting, "generate_all_plots", lambda cfg: None)
+    monkeypatch.setattr(plotting, "generate_yearly_summary", lambda cfg: None)
+    worker = d.BacktestWorker(base, jobs=jobs)
+    worker.run()
+    assert not worker.errors
+    assert len(worker.results) == 2
+    hashes = []
+    for index, result in enumerate(worker.results):
+        individual = dataclasses.replace(jobs[index]["config"], run_name=f"individual_{index}")
+        d.backtest.run_backtest_and_export(individual)
+        batch_dir = tmp_path / "output" / f"batch_{index}"
+        single_dir = tmp_path / "output" / f"individual_{index}"
+        files = {p.name for p in batch_dir.glob("*.csv")}
+        assert files == {p.name for p in single_dir.glob("*.csv")}
+        for filename in files:
+            assert (batch_dir / filename).read_bytes() == (single_dir / filename).read_bytes(), (pattern, index, filename)
+        assert result["tables"]["ledger"].height > 0
+        hashes.append(hashlib.sha256((tmp_path / "output" / f"batch_{index}" / "trade_ledger.csv").read_bytes()).hexdigest())
+    print(f"{pattern}: individual == batch ledger SHA256 {hashes}")
+
+
+def test_batch_worker_continues_after_failure_and_reports_it(dash, tmp_path, monkeypatch):
+    import dataclasses
+    import plotting
+    w, _, _, d = dash
+    cfg = w._build_backtest_config(w._build_strategy_config())
+    cfg.output_root = str(tmp_path)
+    calls = []
+    def run(config, extra):
+        calls.append(config.run_name)
+        if config.run_name == "bad":
+            raise ValueError("Missing CSV")
+        (tmp_path / config.run_name).mkdir()
+        return _tables()
+    monkeypatch.setattr(d.backtest, "run_backtest_and_export", run)
+    monkeypatch.setattr(plotting, "generate_all_plots", lambda c: None)
+    monkeypatch.setattr(plotting, "generate_yearly_summary", lambda c: None)
+    worker = d.BacktestWorker(cfg, jobs=[dict(config=dataclasses.replace(cfg, run_name=name), label=name)
+                                      for name in ("bad", "good")])
+    worker.run()
+    assert calls == ["bad", "good"]
+    assert worker.errors == [{"label":"bad", "error":"Missing CSV"}]
+    assert [r["label"] for r in worker.results] == ["good"]
+
+
+def test_batch_run_builds_isolated_jobs_and_saves_each_to_history(dash, tmp_path, monkeypatch):
+    import json
+    import plotting
+    w, popups, _, d = dash
+    datasets = [dict(account_name=name, account_id="", data_root=str(tmp_path / name), symbol="XAUUSD", market="spot")
+                for name in ("Primary", "Demo")]
+    for dataset in datasets:
+        (tmp_path / dataset["account_name"] / "XAUUSD").mkdir(parents=True)
+    w._set_backtest_datasets(datasets)
+    cfg = w._build_backtest_config(w._build_strategy_config())
+    monkeypatch.setattr(d.backtest, "expand_market_targets", lambda root, sym, *a, **k: [("spot", root, sym)])
+    monkeypatch.setattr(d.backtest, "find_csv_files", lambda *a, **k: ["sample.csv"])
+    monkeypatch.setattr(plotting, "generate_all_plots", lambda c: None)
+    monkeypatch.setattr(plotting, "generate_yearly_summary", lambda c: None)
+    monkeypatch.setattr(w, "_display_charts", lambda path: None)
+    # Run synchronously here; production uses the existing worker thread.
+    class ImmediateThread:
+        def __init__(self, target, daemon):
+            self.target = target
+        def start(self):
+            self.target()
+    monkeypatch.setattr(d.threading, "Thread", ImmediateThread)
+    def run(config, extra):
+        out = tmp_path / "output" / config.run_name
+        out.mkdir(parents=True)
+        tables = _tables()
+        for key, filename in d.session_state.RUN_TABLE_FILES.items():
+            if key in tables:
+                tables[key].write_csv(out / filename)
+        return tables
+    monkeypatch.setattr(d.backtest, "run_backtest_and_export", run)
+    w._start_multi_dataset_run(cfg, {})
+    assert not popups
+    assert w.run_button.isEnabled()
+    assert len(w._batch_results) == 2
+    assert len(w._history_rows_all) == 2
+    jobs = w._worker.jobs
+    assert jobs[0]["config"].strategy_config is not jobs[1]["config"].strategy_config
+    assert jobs[0]["config"].data_root != jobs[1]["config"].data_root
+    assert jobs[0]["config"].run_name != jobs[1]["config"].run_name
+    for job in jobs:
+        snap = json.loads(job["preset_json"])
+        assert snap["datasets"] == []
+        assert snap["fields"]["data_root"] == job["config"].data_root
+        w._apply_history_snapshot(snap)
+        restored = w._build_backtest_config(w._build_strategy_config())
+        assert restored.data_root == job["config"].data_root
+        assert restored.symbol == "XAUUSD"
+    assert all("tables" not in result for result in w._batch_results)
+
+
+def test_dataset_comparison_model_all_metrics_and_export(dash, tmp_path, monkeypatch):
+    import csv
+    w, _, _, d = dash
+    df = _metric_df(["ALL"]).with_columns(
+        pl.when(pl.col("exit_model") == "worst_case").then(10.0).otherwise(20.0).alias("net_pnl"))
+    w._set_batch_results([dict(label="Primary · XAUUSD", account_name="Primary", symbol="XAUUSD", market="spot",
+                              tables={"overall":df}, output_dir=str(tmp_path), plots_dir="")])
+    col = next(c for c in range(w.batch_comparison_table.columnCount())
+               if w.batch_comparison_table.horizontalHeaderItem(c).text() == rv.metric_label("net_pnl"))
+    assert w.batch_comparison_table.item(0, col).text() == "10"
+    w.batch_exit_model_combo.setCurrentIndex(w.batch_exit_model_combo.findData("best_case"))
+    assert w.batch_comparison_table.item(0, col).text() == "20"
+    w.batch_all_metrics.setChecked(True)
+    assert w.batch_comparison_table.columnCount() == 4+len(rv.METRIC_KEYS)
+    path = tmp_path / "comparison.csv"
+    monkeypatch.setattr(d.QFileDialog, "getSaveFileName", lambda *a, **k: (str(path), "CSV"))
+    w._export_batch_comparison()
+    with path.open(encoding="utf-8-sig") as handle:
+        rows = list(csv.DictReader(handle))
+    assert rows[0]["Account / source"] == "Primary"
+    assert rows[0][rv.metric_label("net_pnl")] == "20"
+
+
+def test_fetch_dialog_warns_on_failed_empty_or_unconfirmed_history(dash, monkeypatch):
+    from types import SimpleNamespace
+    w, popups, app, d = dash
+    dialog = d.FetchDataDialog(w)
+    result = dict(total_saved=10, market_type="spot", write_root="", source={},
+                  results=[("XAUUSD","1min",dict(failed_chunks=["2026-01"],preserved_chunks=["2026-01"],
+                            verify=dict(ok=True, candles=10, gaps_unexpected=1, first="2026-01-01",last="2026-01-02")))])
+    dialog._on_fetch_ok(result)
+    assert popups[-1][0] == "warning"
+    assert "NOT refreshed" in popups[-1][2]
+    assert "coverage" in popups[-1][2]
+    result.update(total_saved=0, up_to_date_count=0, results=[], cancelled=True)
+    dialog._on_fetch_ok(result)
+    assert popups[-1][1] == "Fetch cancelled"
+    # Closing a dialog must not destroy a QThread still using MT5.
+    calls=[]
+    dialog._worker = SimpleNamespace(isRunning=lambda:True,request_stop=lambda:calls.append("stop"),wait=lambda ms:None)
+    event = QCloseEvent()
+    dialog.closeEvent(event)
+    assert calls == ["stop"] and not event.isAccepted()
+    dialog._worker = None
+    dialog.deleteLater()
+    app.processEvents()

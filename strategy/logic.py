@@ -856,6 +856,8 @@ class TradeSignal:
     order_time: Optional[object] = None
     # SL buffer left out of the target (Actual buffer); 0 = target uses the full SL distance
     tp_buffer: float = 0.0
+    # Optional first candle of a multi-candle pattern (currently Engulfing C1).
+    pattern_candle_1: Optional[Candle] = None
 
 
 # ============================================================================

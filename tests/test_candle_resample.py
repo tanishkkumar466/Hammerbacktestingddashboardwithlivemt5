@@ -69,10 +69,10 @@ def test_resample_aligns_to_wall_clock():
         _bar(start + timedelta(minutes=6), 3.1, 3.4, 3.0, 3.3),
     ]
     out = cr.resample_ohlc_candles(candles, 4)
-    assert len(out) == 2
-    assert out[0]["datetime"] == datetime(2024, 6, 1, 10, 0, 0)
-    assert out[0]["open"] == 1
-    assert out[0]["close"] == 2.2
+    assert len(out) == 1  # 10:00 lacks 10:00 itself; only 10:04–10:07 is complete.
+    assert out[0]["datetime"] == datetime(2024, 6, 1, 10, 4, 0)
+    assert out[0]["open"] == 2.2
+    assert out[0]["close"] == 3.3
 
 
 def test_resample_discards_an_incomplete_trailing_bucket():
@@ -81,3 +81,12 @@ def test_resample_discards_an_incomplete_trailing_bucket():
     out = cr.resample_ohlc_candles(candles, 4)
     assert len(out) == 1
     assert out[0]["datetime"] == start
+
+
+def test_incomplete_middle_bucket_and_duplicate_minute_are_rejected():
+    t = datetime(2026, 1, 5, 10)
+    bars = [_bar(t+timedelta(minutes=i), 100, 102, 99, 101) for i in [0,1,2,3,4,6,7,8,9,10,11]]
+    out = cr.resample_ohlc_candles(bars, 4)
+    assert [b["datetime"] for b in out] == [t, t+timedelta(minutes=8)]
+    duplicate = [_bar(t+timedelta(minutes=i), 100, 102, 99, 101) for i in [0,0,1,2]]
+    assert cr.resample_ohlc_candles(duplicate, 4) == []

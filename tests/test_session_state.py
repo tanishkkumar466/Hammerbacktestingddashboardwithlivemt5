@@ -75,3 +75,14 @@ def test_run_config_pickle_roundtrip(tmp_path):
     with open(path, "wb") as f:
         f.write(b"garbage")
     assert session_state.load_run_config(path) is None
+
+
+def test_completed_dataset_without_signals_can_be_reopened(tmp_path):
+    out = tmp_path / "no_signals"
+    out.mkdir()
+    pl.DataFrame().write_csv(out / "summary_overall.csv")
+    pl.DataFrame().write_csv(out / "trade_ledger.csv")
+    tables = session_state.load_run_tables(str(out))
+    assert tables is not None
+    assert tables["overall"].is_empty()
+    assert tables["ledger"].is_empty()

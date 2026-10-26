@@ -4,8 +4,12 @@ from __future__ import annotations
 import faulthandler
 import os
 import sys
+import time
 import traceback
 from datetime import datetime
+
+
+_PROCESS_START = time.perf_counter()
 
 
 def exe_dir() -> str:
@@ -56,6 +60,15 @@ def boot_log(msg: str) -> None:
                 f.flush()
         except OSError:
             pass
+
+
+def startup_timing(stage: str, phase_started: float | None = None) -> float:
+    """Append startup timing only; never affects application startup behavior."""
+    now = time.perf_counter()
+    total = now - _PROCESS_START
+    phase = "" if phase_started is None else f"; phase {now - phase_started:.3f}s"
+    boot_log(f"[startup +{total:.3f}s{phase}] {stage}")
+    return now
 
 
 def enable_faulthandler() -> None:

@@ -13,7 +13,7 @@ from . import logic
 
 @dataclass
 class MarubozuConfig:
-    min_body_pct: float = 80.0
+    min_body_pct: float = 80.0  # Legacy preset field; detection now uses wick limits and price-unit body bounds.
     max_upper_wick_pct: float = 5.0
     max_lower_wick_pct: float = 5.0
     lookback_candles: int = 2
@@ -21,6 +21,20 @@ class MarubozuConfig:
     require_sell_uptrend_context: bool = True
     enable_buy: bool = True
     enable_sell: bool = True
+    buy_min_body: float = 0.0
+    buy_max_body: float = 0.0
+    sell_min_body: float = 0.0
+    sell_max_body: float = 0.0
+    buy_max_upper_wick_pct: Optional[float] = None
+    buy_max_lower_wick_pct: Optional[float] = None
+    sell_max_upper_wick_pct: Optional[float] = None
+    sell_max_lower_wick_pct: Optional[float] = None
+    buy_lookback_candles: Optional[int] = None
+    sell_lookback_candles: Optional[int] = None
+    buy_context_reference: str = "Prior close trend"
+    sell_context_reference: str = "Prior close trend"
+    buy_context_comparison: str = "At or above"
+    sell_context_comparison: str = "At or below"
     entry_rule: logic.EntryRule = logic.EntryRule.NEXT_CANDLE_OPEN
     entry_offset: float = 0.0
     sl_mode: logic.StopLossMode = logic.StopLossMode.CANDLE_EXTREME
@@ -45,41 +59,76 @@ class MarubozuConfig:
     min_range: float = 1e-9
 
 
+    def __post_init__(self):
+        # Shared settings from older presets initialize both sides when new keys are absent.
+        for side in ("buy", "sell"):
+            for attr in ("max_upper_wick_pct", "max_lower_wick_pct", "lookback_candles"):
+                if getattr(self, f"{side}_{attr}") is None:
+                    setattr(self, f"{side}_{attr}", getattr(self, attr))
+
+
 def describe_marubozu(config: MarubozuConfig) -> str:
-    return (
-        f"Marubozu · body ≥ {config.min_body_pct:g}% · upper/lower wick ≤ "
-        f"{config.max_upper_wick_pct:g}%/{config.max_lower_wick_pct:g}% · "
-        f"context {config.lookback_candles} candle(s)"
-    )
+    parts = []
+    for side in ("buy", "sell"):
+        cap = float(getattr(config, f"{side}_max_body") or 0)
+        upper = getattr(config, f"{side}_max_upper_wick_pct")
+        lower = getattr(config, f"{side}_max_lower_wick_pct")
+        context_on = config.require_buy_downtrend_context if side == "buy" else config.require_sell_uptrend_context
+        context = (f"{getattr(config, f'{side}_lookback_candles')} prior closes, "
+                   f"{getattr(config, f'{side}_context_comparison').lower()} {getattr(config, f'{side}_context_reference')}"
+                   if context_on else "off")
+        parts.append(f"{side.upper()}: body ≥ {getattr(config, f'{side}_min_body'):g}, "
+                     + (f"≤ {cap:g}" if cap else "uncapped")
+                     + f" price units; wicks ≤ {upper:g}%/{lower:g}%; context {context}")
+    return "Marubozu · " + " · ".join(parts)
 
 
 def _context_passes(candles: List[logic.Candle], index: int, direction: logic.TradeDirection,
                     config: MarubozuConfig) -> bool:
-    count = max(0, int(config.lookback_candles))
-    required = config.require_buy_downtrend_context if direction == logic.TradeDirection.BUY else config.require_sell_uptrend_context
+    side = "buy" if direction == logic.TradeDirection.BUY else "sell"
+    count = max(0, int(getattr(config, f"{side}_lookback_candles") or 0))
+    required = config.require_buy_downtrend_context if side == "buy" else config.require_sell_uptrend_context
     if not required or count == 0:
         return True
     start = index - count
     if start < 0:
         return False
-    if direction == logic.TradeDirection.BUY:
-        return all(candles[i].close < candles[i - 1].close for i in range(start + 1, index + 1))
-    return all(candles[i].close > candles[i - 1].close for i in range(start + 1, index + 1))
+    prior = candles[start:index]  # C1 itself never belongs to the prior context.
+    reference = getattr(config, f"{side}_context_reference")
+    if reference == "Prior close trend":
+        if side == "buy":
+            return all(prior[i].close < prior[i-1].close for i in range(1, count))
+        return all(prior[i].close > prior[i-1].close for i in range(1, count))
+    signal = candles[index]
+    anchors = {"C1 body midpoint": (signal.open + signal.close) / 2,
+               "C1 high": signal.high, "C1 low": signal.low}
+    if reference not in anchors:
+        raise ValueError(f"Unknown Marubozu context reference: {reference}")
+    anchor = anchors[reference]
+    if getattr(config, f"{side}_context_comparison") == "At or above":
+        return all(c.close >= anchor for c in prior)
+    return all(c.close <= anchor for c in prior)
 
 
 def marubozu_direction(candle: logic.Candle, config: MarubozuConfig) -> Optional[logic.TradeDirection]:
-    if candle.range_ <= config.min_range:
-        return None
-    body_pct = candle.body / candle.range_ * 100.0
-    upper_pct = candle.upper_wick / candle.range_ * 100.0
-    lower_pct = candle.lower_wick / candle.range_ * 100.0
-    if body_pct < config.min_body_pct or upper_pct > config.max_upper_wick_pct or lower_pct > config.max_lower_wick_pct:
+    if candle.range_ <= config.min_range or candle.body <= config.min_range:
         return None
     if candle.is_green and config.enable_buy:
-        return logic.TradeDirection.BUY
-    if candle.is_red and config.enable_sell:
-        return logic.TradeDirection.SELL
-    return None
+        direction, side = logic.TradeDirection.BUY, "buy"
+    elif candle.is_red and config.enable_sell:
+        direction, side = logic.TradeDirection.SELL, "sell"
+    else:
+        return None
+    minimum = max(0.0, float(getattr(config, f"{side}_min_body") or 0))
+    maximum = max(0.0, float(getattr(config, f"{side}_max_body") or 0))
+    if candle.body < minimum or (maximum and candle.body > maximum):
+        return None
+    upper_pct = candle.upper_wick / candle.range_ * 100.0
+    lower_pct = candle.lower_wick / candle.range_ * 100.0
+    if (upper_pct > float(getattr(config, f"{side}_max_upper_wick_pct"))
+            or lower_pct > float(getattr(config, f"{side}_max_lower_wick_pct"))):
+        return None
+    return direction
 
 
 def _build_signal(signal_candle: logic.Candle, next_candle: logic.Candle, timeframe: str,
@@ -107,7 +156,7 @@ def _build_signal(signal_candle: logic.Candle, next_candle: logic.Candle, timefr
         direction, signal_candle, next_candle, entry, stop, risk, setting.rr_multiple, target, timeframe,
         ignored=ignored, ignore_reason=reason,
         pattern_variant=variant,
-        entry_rule=logic.coerce_entry_rule(config.entry_rule).value, tp_buffer=tp_buffer,
+        entry_rule=logic.entry_rule_for_variant(config, variant).value, tp_buffer=tp_buffer,
     )
 
 
