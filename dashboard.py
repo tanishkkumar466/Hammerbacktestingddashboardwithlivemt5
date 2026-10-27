@@ -19273,12 +19273,10 @@ class BacktestDashboard(QMainWindow):
                 col_bg = result_tint_for_exit_model_column(model)
                 table.setItem(i, j + 1, _table_item(text, col_bg))
 
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Interactive)
+        header.setStretchLastSection(False)
         table.resizeColumnsToContents()
-        header=table.horizontalHeader()
-        header.setSectionResizeMode(0,QHeaderView.Interactive)
-        table.setColumnWidth(0,max(210,table.columnWidth(0)))
-        for col in range(1,table.columnCount()):
-            header.setSectionResizeMode(col,QHeaderView.Stretch)
 
     def _display_metrics(self, tables):
         self._fill_metric_tables(tables)
