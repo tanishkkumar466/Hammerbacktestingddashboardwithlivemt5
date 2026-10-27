@@ -192,15 +192,9 @@ def reanchor_sl_tp_to_fill(
 
 def validate_risk_config(cfg: LiveRunConfig, *, real_money: bool) -> Optional[str]:
     """Return error message if risk settings are insufficient for real orders."""
-    if cfg.break_even_stop_enabled and (not math.isfinite(cfg.break_even_trigger_rr) or cfg.break_even_trigger_rr < 0):
-        return "Break-even stop: trigger RR must be a finite number, zero or greater."
-    if cfg.trailing_stop_enabled:
-        if cfg.trailing_break_even_rr < 0:
-            return "RR trailing stop: break-even trigger must be zero or greater."
-        if cfg.trailing_lock_rr < 0:
-            return "RR trailing stop: locked RR must be zero or greater."
-        if cfg.trailing_distance_rr < 0:
-            return "RR trailing stop: trailing distance must be zero or greater."
+    stop_error = logic.validate_stop_management_settings(cfg)
+    if stop_error:
+        return stop_error
     if cfg.dry_run or not real_money:
         return None
     if cfg.max_daily_trades <= 0:

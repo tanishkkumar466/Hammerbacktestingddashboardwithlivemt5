@@ -230,3 +230,56 @@ def test_managed_stop_exit_is_not_mislabeled_as_take_profit():
                 managed_stop=115,target=140,entry=100)=='Trailing SL'
     assert backtest.exit_reason_for(logic.TradeDirection.BUY,backtest.TradeOutcome.WIN,105,90,
                 managed_stop=115,target=140,entry=100)=='Gap past managed SL'
+
+
+def test_managed_profit_stop_and_target_keep_model_specific_inspection():
+    import backtest
+    from strategy import logic
+    cfg=backtest.BacktestConfig(trailing_stop_enabled=True,trailing_break_even_rr=1,
+                                trailing_lock_rr=0,trailing_distance_rr=.5)
+    bars=[(99,101,98,100),(100,125,99,120),(125,131,119,130)]
+    trade=_trade(stop_loss=90,target=130,rr_multiple_target=3,exit_price=130,
+                 exit_time=T0+timedelta(minutes=30),bars_held=2,outcome="WIN",pnl_usd=3000,exit_model="best_case")
+    replay=trade_explain.trailing_inspection(trade,_candles(bars).to_dicts(),cfg)
+    assert replay['result'][1] == 130
+    trade['exit_model']='worst_case'
+    replay=trade_explain.trailing_inspection(trade,_candles(bars).to_dicts(),cfg)
+    assert replay['result'][1] == 120
+    sig=logic.TradeSignal(logic.TradeDirection.BUY,logic.Candle(T0,99,101,98,100),
+        logic.Candle(T0+timedelta(minutes=15),*bars[1]),100,90,10,3,130,'15m')
+    sig.managed_exit_stop=120
+    outcomes=backtest.resolve_rr_trailing_exit(logic.TradeDirection.BUY,90,130,100,10,
+        [125,131],[99,119],[T0+timedelta(minutes=15),T0+timedelta(minutes=30)],cfg,
+        open_prices=[100,125],close_prices=[120,130])
+    t=backtest.SimulatedTrade(sig,'15min',sig.entry_candle.timestamp,outcomes,
+        position_size={m:1 for m in backtest.ALL_EXIT_MODELS},risk_usd={m:10 for m in backtest.ALL_EXIT_MODELS},
+        pnl={m:outcomes[m][1]-100 for m in backtest.ALL_EXIT_MODELS},
+        equity_after={m:10000+outcomes[m][1]-100 for m in backtest.ALL_EXIT_MODELS})
+    rows=backtest.ledger_to_polars([t]).to_dicts()
+    assert all(r['models_disagree'] for r in rows)
+    assert next(r for r in rows if r['exit_model']=='worst_case')['exit_reason']=='Trailing SL'
+    assert next(r for r in rows if r['exit_model']=='best_case')['exit_reason']=='TP'
+
+
+def test_reported_engulfing_trade_preserves_correct_next_bar_break_even_math():
+    import backtest
+    from strategy import logic, engulfing
+    values=[('12:00',4392.31,4398.20,4391.75,4394.53),('12:15',4394.54,4395.39,4385.81,4387.86),
+            ('12:30',4387.87,4388.86,4376.63,4376.63),('12:45',4376.59,4378.33,4373.24,4376.57),
+            ('13:00',4376.59,4380.08,4375.80,4379.13),('13:15',4379.14,4381.51,4377.30,4381.51),
+            ('13:30',4381.52,4382.09,4378.31,4381.39),('13:45',4381.41,4382.05,4376.29,4381.78),
+            ('14:00',4381.79,4388.51,4377.68,4388.25),('14:15',4388.26,4388.55,4377.58,4377.80)]
+    candles=[logic.Candle(datetime.fromisoformat('2026-09-18 '+time),o,h,low,c) for time,o,h,low,c in values]
+    sc=engulfing.EngulfingConfig(buy_lookback_candles=3,buy_buffer_mode=logic.BufferMode.FLAT_AMOUNT,
+        buy_sl_buffer_flat=2,buy_actual_buffer=True,timeframe_settings={'15m':logic.TimeframeSetting(3,15)})
+    sig=next(s for s in engulfing.run_strategy(candles,'15m',sc) if s.hammer_candle.timestamp==candles[4].timestamp)
+    cfg=backtest.BacktestConfig(break_even_stop_enabled=True,position_sizing_mode=backtest.PositionSizingMode.FIXED_UNITS,position_size=100)
+    assert (sig.entry_price,sig.stop_loss,sig.risk,sig.target)==(4379.14,4371.24,7.9,4396.84)
+    outcomes=backtest.resolve_rr_trailing_exit(sig.direction,sig.stop_loss,sig.target,sig.entry_price,sig.risk,
+        [c.high for c in candles[5:]],[c.low for c in candles[5:]],[c.timestamp for c in candles[5:]],cfg,
+        open_prices=[c.open for c in candles[5:]],close_prices=[c.close for c in candles[5:]])
+    for result in outcomes.values():
+        outcome,price,time,bars=result
+        assert outcome==backtest.TradeOutcome.WIN and price==4379.14
+        assert time==datetime(2026,9,18,14,15) and bars==5
+        assert backtest.calculate_pnl(sig,outcome,price,100,cfg)==0

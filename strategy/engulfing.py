@@ -161,7 +161,12 @@ def _build_signal(c1: logic.Candle, c2: logic.Candle, next_candle: logic.Candle,
         if min_reason:
             ignored, reason = True, min_reason
     target_risk = risk - buffer if bool(_side_value(config, direction, "actual_buffer")) else risk
+    if not ignored and target_risk <= 0:
+        ignored, reason = True, logic.ACTUAL_BUFFER_NO_TARGET_REASON
     target = logic.clean_price(entry + target_risk * setting.rr_multiple if direction == logic.TradeDirection.BUY else entry - target_risk * setting.rr_multiple)
+    if not ignored and (not math.isfinite(target) or
+                        (target <= entry if direction == logic.TradeDirection.BUY else target >= entry)):
+        ignored, reason = True, "Target must be finite and on the profitable side of entry."
     rule = logic.coerce_entry_rule(_side_value(config, direction, "entry_rule"))
     return logic.TradeSignal(
         direction, c2, next_candle, entry, stop, risk, setting.rr_multiple, target, timeframe,

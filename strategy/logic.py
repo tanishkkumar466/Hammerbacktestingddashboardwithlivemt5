@@ -157,6 +157,33 @@ class CandleColor(Enum):
     DOJI = "DOJI"
 
 
+def validate_stop_management_settings(config) -> Optional[str]:
+    """Shared validation for backtest, presets and live stop-management settings."""
+    def number(name, label):
+        try:
+            value = float(getattr(config, name))
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            return None, f"{label} must be a finite number, zero or greater."
+        if not math.isfinite(value) or value < 0:
+            return None, f"{label} must be a finite number, zero or greater."
+        return value, None
+    if getattr(config, "break_even_stop_enabled", False):
+        _, error = number("break_even_trigger_rr", "Break-even stop: trigger RR")
+        if error:
+            return error
+    if getattr(config, "trailing_stop_enabled", False):
+        values = {}
+        for name, label in (("trailing_break_even_rr", "break-even trigger"),
+                            ("trailing_lock_rr", "locked RR"),
+                            ("trailing_distance_rr", "trailing distance")):
+            values[name], error = number(name, "RR trailing stop: " + label)
+            if error:
+                return error
+        if values["trailing_lock_rr"] > values["trailing_break_even_rr"]:
+            return "RR trailing stop: locked RR cannot exceed activation RR; the stop must not be ahead of the reached price."
+    return None
+
+
 class TradeDirection(Enum):
     BUY = "BUY"
     SELL = "SELL"

@@ -890,7 +890,7 @@ def resolve_all_exit_models_for_trade(
 
 
 def resolve_rr_trailing_exit(direction, sl, target, entry, risk, high, low, timestamps, config,
-                             *, open_prices=None, skip_first_open_check=False, trace=None):
+                             *, open_prices=None, close_prices=None, skip_first_open_check=False, trace=None):
     """Optional RR trailing and independent break-even stop, effective next bar.
 
     Existing stops are checked before a bar improves the next bar's stop. Gap stops
@@ -901,6 +901,9 @@ def resolve_rr_trailing_exit(direction, sl, target, entry, risk, high, low, time
     break_even = bool(getattr(config, "break_even_stop_enabled", False))
     if not (trailing or break_even) or risk <= 0:
         return None
+    error = logic.validate_stop_management_settings(config)
+    if error:
+        raise ValueError(error)
     is_buy = direction == logic.TradeDirection.BUY
     sign = 1 if is_buy else -1
     trigger = float(entry) + sign * float(risk) * max(0.0, float(config.trailing_break_even_rr))
@@ -918,15 +921,28 @@ def resolve_rr_trailing_exit(direction, sl, target, entry, risk, high, low, time
         hit_sl = l <= current_sl if is_buy else h >= current_sl
         hit_tp = h >= target if is_buy else l <= target
         if gap_sl or gap_tp or hit_sl or hit_tp:
-            if gap_sl:
-                exit_price = opened
-            elif gap_tp or (hit_tp and not hit_sl):
-                exit_price = target
-            else:
-                exit_price = current_sl
-            profitable = exit_price >= entry if is_buy else exit_price <= entry
-            result = (TradeOutcome.WIN if profitable else TradeOutcome.LOSS, exit_price, timestamps[i], i + 1)
-            return {m: result for m in ALL_EXIT_MODELS}
+            # Management changes the active stop, not the chosen OHLC exit model.
+            # Every model still exits on this first event bar; the tie decides price.
+            bias_target = False
+            if close_prices is not None and opened is not None:
+                bias_target = candle_closes_in_trade_direction(is_buy, opened, float(close_prices[i]))
+            elif close_prices is not None and open_prices is not None:
+                bias_target = candle_closes_in_trade_direction(is_buy, float(open_prices[i]), float(close_prices[i]))
+            results = {}
+            for model in ALL_EXIT_MODELS:
+                if gap_sl:
+                    exit_price = opened
+                elif gap_tp:
+                    exit_price = target  # Same conservative TP gap cap as fixed stops.
+                elif hit_sl and hit_tp:
+                    target_first = model == ExitModel.BEST_CASE or (model == ExitModel.CANDLE_BIAS and bias_target)
+                    exit_price = target if target_first else current_sl
+                else:
+                    exit_price = target if hit_tp else current_sl
+                profitable = exit_price >= entry if is_buy else exit_price <= entry
+                results[model] = (TradeOutcome.WIN if profitable else TradeOutcome.LOSS,
+                                  exit_price, timestamps[i], i + 1)
+            return results
         favourable = h if is_buy else l
         if break_even and (favourable >= be_trigger if is_buy else favourable <= be_trigger):
             current_sl = max(current_sl, entry) if is_buy else min(current_sl, entry)
@@ -1094,15 +1110,9 @@ def _sizing_mode(config: BacktestConfig) -> PositionSizingMode:
 
 def validate_position_sizing_config(config: BacktestConfig) -> Optional[str]:
     """Human-readable error if Run Settings cannot size trades correctly."""
-    if config.break_even_stop_enabled and (not math.isfinite(config.break_even_trigger_rr) or config.break_even_trigger_rr < 0):
-        return "Break-even stop: trigger RR must be a finite number, zero or greater."
-    if config.trailing_stop_enabled:
-        if config.trailing_break_even_rr < 0:
-            return "RR trailing stop: break-even trigger must be zero or greater."
-        if config.trailing_lock_rr < 0:
-            return "RR trailing stop: locked RR must be zero or greater."
-        if config.trailing_distance_rr < 0:
-            return "RR trailing stop: trailing distance must be zero or greater."
+    stop_error = logic.validate_stop_management_settings(config)
+    if stop_error:
+        return stop_error
     try:
         mode = _sizing_mode(config)
     except ValueError:
@@ -1636,7 +1646,7 @@ def simulate_timeframe_outcomes(
         raw_outcomes = resolve_rr_trailing_exit(
             sig.direction, sig.stop_loss, sig.target, sig.entry_price, sig.risk,
             all_high[start:end], all_low[start:end], all_timestamps[start:end], config,
-            open_prices=all_open[start:end], skip_first_open_check=fill_intrabar and start == fill_idx,
+            open_prices=all_open[start:end], close_prices=all_close[start:end], skip_first_open_check=fill_intrabar and start == fill_idx,
             trace=management_trace,
         ) or resolve_all_exit_models_for_trade(
             direction=sig.direction, sl=sig.stop_loss, target=sig.target,
@@ -2078,7 +2088,7 @@ def ledger_to_polars(
         # split the models; overlap skips are a different reason.
         models_disagree = (
             TradeOutcome.SKIPPED_OVERLAP not in (best[0], worst[0])
-            and (best[0] != worst[0] or best[2] != worst[2])
+            and (best[0] != worst[0] or best[1] != worst[1] or best[2] != worst[2])
         )
         # Pullback / resting fills keep the signal's TP, so the reward:risk
         # actually traded differs from the configured multiple.
@@ -2163,16 +2173,19 @@ def _add_helper_columns(df: pl.DataFrame) -> pl.DataFrame:
         df = df.with_columns(pl.lit(None, dtype=pl.Utf8).alias("exit_reason"))
     if "models_disagree" not in df.columns:
         df = df.with_columns(pl.lit(False).alias("models_disagree"))
+    resolved = pl.col("outcome").is_in(["WIN", "LOSS"])
+    net_win = resolved & ((pl.col("pnl_usd") > 0) | ((pl.col("pnl_usd") == 0) & (pl.col("outcome") == "WIN")))
+    net_loss = resolved & ((pl.col("pnl_usd") < 0) | ((pl.col("pnl_usd") == 0) & (pl.col("outcome") == "LOSS")))
     return df.with_columns([
-        (pl.col("outcome") == "WIN").alias("is_win"),
+        net_win.alias("is_win"),
         (pl.col("exit_reason") == EXIT_REASON_GAP_SL).fill_null(False).alias("is_gap_sl"),
-        (pl.col("outcome") == "LOSS").alias("is_loss"),
+        net_loss.alias("is_loss"),
         (pl.col("outcome") == "STILL_OPEN").alias("is_still_open"),
         (pl.col("outcome") == "SKIPPED_OVERLAP").alias("is_skipped"),
-        pl.when(pl.col("outcome") == "WIN").then(pl.col("pnl_usd")).otherwise(None).alias("win_pnl"),
-        pl.when(pl.col("outcome") == "LOSS").then(pl.col("pnl_usd")).otherwise(None).alias("loss_pnl"),
-        pl.when(pl.col("outcome") == "WIN").then(pl.col("bars_held")).otherwise(None).alias("win_bars"),
-        pl.when(pl.col("outcome") == "LOSS").then(pl.col("bars_held")).otherwise(None).alias("loss_bars"),
+        pl.when(net_win).then(pl.col("pnl_usd")).otherwise(None).alias("win_pnl"),
+        pl.when(net_loss).then(pl.col("pnl_usd")).otherwise(None).alias("loss_pnl"),
+        pl.when(net_win).then(pl.col("bars_held")).otherwise(None).alias("win_bars"),
+        pl.when(net_loss).then(pl.col("bars_held")).otherwise(None).alias("loss_bars"),
         pl.when(pl.col("risk_usd") > 0)
           .then(pl.col("pnl_usd") / pl.col("risk_usd"))
           .otherwise(None).alias("r_multiple"),
@@ -2222,8 +2235,8 @@ def _streaks_and_drawdown(sub: pl.DataFrame, starting_capital: float) -> Dict[st
 
     # streaks via vectorized run-length encoding on the resolved outcomes only
     resolved_outcomes = outcomes[resolved_mask]
-    is_win = (resolved_outcomes == "WIN").astype(np.int8)
-    is_loss = (resolved_outcomes == "LOSS").astype(np.int8)
+    is_win = ((resolved_pnls > 0) | ((resolved_pnls == 0) & (resolved_outcomes == "WIN"))).astype(np.int8)
+    is_loss = ((resolved_pnls < 0) | ((resolved_pnls == 0) & (resolved_outcomes == "LOSS"))).astype(np.int8)
 
     def _max_streak(binary_arr: np.ndarray) -> int:
         if binary_arr.size == 0:

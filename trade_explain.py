@@ -304,7 +304,7 @@ def trailing_inspection(trade, rows, config):
     if config is None or not (getattr(config, "trailing_stop_enabled", False) or getattr(config, "break_even_stop_enabled", False)):
         return None
     from strategy import logic
-    from backtest import resolve_rr_trailing_exit
+    from backtest import resolve_rr_trailing_exit, ExitModel
     entry, stop, target = (_f(trade.get(k)) for k in ("entry_price", "stop_loss", "target"))
     if None in (entry, stop, target) or not rows:
         return None
@@ -320,7 +320,7 @@ def trailing_inspection(trade, rows, config):
     trace=[]
     results = resolve_rr_trailing_exit(direction, stop, target, entry, risk,
                 [r["high"] for r in bars], [r["low"] for r in bars], [r["datetime"] for r in bars], config,
-                open_prices=[r["open"] for r in bars],
+                open_prices=[r["open"] for r in bars], close_prices=[r["close"] for r in bars],
                 skip_first_open_check=_b(trade.get("filled_mid_bar")), trace=trace)
     if results is None:
         return None
@@ -332,7 +332,9 @@ def trailing_inspection(trade, rows, config):
     lock = entry+sign*risk*float(config.trailing_lock_rr) if trailing_on else entry
     distance = risk*max(0.0,float(config.trailing_distance_rr)) if trailing_on else 0
     mode="RR trailing + break-even" if trailing_on and be_on else "RR trailing" if trailing_on else "Break-even"
-    return dict(trace=trace,result=next(iter(results.values())),trigger=trigger,lock=lock,distance=distance,
+    saved_model = str(trade.get("exit_model") or "worst_case").lower()
+    model = next((m for m in ExitModel if m.value == saved_model), ExitModel.WORST_CASE)
+    return dict(trace=trace,result=results[model],trigger=trigger,lock=lock,distance=distance,
                 break_even_trigger=be_trigger,mode=mode)
 
 

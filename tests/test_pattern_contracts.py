@@ -751,3 +751,53 @@ def test_backtest_trades_exit_at_their_levels_and_pnl_adds_up(label):
     assert counts["WIN"] >= 3 and counts["LOSS"] >= 3, f"{label}: fixture too weak {counts}"
     if c.requires_overlap_case:
         assert counts["SKIPPED_OVERLAP"] >= 1, f"{label}: overlap filter never exercised {counts}"
+
+
+@pytest.mark.parametrize("label", PATTERNS)
+@pytest.mark.parametrize("direction", [BUY, SELL])
+@pytest.mark.parametrize("feature", ["break_even", "trailing"])
+def test_managed_stops_keep_each_exit_model_for_every_pattern(label, direction, feature):
+    c = CONTRACTS[label]
+    buy = direction == BUY
+    t0 = datetime(2026, 1, 5)
+    bars = [(100, 101, 99, 100), (100, 121, 89, 110), (110, 111, 109, 110)] if buy else [
+        (100, 101, 99, 100), (100, 111, 79, 90), (90, 91, 89, 90)]
+    df = pl.DataFrame({"datetime":[t0+timedelta(hours=i) for i in range(3)],
+                       **{name:[row[j] for row in bars] for j,name in enumerate(("open","high","low","close"))}})
+    candles = bt.df_to_candles(df)
+    stop, target = (90, 120) if buy else (110, 80)
+    sig = logic.TradeSignal(direction, candles[0], candles[1], 100, stop, 10, 2, target, "1h",
+                            entry_rule="NEXT_CANDLE_OPEN")
+    cfg = _bt_config(c.pattern_type, c.make_config(0,0), overlap=False)
+    cfg.break_even_stop_enabled = feature == "break_even"
+    cfg.trailing_stop_enabled = feature == "trailing"
+    cfg.break_even_trigger_rr = cfg.trailing_break_even_rr = 100  # Never activates.
+    with patch.object(bt, "load_candles_df", return_value=df), \
+         patch.object(getattr(bt,c.engine), "run_strategy", return_value=[sig]):
+        trades, ignored = bt.run_full_backtest(cfg)
+    assert len(trades) == 1 and not ignored
+    trade = trades[0]
+    assert trade.outcomes[ExitModel.WORST_CASE][:2] == (TradeOutcome.LOSS, stop)
+    assert trade.outcomes[ExitModel.BEST_CASE][:2] == (TradeOutcome.WIN, target)
+    assert trade.outcomes[ExitModel.CANDLE_BIAS][:2] == (TradeOutcome.WIN, target)
+
+
+@pytest.mark.parametrize("direction", [BUY, SELL])
+@pytest.mark.parametrize("entry_offset", [0, -1])
+def test_engulfing_actual_buffer_rejects_zero_or_wrong_side_target(direction, entry_offset):
+    buy = direction == BUY
+    t0 = datetime(2026,1,5)
+    rows = [(100,101,90,99),(99,103,89,102),(89,92,88,90)]
+    if not buy:
+        rows = [(200-o,200-low,200-h,200-close) for o,h,low,close in rows]
+    candles = [logic.Candle(t0+timedelta(hours=i),*row) for i,row in enumerate(rows)]
+    cfg = engulfing_logic.EngulfingConfig(
+        buy_lookback_candles=0, sell_lookback_candles=0, require_buy_context=False, require_sell_context=False,
+        buy_entry_rule=logic.EntryRule.HAMMER_LOW, sell_entry_rule=logic.EntryRule.HAMMER_HIGH,
+        buy_entry_offset=entry_offset, sell_entry_offset=-entry_offset,
+        buy_buffer_mode=logic.BufferMode.FLAT_AMOUNT,sell_buffer_mode=logic.BufferMode.FLAT_AMOUNT,
+        buy_sl_buffer_flat=2,sell_sl_buffer_flat=2,buy_actual_buffer=True,sell_actual_buffer=True,
+        enable_risk_limit=False)
+    sig, = engulfing_logic.run_strategy(candles,"1h",cfg)
+    assert sig.ignored
+    assert "Actual buffer" in sig.ignore_reason

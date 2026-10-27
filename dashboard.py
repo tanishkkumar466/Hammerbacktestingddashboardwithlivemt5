@@ -16021,6 +16021,7 @@ class BacktestDashboard(QMainWindow):
             '<span style="background-color:#D7F5DD; padding:2px 10px; border-radius:4px;">BUY</span> '
             '<span style="background-color:#FADBD8; padding:2px 10px; border-radius:4px;">SELL</span> '
             '<span style="background-color:#D2E3FC; padding:2px 10px; border-radius:4px;">Candle bias</span>'
+            '<br>Wins/losses and profit statistics use net P&amp;L after costs; zero-P&amp;L trades retain their recorded outcome. '
             '<br>Trade count: <b>Total Trades</b> is WIN + LOSS only. '
             'Overlap skips are <b>Skipped Overlap</b> (not in Total Trades). '
             'Taken setups = Total Trades + Skipped Overlap + Still Open. '

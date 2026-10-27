@@ -230,3 +230,24 @@ if __name__ == "__main__":
         fn()
         print(f"ok  {fn.__name__}")
     print("all position-sizing tests passed")
+
+
+def test_backtest_and_live_reject_bad_trailing_settings_before_simulation():
+    from live import LiveRunConfig, validate_risk_config
+    import backtest
+    for name in ('trailing_break_even_rr','trailing_lock_rr','trailing_distance_rr'):
+        for value in (float('nan'),float('inf'),-1):
+            cfg=BacktestConfig(trailing_stop_enabled=True)
+            setattr(cfg,name,value)
+            assert validate_position_sizing_config(cfg)
+            live_cfg=LiveRunConfig(symbol="XAUUSD",timeframe_label="1h",volume=.01,magic=1,
+                                   max_open_positions=1,poll_interval_sec=1,trailing_stop_enabled=True)
+            setattr(live_cfg,name,value)
+            assert validate_risk_config(live_cfg,real_money=False)
+    cfg=BacktestConfig(trailing_stop_enabled=True,trailing_break_even_rr=.5,trailing_lock_rr=2)
+    assert 'cannot exceed' in validate_position_sizing_config(cfg)
+    import pytest
+    with pytest.raises(ValueError,match='cannot exceed'):
+        backtest.resolve_rr_trailing_exit(logic.TradeDirection.BUY,90,140,100,10,[105],[99],[0],cfg,open_prices=[100])
+    assert validate_position_sizing_config(BacktestConfig(trailing_stop_enabled=True,
+                         trailing_break_even_rr=2,trailing_lock_rr=1,trailing_distance_rr=.5)) is None

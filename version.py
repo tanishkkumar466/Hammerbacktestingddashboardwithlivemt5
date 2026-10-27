@@ -7,7 +7,7 @@ import functools
 import os
 import sys
 
-__version__ = "1.0.51"
+__version__ = "1.0.52"
 
 BUILD_COMMIT_FILE = "_build_commit.txt"
 

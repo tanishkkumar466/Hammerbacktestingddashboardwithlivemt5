@@ -303,3 +303,30 @@ def test_still_open_trade_blocks_a_bar_close_entry_on_the_last_bar():
     out = {t.signal.entry_candle.timestamp: t.outcomes[ExitModel.WORST_CASE][0] for t in ledger}
     assert out[_t(1)] == TradeOutcome.STILL_OPEN
     assert out[_t(4)] == TradeOutcome.SKIPPED_OVERLAP
+
+
+def test_cost_losing_break_even_uses_loss_metrics_and_keeps_zero_win_convention():
+    # Two price-WIN exits: fees make one a net loss; the other really is $0.
+    df = pl.DataFrame({
+        "exit_model":["worst_case"]*3,"outcome":["WIN","WIN","WIN"],
+        "entry_time":[_t(i) for i in range(3)],"exit_time":[_t(i+1) for i in range(3)],
+        "pnl_usd":[-2.0,0.0,10.0],"risk_usd":[100.0]*3,"bars_held":[1,1,2],
+        "settlement_sequence":[0,1,2]})
+    r, = bt.compute_metrics_grouped(df,[],10000).to_dicts()
+    assert r["gross_profit"] == 10 and r["gross_loss"] == -2
+    assert r["net_pnl"] == 8 and r["ending_capital"] == 10008
+    assert r["wins"] == 2 and r["losses"] == 1  # $0 WIN remains a win by convention.
+    assert r["profit_factor"] == 5
+    assert r["avg_win_usd"] == 5 and r["avg_loss_usd"] == -2
+    assert r["win_rate_pct"] == pytest.approx(200/3)
+    assert r["max_consecutive_losses"] == 1 and r["max_consecutive_wins"] == 2
+
+
+def test_cost_losing_break_even_alone_never_has_negative_gross_profit():
+    df = pl.DataFrame({"exit_model":["worst_case"],"outcome":["WIN"],
+        "entry_time":[_t(0)],"exit_time":[_t(1)],"pnl_usd":[-2.0],
+        "risk_usd":[100.0],"bars_held":[1]})
+    r, = bt.compute_metrics_grouped(df,[],10000).to_dicts()
+    assert r["gross_profit"] == 0 and r["gross_loss"] == -2
+    assert r["net_pnl"] == -2 and r["profit_factor"] == 0
+    assert r["wins"] == 0 and r["losses"] == 1
