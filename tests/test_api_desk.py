@@ -612,3 +612,57 @@ def test_corrupt_store_files_load_empty(tmp_path, content):
     p.write_text(content, encoding="utf-8")
     assert load_accounts(str(p)).accounts == []
     assert load_bindings(str(p)).bindings == []
+
+
+def test_worker_individual_stop_leaves_sibling_running_until_global_shutdown(monkeypatch):
+    def start(sid):
+        return ('start_slot',dict(slot_id=sid,live_config=None,pattern_type='engulfing',
+                                  strategy_config=None,indicator_stack=None))
+    events=_drive_worker(monkeypatch,True,[
+        ('connect',dict(login=777,server='Demo',terminal_path='')),
+        start('strategy-a'),start('strategy-b'),
+        ('stop_slot',dict(slot_id='strategy-a')),('ping',{}),
+    ])
+    pong=next(i for i,e in enumerate(events) if e['kind']=='pong')
+    before=[e['slot_id'] for e in events[:pong] if e['kind']=='slot_stopped']
+    after=[e['slot_id'] for e in events[pong+1:] if e['kind']=='slot_stopped']
+    assert before==['strategy-a']
+    assert after==['strategy-b']
+
+
+def test_worker_does_not_allow_restart_before_slow_slot_really_finishes(monkeypatch):
+    import broker
+    import live as live_trading
+    import live_account_worker
+    release=threading.Event()
+    class SlowEngine(_FakeEngineLoop):
+        def run(self):
+            release.wait(5)
+    monkeypatch.setattr(broker,'MT5Broker',_FakeMT5Broker)
+    monkeypatch.setattr(live_trading,'LiveTradingEngine',SlowEngine)
+    _FakeMT5Broker.connect_ok=True
+    original_join=threading.Thread.join
+    def fast_timeout(th, timeout=None):
+        # Model a broker call that outlasts the worker's stop/join timeout.
+        if th.name.startswith('live-slot-'):
+            return
+        return original_join(th,timeout)
+    monkeypatch.setattr(threading.Thread,'join',fast_timeout)
+    cmd_q,evt_q=queue.Queue(),queue.Queue()
+    worker=threading.Thread(target=live_account_worker.account_worker_main,args=('slow-acc','Slow',cmd_q,evt_q),daemon=True)
+    worker.start()
+    start=dict(cmd='start_slot',slot_id='slow-slot',live_config=None,pattern_type='engulfing',strategy_config=None,indicator_stack=None)
+    for message in [dict(cmd='connect',login=777,server='Demo'),start,
+                    dict(cmd='stop_slot',slot_id='slow-slot'),start,dict(cmd='ping'),dict(cmd='shutdown')]:
+        cmd_q.put(message)
+    try:
+        worker.join(3)
+        assert not worker.is_alive()
+        events=[]
+        while not evt_q.empty(): events.append(evt_q.get())
+        assert any(e['kind']=='error' and 'already running' in e.get('message','') for e in events)
+        assert not any(e['kind']=='slot_stopped' for e in events)
+    finally:
+        release.set()
+        for th in threading.enumerate():
+            if th.name=='live-slot-slow-slot': original_join(th,2)

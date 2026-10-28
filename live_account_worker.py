@@ -52,7 +52,7 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
             return {}
 
     def _stop_slot(slot_id: str, join_sec: float = 6.0) -> None:
-        worker = slots.pop(slot_id, None)
+        worker = slots.get(slot_id)
         if worker is None:
             return
         eng = worker.get("engine")
@@ -67,7 +67,14 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
                 th.join(timeout=join_sec)
         except Exception:
             pass
-        emit("slot_stopped", slot_id=slot_id)
+        if th is not None and th.is_alive():
+            log(f"Slot {slot_id} is still stopping; waiting for its engine to finish.")
+            return
+        # The engine thread normally removes itself and emits slot_stopped.
+        # Never report a timed-out engine as stopped or allow a duplicate start.
+        if slots.get(slot_id) is worker:
+            slots.pop(slot_id, None)
+            emit("slot_stopped", slot_id=slot_id)
 
     def _stop_all_slots() -> None:
         for sid in list(slots.keys()):

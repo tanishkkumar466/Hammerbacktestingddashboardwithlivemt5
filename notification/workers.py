@@ -1,10 +1,33 @@
-"""Background workers for Telegram — keep network off the GUI thread."""
+"""Background notification workers — keep network off the GUI thread."""
 
 from __future__ import annotations
 
 from PySide6.QtCore import QThread, Signal
 
 from . import telegram as telegram_notify
+from . import email as email_notify
+
+
+class TradeEmailWorker(QThread):
+    """Send a captured trade report without blocking charts or the live engines."""
+
+    def __init__(self, config, details: str, *, note="", summary="", app_version="", parent=None):
+        super().__init__(parent)
+        self._config = config
+        self._details = details
+        self._note = note
+        self._summary = summary
+        self._version = app_version
+        self.result = (False, "Report was not sent.")
+
+    def run(self):
+        try:
+            self.result = email_notify.send_trade_report(
+                self._config, self._details, note=self._note, summary=self._summary,
+                app_version=self._version,
+            )
+        except Exception:
+            self.result = (False, "Report could not be sent. Check the SMTP configuration.")
 
 
 class TelegramTestWorker(QThread):

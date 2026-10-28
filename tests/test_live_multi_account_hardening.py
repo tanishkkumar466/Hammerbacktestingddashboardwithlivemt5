@@ -36,3 +36,25 @@ def test_poll_events_default_handles_burst():
     # No queue yet — empty drain must not crash
     assert h.poll_events() == []
     assert h.poll_events(max_n=200) == []
+
+
+def test_stopping_one_engine_does_not_shutdown_shared_ray(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from live import LiveTradingEngine
+    ray=SimpleNamespace(is_initialized=lambda:True,shutdown=Mock())
+    monkeypatch.setitem(sys.modules,'ray',ray)
+    engines=[]
+    for _ in range(2):
+        eng=LiveTradingEngine.__new__(LiveTradingEngine)
+        eng._run_impl=lambda:None
+        eng._executor=None
+        eng._ray_remote=object()
+        eng.touch_heartbeat=lambda:None
+        eng.log=lambda message:None
+        engines.append(eng)
+    engines[0].run()
+    ray.shutdown.assert_not_called()
+    assert engines[0]._ray_remote is None
+    assert engines[1]._ray_remote is not None

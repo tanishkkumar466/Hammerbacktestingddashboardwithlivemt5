@@ -41,6 +41,8 @@ def _tables():
 
 @pytest.fixture()
 def dash(tmp_path, monkeypatch):
+    # Worker-loop tests run in-process and clear this child-process variable.
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     import dashboard
 
     ini = str(tmp_path / "settings.ini")
@@ -661,3 +663,339 @@ def test_fetch_dialog_warns_on_failed_empty_or_unconfirmed_history(dash, monkeyp
     dialog._worker = None
     dialog.deleteLater()
     app.processEvents()
+
+
+def test_engulfing_new_c1_rules_preset_and_api_roundtrip(dash):
+    from API.runtime import build_engulfing_strategy
+    w, _, app, _ = dash
+    w.pattern_combo.setCurrentText('Engulfing')
+    app.processEvents()
+    values={'buy_min_c1_body':'.12','buy_max_c1_body':'.5','buy_min_c1_body_pct':'10',
+            'buy_max_c1_body_pct':'60','buy_max_body_ratio':'1.3',
+            'sell_min_c1_body':'.25','sell_max_c1_body':'1.5','sell_max_body_ratio':'1.5'}
+    for name,value in values.items():
+        w.field_widgets['engulfing_'+name].setText(value)
+    w.field_widgets['engulfing_buy_context_reference'].setCurrentText('C1 low')
+    w.field_widgets['engulfing_sell_context_reference'].setCurrentText('C1 high')
+    w.field_widgets['engulfing_sell_require_close_beyond_c1_open'].setChecked(False)
+    snapshot=w._collect_preset_snapshot()
+    cfg=w._build_engulfing_strategy_config()
+    parsed=build_engulfing_strategy(snapshot)
+    for name,value in values.items():
+        assert getattr(cfg,name)==getattr(parsed,name)==float(value)
+        assert 'engulfing_'+name in snapshot['fields']
+    assert parsed.buy_context_reference=='C1 low'
+    assert parsed.sell_context_reference=='C1 high'
+    assert parsed.buy_require_close_beyond_c1_open
+    assert not parsed.sell_require_close_beyond_c1_open
+    assert not w._invalid_parameter_fields()
+    w._redraw_engulfing_preview()
+    assert w.candle_widget.engulfing_pair[2] <= 1.3
+    w.field_widgets['engulfing_buy_max_body_ratio'].setText('1')
+    assert any('must exceed 1' in p['problem'] for p in w._invalid_parameter_fields())
+
+
+def test_live_row_start_targets_clicked_slot_not_selected_row(dash, monkeypatch):
+    from live_accounts import LiveSlot
+    from PySide6.QtWidgets import QPushButton
+    from unittest.mock import Mock
+    w, _, _, _ = dash
+    aid=w._primary_live_account_id
+    first=w._live_desk.slots_for_account(aid)[0]
+    second=LiveSlot.new(aid,'Another strategy',1101)
+    w._live_desk.slots.append(second)
+    w._refresh_live_desk_tables()
+    w._select_live_slot_row(aid,first.id)
+    start_account=Mock()
+    monkeypatch.setattr(w,'_on_live_start_account',start_account)
+    table=w.live_desk_table
+    buttons=[b for b in table.findChildren(QPushButton) if b.property('slotAction')=='start' and b.property('slotId')==second.id]
+    assert len(buttons)==1 and buttons[0].isEnabled()
+    buttons[0].click()
+    start_account.assert_called_once_with(aid)
+    assert w._selected_live_slot_id(aid)==second.id
+    assert w.live_start_btn.text()=='Start selected'
+    assert w.live_stop_btn.text()=='Stop all'
+
+
+def test_live_individual_stop_isolated_and_global_stop_still_available(dash, monkeypatch):
+    from live_accounts import LiveSlot,LiveAccount
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QPushButton
+    from unittest.mock import Mock
+    w, _, _, _ = dash
+    aid=w._primary_live_account_id
+    first=w._live_desk.slots_for_account(aid)[0]
+    second=LiveSlot.new(aid,'Second strategy',1101)
+    other=LiveAccount.new('Other',1200)
+    third=LiveSlot.new(other.id,'Other account strategy',1200)
+    w._live_desk.accounts.append(other)
+    w._live_desk.slots.extend([second,third])
+    handle=Mock();handle.is_alive.return_value=True
+    other_handle=Mock();other_handle.is_alive.return_value=True
+    w._account_handles={aid:handle,other.id:other_handle}
+    w._live_workers={s.id:dict(remote=True,account_id=s.account_id) for s in (first,second,third)}
+    w._refresh_live_desk_tables()
+    w._select_live_slot_row(aid,first.id)
+    stop=next(b for b in w.live_desk_table.findChildren(QPushButton)
+              if b.property('slotAction')=='stop' and b.property('slotId')==second.id)
+    stop.click()
+    handle.send.assert_called_once_with('stop_slot',slot_id=second.id)
+    other_handle.send.assert_not_called()
+    assert w._live_stopping_slots=={second.id}
+    assert set(w._live_workers)=={first.id,second.id,third.id}
+    row=next(r for r in range(w.live_desk_table.rowCount()) if w.live_desk_table.item(r,0).data(Qt.UserRole)==second.id)
+    controls=w.live_desk_table.cellWidget(row,9).findChildren(QPushButton)
+    assert all(not b.isEnabled() for b in controls)
+    assert any(b.text()=='Stopping…' for b in controls)
+    w._stop_live_slot(second.id)  # repeat click must not send another command
+    assert handle.send.call_count==1
+    handle.send.reset_mock()
+    w.live_stop_btn.click()
+    handle.send.assert_called_once_with('stop_all_slots')
+    other_handle.send.assert_not_called()
+    assert third.id not in w._live_stopping_slots
+    w._live_workers.clear();w._live_stopping_slots.clear();w._account_handles.clear()
+
+
+def test_live_local_stop_waits_for_finish_without_stopping_sibling(dash):
+    from live_accounts import LiveSlot
+    from unittest.mock import Mock
+    w, _, _, _ = dash
+    aid=w._primary_live_account_id
+    first=w._live_desk.slots_for_account(aid)[0]
+    second=LiveSlot.new(aid,'Second',1101);w._live_desk.slots.append(second)
+    engines=[Mock(),Mock()];threads=[Mock(),Mock()]
+    for th in threads: th.isRunning.return_value=True
+    w._live_workers={s.id:dict(account_id=aid,engine=eng,thread=th)
+                     for s,eng,th in zip((first,second),engines,threads)}
+    w._stop_live_slot(first.id)
+    engines[0].request_stop.assert_called_once()
+    engines[1].request_stop.assert_not_called()
+    threads[0].wait.assert_not_called()
+    threads[1].request_stop.assert_not_called()
+    assert w._live_stopping_slots=={first.id} and len(w._live_workers)==2
+    w._on_live_slot_finished(first.id)
+    assert first.last_run_state=='stopped'
+    assert not w._live_stopping_slots and set(w._live_workers)=={second.id}
+    w._live_workers.clear()
+
+
+def test_live_failed_individual_stop_keeps_row_running(dash):
+    from unittest.mock import Mock
+    w, _, _, _ = dash
+    slot=w._live_desk.slots[0]
+    handle=Mock();handle.is_alive.return_value=True;handle.send.side_effect=RuntimeError('queue closed')
+    w._account_handles={slot.account_id:handle}
+    w._live_workers={slot.id:dict(remote=True,account_id=slot.account_id)}
+    w._stop_live_slot(slot.id)
+    assert slot.id in w._live_workers and slot.id not in w._live_stopping_slots
+    w._live_workers.clear();w._account_handles.clear()
+
+
+def _email_inspector(dash,monkeypatch):
+    import backtest
+    w,_,app,dashboard=dash
+    def draw(self,fig,trade,cfg): self._ax=fig.add_subplot(111)
+    monkeypatch.setattr(dashboard.TradeInspectDialog,'_draw_chart',draw)
+    monkeypatch.setattr(dashboard.TradeInspectDialog,'_install_draw_events',lambda self:None)
+    monkeypatch.setattr(dashboard.TradeInspectDialog,'_disconnect_draw_events',lambda self:None)
+    monkeypatch.setattr(dashboard.TradeInspectDialog,'_refresh_details',lambda self,trade:setattr(self,'_details_text','Exact report '+trade['outcome']))
+    first=dict(direction='BUY',timeframe='3m',outcome='WIN',entry_price=100,stop_loss=99,target=102,pnl_usd=20)
+    second=dict(first,outcome='LOSS',pnl_usd=-10)
+    return dashboard.TradeInspectDialog(w,first,backtest.BacktestConfig(),trades=[first,second])
+
+
+def _wait_for_email(app):
+    import time
+    deadline=time.monotonic()+3
+    while getattr(app,'_trade_email_workers',set()) and time.monotonic()<deadline:
+        app.processEvents();time.sleep(.005)
+    assert not getattr(app,'_trade_email_workers',set())
+
+
+def test_one_click_email_captures_trade_without_form_and_prevents_duplicates(dash,monkeypatch):
+    import time,threading
+    from PySide6.QtCore import QTimer
+    from notification import email as mail
+    w,_,app,dashboard=dash
+    cfg=mail.SMTPSettings(host='smtp.example.com',sender='sender@example.com')
+    mail.save_settings(w._settings,cfg)
+    entered=threading.Event();release=threading.Event();sent=[]
+    def send(config,details,**kwargs):
+        sent.append((config,details,kwargs));entered.set();release.wait(3)
+        return True,'Report accepted by the SMTP server.'
+    monkeypatch.setattr(mail,'send_trade_report',send)
+    dialog=_email_inspector(dash,monkeypatch)
+    monkeypatch.setattr(dashboard,'TradeEmailSettingsDialog',lambda *a:pytest.fail('Report must not open a setup form'))
+    assert dialog._email_report_button.width()<=28
+    tick=[];QTimer.singleShot(0,lambda:tick.append(True))
+    try:
+        dialog._email_report_button.click()
+        deadline=time.monotonic()+2
+        while not entered.is_set() and time.monotonic()<deadline:
+            app.processEvents();time.sleep(.005)
+        app.processEvents()
+        assert entered.is_set() and tick
+        assert not dialog._email_report_button.isEnabled()
+        dialog._email_trade_report()
+        assert len(sent)==1
+        dialog._navigate(1)  # in-flight report must keep the originally clicked trade
+    finally:
+        release.set();_wait_for_email(app)
+    assert dialog._email_report_status.text()=='Sent'
+    assert sent[0][1]=='Exact report WIN'
+    assert sent[0][0].recipient=='tanishkkumar466@gmail.com'
+    assert 'XAUUSD' in sent[0][2]['summary']
+    dialog._email_report_button.click();_wait_for_email(app)
+    assert sent[1][1]=='Exact report LOSS'
+    dialog._navigate(-1);dialog._email_report_button.click()
+    assert len(sent)==2 and dialog._email_report_status.text()=='Already sent'
+    dialog.deleteLater();app.processEvents()
+
+
+def test_one_click_email_survives_inspector_close(dash,monkeypatch):
+    import threading
+    from notification import email as mail
+    w,_,app,_=dash
+    mail.save_settings(w._settings,mail.SMTPSettings(host='smtp.example.com',sender='sender@example.com'))
+    release=threading.Event()
+    monkeypatch.setattr(mail,'send_trade_report',lambda *a,**kw:(release.wait(2) or True,'accepted'))
+    dialog=_email_inspector(dash,monkeypatch)
+    dialog._email_report_button.click()
+    worker=dialog._email_report_worker
+    dialog.deleteLater();app.sendPostedEvents(None,0);app.processEvents()
+    assert worker.parent() is app
+    release.set();_wait_for_email(app)
+
+
+def test_email_admin_settings_saved_once_and_missing_setup_never_opens_form(dash,monkeypatch):
+    from unittest.mock import Mock
+    from notification import email as mail
+    w,_,app,dashboard=dash
+    send=Mock(return_value=(False,'SMTP connection failed'))
+    monkeypatch.setattr(mail,'send_trade_report',send)
+    dialog=_email_inspector(dash,monkeypatch)
+    dialog._email_report_button.click()
+    assert dialog._email_report_status.text()=='Setup needed'
+    send.assert_not_called()
+    settings=dashboard.TradeEmailSettingsDialog(w)
+    for name,value in {'host':'smtp.example.com','sender':'sender@example.com','username':''}.items():
+        settings._smtp_fields[name].setText(value)
+    settings._save_settings()
+    send.assert_not_called()
+    assert mail.load_settings(w._settings).host=='smtp.example.com'
+    dialog._email_report_button.click();_wait_for_email(app)
+    assert dialog._email_report_status.text()=='Failed'
+    assert not dialog._email_report_sent
+    settings.deleteLater();dialog.deleteLater();app.processEvents()
+
+
+def test_zero_trade_worker_completes_instead_of_csv_failure(dash,tmp_path,monkeypatch):
+    import backtest
+    w,_,_,dashboard=dash
+    folder=tmp_path/'legacy-empty';folder.mkdir()
+    (folder/'trade_ledger.csv').write_text('exit_model,outcome,entry_time,pnl_usd\n')
+    for name in ['overall','by_year','by_month','by_timeframe','by_direction','by_session']:
+        (folder/f'summary_{name}.csv').write_text('\n')
+    tables={'ledger':pl.DataFrame(),'overall':pl.DataFrame()}
+    monkeypatch.setattr(backtest,'run_backtest_and_export',lambda *a,**kw:tables)
+    cfg=backtest.BacktestConfig(output_root=str(tmp_path),run_name='legacy-empty')
+    worker=dashboard.BacktestWorker(cfg)
+    completed=[];failed=[]
+    worker.finished.connect(lambda *args:completed.append(args))
+    worker.failed.connect(lambda *args:failed.append(args))
+    worker.run()
+    assert len(completed)==1 and not failed
+    w._fill_overall_vertical(tables['overall'])
+    assert 'No trades matched' in w.overall_table.item(0,0).text()
+
+
+def _all_indicator_inspector(dash,monkeypatch):
+    import math
+    from datetime import datetime,timedelta
+    import backtest
+    from indicators.config import IndicatorStackConfig
+    w,_,_,dashboard=dash
+    rows=[]
+    for i in range(160):
+        o=100+8*math.sin((i-1)/4)
+        c=100+8*math.sin(i/4)
+        rows.append(dict(datetime=datetime(2026,1,2)+timedelta(minutes=3*i),open=o,high=max(o,c)+1,
+                         low=min(o,c)-1,close=c,volume=100+i))
+    df=pl.DataFrame(rows)
+    monkeypatch.setattr(backtest,'load_candles_with_warmup',lambda *a,**kw:(df,0))
+    stack=IndicatorStackConfig()
+    for name in ('supertrend','vwap','rolling_vwap','rsi','macd','adx'):
+        getattr(stack,name).enabled=True
+    cfg=backtest.BacktestConfig(indicator_stack=stack)
+    first=dict(direction='BUY',timeframe='3m',outcome='WIN',entry_price=102.,stop_loss=98.,target=110.,pnl_usd=800.,
+               entry_time=rows[80]['datetime'],signal_time=rows[79]['datetime'],exit_time=rows[85]['datetime'],bars_held=6)
+    second=dict(first,entry_time=rows[81]['datetime'],signal_time=rows[80]['datetime'])
+    return dashboard.TradeInspectDialog(w,first,cfg,trades=[first,second]),cfg
+
+
+def test_inspector_indicator_style_updates_without_recalculation_or_losing_zoom(dash,monkeypatch):
+    import pickle,json
+    import numpy as np
+    from PySide6.QtGui import QColor
+    _,_,app,dashboard=dash
+    dialog,cfg=_all_indicator_inspector(dash,monkeypatch)
+    before=pickle.dumps(cfg)
+    assert {'supertrend_up','supertrend_down','vwap','rolling_vwap','rsi','macd','macd_signal',
+            'adx','adx_plus_di','adx_minus_di'} <= set(dialog._indicator_artists)
+    dialog._indicator_style_combo.setCurrentIndex(dialog._indicator_style_combo.findData('vwap'))
+    line=dialog._indicator_artists['vwap']['artists'][0]
+    x,y=line.get_data();x=np.array(x).copy();y=np.array(y).copy()
+    dialog._ax.set_xlim(5,20);dialog._ax.set_ylim(90,115)
+    drawing=dialog._ax.axhline(105,color='black')
+    dialog._indicator_width.setValue(4.5)
+    monkeypatch.setattr(dashboard.QColorDialog,'getColor',lambda *a,**kw:QColor('#ff00aa'))
+    dialog._pick_indicator_color()
+    dialog._indicator_line_style.setCurrentIndex(dialog._indicator_line_style.findData(':'))
+    dialog._indicator_visible.setChecked(False)
+    assert line.get_linewidth()==4.5 and line.get_color()=='#ff00aa' and line.get_linestyle()==':'
+    assert not line.get_visible()
+    assert dialog._ax.get_xlim()==(5,20) and dialog._ax.get_ylim()==(90,115)
+    assert drawing in dialog._ax.lines and drawing.get_visible()
+    np.testing.assert_array_equal(line.get_xdata(),x);np.testing.assert_array_equal(line.get_ydata(),y)
+    assert pickle.dumps(cfg)==before
+    saved=json.loads(dialog._appearance_settings.value('inspection/indicator_styles'))
+    assert saved['vwap']['width']==4.5 and not saved['vwap']['visible']
+    dialog._navigate(1)
+    new=dialog._indicator_artists['vwap']['artists'][0]
+    assert new is not line and new.get_linewidth()==4.5 and not new.get_visible()
+    dialog._indicator_style_combo.setCurrentIndex(dialog._indicator_style_combo.findData('vwap'))
+    dialog._reset_indicator_style()
+    assert new.get_linewidth()==2 and new.get_visible() and new.get_color().lower()=='#1a73e8'
+    assert 'vwap' not in json.loads(dialog._appearance_settings.value('inspection/indicator_styles'))
+    dialog.deleteLater();app.processEvents()
+
+
+def test_inspector_supertrend_styles_all_segments_and_double_click_opens_controls(dash,monkeypatch):
+    from types import SimpleNamespace
+    _,_,app,_=dash
+    dialog,_=_all_indicator_inspector(dash,monkeypatch)
+    key='supertrend_up'
+    dialog._indicator_style_toggle.setChecked(False)
+    artists=dialog._indicator_artists[key]['artists']
+    assert len(artists)>1
+    dialog._on_indicator_pick(SimpleNamespace(mouseevent=SimpleNamespace(dblclick=True),artist=artists[0]))
+    assert dialog._indicator_style_toggle.isChecked() and dialog._indicator_style_combo.currentData()==key
+    dialog._indicator_width.setValue(6)
+    assert all(a.get_linewidth()==6 for a in artists)
+    assert all(a.get_linewidth()==2.2 for a in dialog._indicator_artists['supertrend_down']['artists'])
+    dialog.deleteLater();app.processEvents()
+
+
+def test_inspector_appearance_restores_and_invalid_saved_styles_do_not_break_chart(dash,monkeypatch):
+    import json
+    w,_,app,_=dash
+    w._settings.setValue('inspection/indicator_styles',json.dumps({'rsi':{'width':3,'color':'#123456','style':'-.','visible':True},
+        'vwap':{'width':'not-a-number','color':'bad-colour','style':'invalid','visible':'false'}}))
+    dialog,_=_all_indicator_inspector(dash,monkeypatch)
+    rsi=dialog._indicator_artists['rsi']['artists'][0]
+    vwap=dialog._indicator_artists['vwap']['artists'][0]
+    assert rsi.get_linewidth()==3 and rsi.get_color()=='#123456' and rsi.get_linestyle()=='-.'
+    assert vwap.get_linewidth()==2 and vwap.get_visible()
+    dialog.deleteLater();app.processEvents()

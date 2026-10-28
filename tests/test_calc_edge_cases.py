@@ -450,3 +450,50 @@ def test_real_money_needs_every_risk_limit():
         assert live_trading.validate_risk_config(_live_cfg(**bad), real_money=True), bad
         assert live_trading.validate_risk_config(_live_cfg(**bad), real_money=False) is None
         assert live_trading.validate_risk_config(_live_cfg(**{**bad, "dry_run": True}), real_money=True) is None
+
+
+@pytest.mark.parametrize('content',['','\n','  \n'])
+def test_plotting_accepts_legacy_empty_csvs(tmp_path,content,capsys):
+    import plotting
+    folder=tmp_path/'run';folder.mkdir()
+    for name in ['trade_ledger.csv','summary_overall.csv','summary_by_year.csv','summary_by_month.csv',
+                 'summary_by_timeframe.csv','summary_by_direction.csv','summary_by_session.csv']:
+        (folder/name).write_text(content)
+    cfg=plotting.PlottingConfig(backtest_output_dir=str(folder),output_dir=str(tmp_path/'plots'))
+    assert plotting.load_trade_ledger(cfg).is_empty()
+    assert plotting.load_summary(cfg,'overall').is_empty()
+    plotting.generate_all_plots(cfg)
+    yearly=plotting.generate_yearly_summary(cfg)
+    assert yearly.is_empty()
+    assert pl.read_csv(tmp_path/'plots'/'yearly_detailed_summary.csv').is_empty()
+    log=capsys.readouterr().out
+    assert 'No trades matched' in log and '[ERROR]' not in log
+
+
+def test_plotting_empty_summary_does_not_mask_malformed_csv(tmp_path):
+    import plotting
+    cfg=plotting.PlottingConfig(backtest_output_dir=str(tmp_path))
+    with pytest.raises(FileNotFoundError): plotting.load_trade_ledger(cfg)
+    assert plotting.load_summary(cfg,'missing').is_empty()
+    path=tmp_path/'summary_overall.csv'
+    path.write_text('exit_model,total_trades\nworst_case,2,unexpected\n')
+    with pytest.raises(pl.exceptions.ComputeError): plotting.load_summary(cfg,'overall')
+    path.write_text('exit_model,total_trades,net_pnl\nworst_case,2,12.5\n')
+    assert plotting.load_summary(cfg,'overall').row(0)==('worst_case',2,12.5)
+
+
+def test_zero_trade_exports_are_header_only_and_reloadable(tmp_path,monkeypatch):
+    import plotting,session_state
+    monkeypatch.setattr(bt,'expand_market_targets',lambda *a,**kw:[('spot',str(tmp_path/'data'),'XAUUSD')])
+    monkeypatch.setattr(bt,'run_full_backtest',lambda cfg:([],[]))
+    cfg=BacktestConfig(data_root=str(tmp_path/'data'),output_root=str(tmp_path),run_name='empty-run')
+    tables=bt.run_backtest_and_export(cfg)
+    assert tables['ledger'].is_empty() and tables['overall'].is_empty()
+    folder=tmp_path/'empty-run'
+    for path in folder.glob('*.csv'):
+        assert pl.read_csv(path).is_empty(),path.name
+    restored=session_state.load_run_tables(str(folder))
+    assert restored is not None and restored['overall'].is_empty()
+    plot_cfg=plotting.PlottingConfig(backtest_output_dir=str(folder),output_dir=str(tmp_path/'plots'))
+    plotting.generate_all_plots(plot_cfg)
+    plotting.generate_yearly_summary(plot_cfg)

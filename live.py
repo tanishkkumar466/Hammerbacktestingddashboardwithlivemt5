@@ -1766,13 +1766,8 @@ class LiveTradingEngine:
             if self._executor is not None:
                 self._executor.shutdown(wait=False, cancel_futures=True)
             if self._ray_remote is not None:
-                try:
-                    import ray  # type: ignore
-
-                    if ray.is_initialized():
-                        ray.shutdown()
-                except Exception:
-                    pass
+                # Ray belongs to this process and can be shared by sibling
+                # slots. Stopping one engine must not shut down their runtime.
                 self._ray_remote = None
             self.touch_heartbeat()
             self.log("[LIVE] Worker exited.")

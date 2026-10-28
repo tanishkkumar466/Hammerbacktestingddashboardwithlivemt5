@@ -1,7 +1,8 @@
 """Combined bullish and bearish engulfing strategy engine.
 
 BUY: C1 red then a larger-bodied C2 green.  SELL: C1 green then a
-larger-bodied C2 red.  Wicks never decide a match; they set the C1/C2 stop.
+larger-bodied C2 red. Body ratios ignore wicks. Optional C1 body percentage
+uses its high-low range; both candles' wick extremes set the stop.
 """
 import math
 from dataclasses import dataclass, field
@@ -18,10 +19,26 @@ class EngulfingConfig:
     sell_min_c2_body: float = 0.0
     buy_max_c2_body: float = 0.0
     sell_max_c2_body: float = 0.0
+    buy_min_c1_body: float = 0.0
+    buy_max_c1_body: float = 0.0
+    sell_min_c1_body: float = 0.0
+    sell_max_c1_body: float = 0.0
+    buy_min_c1_body_pct: float = 0.0
+    buy_max_c1_body_pct: float = 0.0
+    sell_min_c1_body_pct: float = 0.0
+    sell_max_c1_body_pct: float = 0.0
+    buy_max_body_ratio: float = 0.0
+    sell_max_body_ratio: float = 0.0
+    buy_require_close_beyond_c1_open: bool = True
+    sell_require_close_beyond_c1_open: bool = True
     buy_lookback_candles: int = 2
     sell_lookback_candles: int = 2
     require_buy_context: bool = True
     require_sell_context: bool = True
+    buy_context_reference: str = "Prior close trend"
+    sell_context_reference: str = "Prior close trend"
+    buy_context_comparison: str = "At or above"
+    sell_context_comparison: str = "At or below"
     buy_entry_rule: logic.EntryRule = logic.EntryRule.NEXT_CANDLE_OPEN
     sell_entry_rule: logic.EntryRule = logic.EntryRule.NEXT_CANDLE_OPEN
     buy_entry_offset: float = 0.0
@@ -45,6 +62,72 @@ class EngulfingConfig:
     def __post_init__(self):
         for side in ("buy", "sell"):
             body_limits(self, side)
+            for quantity in ("c1_body", "c1_body_pct", "body_ratio"):
+                lo, hi = rule_limits(self, side, quantity)
+                if quantity == "c1_body_pct" and max(lo, hi) > 100:
+                    raise ValueError(f"{side.upper()} C1 body percentage must be between 0 and 100")
+                if quantity == "body_ratio" and hi and hi <= 1:
+                    raise ValueError(f"{side.upper()} maximum C2/C1 body ratio must exceed 1 (C2 body must be larger)")
+            if getattr(self, f"{side}_context_reference") not in CONTEXT_REFERENCES:
+                raise ValueError(f"Unknown {side.upper()} Engulfing context reference")
+            if getattr(self, f"{side}_context_comparison") not in ("At or above", "At or below"):
+                raise ValueError(f"Unknown {side.upper()} Engulfing context comparison")
+
+
+CONTEXT_REFERENCES = ("Prior close trend", "C1 body midpoint", "C1 high", "C1 low")
+
+
+def rule_limits(config, side, quantity):
+    lo = float(getattr(config, f"{side}_min_{quantity}", 0) or 0)
+    hi = float(getattr(config, f"{side}_max_{quantity}", 0) or 0)
+    if not all(math.isfinite(v) and v >= 0 for v in (lo, hi)):
+        raise ValueError(f"{side.upper()} {quantity} limits must be finite, non-negative numbers")
+    if hi and lo > hi:
+        raise ValueError(f"{side.upper()} minimum {quantity} cannot exceed its maximum")
+    return lo, hi
+
+
+def context_text(config, side):
+    count = int(getattr(config, f"{side}_lookback_candles") or 0)
+    if not getattr(config, f"require_{side}_context") or not count:
+        return "off"
+    reference = getattr(config, f"{side}_context_reference", "Prior close trend")
+    rule = ("lower closes" if side == "buy" else "higher closes") if reference == "Prior close trend" else (
+        f"closes {getattr(config, f'{side}_context_comparison').lower()} {reference}")
+    return f"{count} prior candles: {rule}, before C1"
+
+
+def body_rules_text(config, side):
+    parts = []
+    for quantity, label in (("c1_body", "C1 body (price units)"),
+                            ("c1_body_pct", "C1 body (% of range)"),
+                            ("body_ratio", "C2/C1 body ratio")):
+        lo, hi = rule_limits(config, side, quantity)
+        parts.append((f"{label}: > 1" if quantity == "body_ratio" else f"{label}: ≥ {lo:g}") + (f", ≤ {hi:g}" if hi else "; no maximum"))
+    parts.append("C2 body " + body_limits_text(config, side))
+    if getattr(config, f"{side}_require_close_beyond_c1_open", True):
+        parts.append("C2 close " + (">" if side == "buy" else "<") + " C1 open")
+    return " · ".join(parts)
+
+
+def preview_dimensions(config, side):
+    """A feasible body/range example for the UI, or an explicit empty-set error."""
+    lo1, hi1 = rule_limits(config, side, "c1_body")
+    lo2, hi2 = body_limits(config, side)
+    cap = float(getattr(config, f"{side}_max_body_ratio", 0) or 0)
+    lower = max(lo1, lo2 / cap if cap else 0, config.min_range * 10)
+    upper = min(hi1 or math.inf, hi2 / (1 + 1e-6) if hi2 else math.inf)
+    if lower > upper:
+        raise ValueError("No C1/C2 example fits these body limits and ratio cap")
+    body1 = min(max(1.0, lower), upper)
+    ratio_lo = max(1 + 1e-6, lo2 / body1)
+    ratio_hi = min(cap or math.inf, hi2 / body1 if hi2 else math.inf)
+    if ratio_lo > ratio_hi:
+        raise ValueError("No C1/C2 example fits these body limits and ratio cap")
+    ratio = min(max(1.25, ratio_lo), ratio_hi)
+    pct_lo, pct_hi = rule_limits(config, side, "c1_body_pct")
+    pct = min(max(60.0, pct_lo), pct_hi or 100)
+    return body1, body1 * ratio, pct
 
 
 def body_limits(config, side):
@@ -68,18 +151,10 @@ def _side_value(config: EngulfingConfig, direction: logic.TradeDirection, name: 
 
 
 def describe_engulfing(config: EngulfingConfig) -> str:
-    buy_context = (
-        f"{int(config.buy_lookback_candles)} lower-close candles before C1"
-        if config.require_buy_context and int(config.buy_lookback_candles or 0) else "off"
-    )
-    sell_context = (
-        f"{int(config.sell_lookback_candles)} higher-close candles before C1"
-        if config.require_sell_context and int(config.sell_lookback_candles or 0) else "off"
-    )
     return (
         "Engulfing · bodies only · "
-        f"BUY C2 body {body_limits_text(config, 'buy')}, context {buy_context} · "
-        f"SELL C2 body {body_limits_text(config, 'sell')}, context {sell_context}"
+        f"BUY {body_rules_text(config, 'buy')}, context {context_text(config, 'buy')} · "
+        f"SELL {body_rules_text(config, 'sell')}, context {context_text(config, 'sell')}"
     )
 
 
@@ -95,6 +170,14 @@ def _context_passes(candles: List[logic.Candle], c1_index: int,
     prior = candles[start:c1_index]
     if len(prior) != count:
         return False
+    side = "buy" if direction == logic.TradeDirection.BUY else "sell"
+    reference = getattr(config, f"{side}_context_reference", "Prior close trend")
+    if reference != "Prior close trend":
+        c1 = candles[c1_index]
+        level = {"C1 body midpoint": (c1.open + c1.close) / 2,
+                 "C1 high": c1.high, "C1 low": c1.low}[reference]
+        above = getattr(config, f"{side}_context_comparison") == "At or above"
+        return all(c.close >= level if above else c.close <= level for c in prior)
     if direction == logic.TradeDirection.BUY:
         return all(prior[i].close < prior[i - 1].close for i in range(1, len(prior)))
     return all(prior[i].close > prior[i - 1].close for i in range(1, len(prior)))
@@ -110,7 +193,18 @@ def engulfing_direction(c1: logic.Candle, c2: logic.Candle,
         direction = logic.TradeDirection.SELL
     else:
         return None
-    minimum, maximum = body_limits(config, "buy" if direction == logic.TradeDirection.BUY else "sell")
+    side = "buy" if direction == logic.TradeDirection.BUY else "sell"
+    if getattr(config, f"{side}_require_close_beyond_c1_open", True):
+        if not (c2.close > c1.open if side == "buy" else c2.close < c1.open):
+            return None
+    values = {"c1_body": logic.clean_price(c1.body),
+              "c1_body_pct": logic.clean_price(100 * c1.body / c1.range_) if c1.range_ > 0 else 0,
+              "body_ratio": logic.clean_price(c2.body / c1.body)}
+    for quantity, value in values.items():
+        lo, hi = rule_limits(config, side, quantity)
+        if value < lo or (hi and value > hi):
+            return None
+    minimum, maximum = body_limits(config, side)
     # Boundaries are inclusive; clean arithmetic noise for decimal instruments.
     body = logic.clean_price(c2.body)
     return direction if body >= minimum and (not maximum or body <= maximum) else None

@@ -260,6 +260,22 @@ def build_engulfing_strategy(data: dict) -> engulfing_logic.EngulfingConfig:
     legacy_lookback = _int(_f(fields, "engulfing_lookback_candles"), 2)
     legacy_context = _bool(_f(fields, "engulfing_require_context"), True)
     return engulfing_logic.EngulfingConfig(
+        buy_min_c1_body=_float(_f(fields, "engulfing_buy_min_c1_body"), d.buy_min_c1_body),
+        buy_max_c1_body=_float(_f(fields, "engulfing_buy_max_c1_body"), d.buy_max_c1_body),
+        buy_min_c1_body_pct=_float(_f(fields, "engulfing_buy_min_c1_body_pct"), d.buy_min_c1_body_pct),
+        buy_max_c1_body_pct=_float(_f(fields, "engulfing_buy_max_c1_body_pct"), d.buy_max_c1_body_pct),
+        buy_max_body_ratio=_float(_f(fields, "engulfing_buy_max_body_ratio"), d.buy_max_body_ratio),
+        buy_require_close_beyond_c1_open=_bool(_f(fields, "engulfing_buy_require_close_beyond_c1_open"), d.buy_require_close_beyond_c1_open),
+        buy_context_reference=_f(fields, "engulfing_buy_context_reference", d.buy_context_reference),
+        buy_context_comparison=_f(fields, "engulfing_buy_context_comparison", d.buy_context_comparison),
+        sell_min_c1_body=_float(_f(fields, "engulfing_sell_min_c1_body"), d.sell_min_c1_body),
+        sell_max_c1_body=_float(_f(fields, "engulfing_sell_max_c1_body"), d.sell_max_c1_body),
+        sell_min_c1_body_pct=_float(_f(fields, "engulfing_sell_min_c1_body_pct"), d.sell_min_c1_body_pct),
+        sell_max_c1_body_pct=_float(_f(fields, "engulfing_sell_max_c1_body_pct"), d.sell_max_c1_body_pct),
+        sell_max_body_ratio=_float(_f(fields, "engulfing_sell_max_body_ratio"), d.sell_max_body_ratio),
+        sell_require_close_beyond_c1_open=_bool(_f(fields, "engulfing_sell_require_close_beyond_c1_open"), d.sell_require_close_beyond_c1_open),
+        sell_context_reference=_f(fields, "engulfing_sell_context_reference", d.sell_context_reference),
+        sell_context_comparison=_f(fields, "engulfing_sell_context_comparison", d.sell_context_comparison),
         buy_min_c2_body=_float(_f(fields, "engulfing_buy_min_c2_body"), 0.0),
         sell_min_c2_body=_float(_f(fields, "engulfing_sell_min_c2_body"), 0.0),
         buy_max_c2_body=_float(_f(fields, "engulfing_buy_max_c2_body"), legacy_cap),

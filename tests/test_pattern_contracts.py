@@ -801,3 +801,76 @@ def test_engulfing_actual_buffer_rejects_zero_or_wrong_side_target(direction, en
     sig, = engulfing_logic.run_strategy(candles,"1h",cfg)
     assert sig.ignored
     assert "Actual buffer" in sig.ignore_reason
+
+
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+def test_engulfing_c1_bounds_ratio_cap_and_strict_close(side):
+    from dataclasses import replace
+    t = datetime(2024, 1, 1)
+    def candle(o, h, l, c):
+        # Mirror around 200 to exercise identical SELL boundaries.
+        if side == 'sell':
+            o, h, l, c = 200-o, 200-l, 200-h, 200-c
+        return logic.Candle(t, o, h, l, c)
+    c1 = candle(100, 101, 96, 98)  # Body 2, range 5 => 40%.
+    c2 = candle(98, 102, 97, 100.6)  # Body 2.6 => exactly 1.30x.
+    cfg = engulfing_logic.EngulfingConfig(**{
+        f'{side}_min_c1_body': 2, f'{side}_max_c1_body': 2,
+        f'{side}_min_c1_body_pct': 40, f'{side}_max_c1_body_pct': 40,
+        f'{side}_max_body_ratio': 1.3,
+    })
+    expected = BUY if side == 'buy' else SELL
+    assert engulfing_logic.engulfing_direction(c1, c2, cfg) == expected
+    for field, value in [('min_c1_body', 2.01), ('max_c1_body', 1.99),
+                         ('min_c1_body_pct', 40.01), ('max_c1_body_pct', 39.99),
+                         ('max_body_ratio', 1.299)]:
+        changed = copy.deepcopy(cfg)
+        if field.startswith('min_'):
+            setattr(changed, f'{side}_max_{field[4:]}', 0)
+        elif field.startswith('max_') and field != 'max_body_ratio':
+            setattr(changed, f'{side}_min_{field[4:]}', 0)
+        setattr(changed, f'{side}_{field}', value)
+        assert engulfing_logic.engulfing_direction(c1, c2, changed) is None
+    # C2 can be larger but gap away from C1 open: close rule must reject it.
+    gap = candle(96, 101, 95, 98.6)
+    assert engulfing_logic.engulfing_direction(c1, gap, cfg) is None
+    disabled = replace(cfg, **{f'{side}_require_close_beyond_c1_open': False})
+    assert engulfing_logic.engulfing_direction(c1, gap, disabled) == expected
+    equal_close = candle(97.4, 101, 96, 100)
+    assert engulfing_logic.engulfing_direction(c1, equal_close, cfg) is None
+    assert engulfing_logic.engulfing_direction(c1, candle(98,101,97,100), cfg) is None  # equal bodies
+    # Different side's cap cannot alter this direction.
+    setattr(cfg, f'{"sell" if side == "buy" else "buy"}_max_body_ratio', 1.01)
+    assert engulfing_logic.engulfing_direction(c1, c2, cfg) == expected
+
+
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+@pytest.mark.parametrize('reference,level', [('C1 low', 95), ('C1 high', 105), ('C1 body midpoint', 100)])
+@pytest.mark.parametrize('comparison', ['At or above', 'At or below'])
+def test_engulfing_context_reference_uses_c1_and_only_preceding_candles(side, reference, level, comparison):
+    from trade_explain import context_candles, context_check
+    t=datetime(2024,1,1)
+    c=lambda i,o,h,l,close: logic.Candle(t+timedelta(hours=i),o,h,l,close)
+    c1=c(2,101 if side=='buy' else 99,105,95,99 if side=='buy' else 101)
+    c2=c(3,99 if side=='buy' else 101,104,96,103 if side=='buy' else 97)
+    delta=1 if comparison=='At or above' else -1
+    prior=[c(0,level,level+2,level-2,level+delta),c(1,level,level+2,level-2,level)]
+    cfg=engulfing_logic.EngulfingConfig(**{f'{side}_context_reference':reference,
+        f'{side}_context_comparison':comparison})
+    direction=BUY if side=='buy' else SELL
+    bars=prior+[c1,c2]
+    assert engulfing_logic._context_passes(bars,2,direction,cfg)
+    rows=[dict(datetime=x.timestamp,open=x.open,high=x.high,low=x.low,close=x.close) for x in bars]
+    rule,ctx=context_candles(rows,3,2,side=='buy',cfg,'engulfing')
+    assert reference in rule and [r['index'] for r in ctx]==[0,1]
+    assert context_check(rows,3,2,side=='buy',cfg,'engulfing')[0]
+    bars[1]=c(1,level,level+2,level-2,level-delta)
+    assert not engulfing_logic._context_passes(bars,2,direction,cfg)
+
+
+@pytest.mark.parametrize('kwargs', [dict(buy_max_body_ratio=1), dict(sell_max_body_ratio=-1),
+    dict(buy_min_c1_body_pct=101), dict(sell_max_c1_body_pct=float('nan')),
+    dict(buy_min_c1_body=3,buy_max_c1_body=2)])
+def test_engulfing_rejects_invalid_new_bounds(kwargs):
+    with pytest.raises(ValueError):
+        engulfing_logic.EngulfingConfig(**kwargs)

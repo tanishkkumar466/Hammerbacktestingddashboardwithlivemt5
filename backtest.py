@@ -2490,8 +2490,8 @@ def export_skipped_and_open(df: pl.DataFrame, out_dir: str) -> None:
     and why.
     """
     if df.height == 0:
-        pl.DataFrame().write_csv(os.path.join(out_dir, "skipped_overlap.csv"))
-        pl.DataFrame().write_csv(os.path.join(out_dir, "still_open.csv"))
+        df.write_csv(os.path.join(out_dir, "skipped_overlap.csv"))
+        df.write_csv(os.path.join(out_dir, "still_open.csv"))
         return
 
     skipped = df.filter(pl.col("outcome") == "SKIPPED_OVERLAP")
@@ -2632,7 +2632,8 @@ def run_backtest_and_export(
         )
 
     for name, table in tables.items():
-        table.write_csv(os.path.join(out_dir, f"summary_{name}.csv"))
+        exported = table if table.columns else pl.DataFrame(schema={"exit_model": pl.Utf8, "group": pl.Utf8})
+        exported.write_csv(os.path.join(out_dir, f"summary_{name}.csv"))
 
     print(f"\n[OK] Exported to: {out_dir}/")
     print("    trade_ledger.csv, ignored_signals.csv, skipped_overlap.csv, still_open.csv,")

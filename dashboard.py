@@ -53,6 +53,7 @@ REQUIREMENTS
 
 import dataclasses
 import hashlib
+import math
 import itertools
 import json
 import os
@@ -72,6 +73,7 @@ from PySide6.QtCore import Qt, Signal, QObject, QTimer, QDir, QPoint, QPointF, Q
 from PySide6.QtGui import (
     QPainter, QColor, QPen, QBrush, QPixmap, QPolygonF, QImage, QAction, QKeySequence,
     QLinearGradient, QRadialGradient, QPainterPath, QFontMetrics, QIcon, QDesktopServices,
+    QFontDatabase,
 )
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
@@ -81,7 +83,7 @@ from PySide6.QtWidgets import (
     QDockWidget, QInputDialog, QPlainTextEdit, QFormLayout,
     QAbstractItemView, QDialogButtonBox, QButtonGroup, QColorDialog, QRadioButton,
     QFileDialog, QTimeEdit, QTextBrowser, QToolButton, QToolTip,
-    QStackedWidget, QSpinBox, QListWidget, QListWidgetItem, QTabBar, QSplitter,
+    QStackedWidget, QSpinBox, QDoubleSpinBox, QListWidget, QListWidgetItem, QTabBar, QSplitter,
 )
 
 import logic
@@ -1438,18 +1440,37 @@ DOJI_ONLY_FIELD_NAMES = {
 }
 
 ENGULFING_BODY_FIELDS = [
-    ("engulfing_buy_min_c2_body", "Minimum BUY C2 body size (price units, 0 = no minimum)", FIELD_TYPE_TEXT, None),
-    ("engulfing_buy_max_c2_body", "Maximum BUY C2 body size (price units, 0 = no limit)", FIELD_TYPE_TEXT, None),
-    ("engulfing_sell_min_c2_body", "Minimum SELL C2 body size (price units, 0 = no minimum)", FIELD_TYPE_TEXT, None),
-    ("engulfing_sell_max_c2_body", "Maximum SELL C2 body size (price units, 0 = no limit)", FIELD_TYPE_TEXT, None),
+    (f"engulfing_{side}_{name}", label, kind, None)
+    for side in ("buy", "sell")
+    for name, label, kind in (
+        ("min_c1_body", "Minimum C1 body (price units, 0 = off)", FIELD_TYPE_TEXT),
+        ("max_c1_body", "Maximum C1 body (price units, 0 = off)", FIELD_TYPE_TEXT),
+        ("min_c1_body_pct", "Minimum C1 body % of range (0 = off)", FIELD_TYPE_TEXT),
+        ("max_c1_body_pct", "Maximum C1 body % of range (0 = off)", FIELD_TYPE_TEXT),
+        ("max_body_ratio", "Maximum C2 / C1 body ratio (e.g. 1.30 or 1.5; 0 = off)", FIELD_TYPE_TEXT),
+        ("require_close_beyond_c1_open", "Require C2 close beyond C1 open?", FIELD_TYPE_CHECK),
+        ("min_c2_body", "Minimum C2 body (price units, 0 = off)", FIELD_TYPE_TEXT),
+        ("max_c2_body", "Maximum C2 body (price units, 0 = off)", FIELD_TYPE_TEXT),
+    )
 ]
-ENGULFING_CONTEXT_FIELDS = [
-    ("engulfing_buy_lookback_candles", "BUY prior candles before C1", FIELD_TYPE_TEXT, None),
-    ("engulfing_require_buy_context", "Require BUY lower prior closes?", FIELD_TYPE_CHECK, None),
-    ("engulfing_sell_lookback_candles", "SELL prior candles before C1", FIELD_TYPE_TEXT, None),
-    ("engulfing_require_sell_context", "Require SELL higher prior closes?", FIELD_TYPE_CHECK, None),
-]
+ENGULFING_CONTEXT_FIELDS = [field for side in ("buy", "sell") for field in (
+    (f"engulfing_{side}_lookback_candles", "Prior candles before C1", FIELD_TYPE_TEXT, None),
+    (f"engulfing_require_{side}_context", f"Enable {side.upper()} context check", FIELD_TYPE_CHECK, None),
+    (f"engulfing_{side}_context_reference", "Compare prior closes with", FIELD_TYPE_DROPDOWN,
+     list(engulfing_logic.CONTEXT_REFERENCES)),
+    (f"engulfing_{side}_context_comparison", "Prior closes must be", FIELD_TYPE_DROPDOWN,
+     ["At or above", "At or below"]),
+)]
 ENGULFING_FIELD_NAMES = {f[0] for f in ENGULFING_BODY_FIELDS + ENGULFING_CONTEXT_FIELDS}
+ENGULFING_BODY_HELP = (
+    "C1 is the first candle: red for BUY, green for SELL. Body size is abs(close - open), "
+    "in quoted price units (decimals supported). C1 body % = 100 × body / (high - low). "
+    "All enabled bounds apply together; 0 disables a bound. C2 must have the opposite colour "
+    "and a strictly larger body. Maximum ratio 1.30 means C1 body < C2 body ≤ 1.30 × C1 body. "
+    "C2 close beyond C1 open means strictly above for BUY, strictly below for SELL. "
+    "Stops still use the lower C1/C2 low for BUY or higher C1/C2 high for SELL, plus your buffer."
+)
+
 
 MARUBOZU_BODY_FIELDS = [
     (f"marubozu_{side}_{bound}_body", f"{label} body size (price units, 0 = {zero})", FIELD_TYPE_TEXT, None)
@@ -2101,6 +2122,7 @@ FIELD_HELP: Dict[str, str] = {
     "doji_red_direction": "When Direction Mode is CANDLE_COLOR: trade direction if the doji closes red.",
     "doji_allow_green_trades": "When off, green dojis never produce a trade (CANDLE_COLOR mode).",
     "doji_allow_red_trades": "When off, red dojis never produce a trade (CANDLE_COLOR mode).",
+    **{name: ENGULFING_BODY_HELP for name, _, _, _ in ENGULFING_BODY_FIELDS},
     "engulfing_buy_min_c2_body": "Minimum BUY C2 body in price units, inclusive. Decimals are supported; 0 disables the minimum. C2 must still have a larger body than C1.",
     "engulfing_sell_min_c2_body": "Minimum SELL C2 body in price units, inclusive. Decimals are supported; 0 disables the minimum. C2 must still have a larger body than C1.",
     "engulfing_buy_max_c2_body": "Maximum BUY C2 body in price units. Use decimals for silver; 0 means no upper limit.",
@@ -2569,8 +2591,41 @@ def _configure_table_widget_mac(table: QTableWidget):
 # ============================================================================
 def _stylesheet_font_family() -> str:
     if sys.platform == "darwin":
-        return "'Helvetica Neue', Arial, sans-serif"
-    return "'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
+        return "'SF Pro Display', 'SF Pro', '.SF NS', 'Helvetica Neue', Arial, sans-serif"
+    return "'SF Pro Display', 'SF Pro', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
+
+
+def apply_app_font(app) -> None:
+    """Prefer SF Pro Display, using macOS's installed San Francisco face when needed."""
+    if app.property("hammerDisplayFontConfigured"):
+        return
+    families = set(QFontDatabase.families())
+    native_path = "/System/Library/Fonts/SFNS.ttf"
+    native_family = None
+    if sys.platform == "darwin" and not {"SF Pro Display", "SF Pro"}.intersection(families):
+        if os.path.isfile(native_path):
+            font_id = QFontDatabase.addApplicationFont(native_path)
+            native = QFontDatabase.applicationFontFamilies(font_id)
+            if native:
+                native_family = native[0]
+                families.add(native_family)
+    chosen = next((family for family in ("SF Pro Display", "SF Pro", native_family, "Segoe UI", "Helvetica Neue")
+                   if family and family in families), None)
+    if chosen:
+        font = app.font()
+        font.setFamily(chosen)
+        app.setFont(font)
+    # Qt and Matplotlib maintain separate font registries. Register only the
+    # local system font; no Apple font files are copied into the Windows build.
+    from matplotlib import font_manager, rcParams
+    plot_families = {font.name for font in font_manager.fontManager.ttflist}
+    plot_family = next((family for family in ("SF Pro Display", "SF Pro") if family in plot_families), None)
+    if not plot_family and native_family:
+        font_manager.fontManager.addfont(native_path)
+        plot_family = font_manager.FontProperties(fname=native_path).get_name()
+    if plot_family:
+        rcParams["font.family"] = [plot_family]
+    app.setProperty("hammerDisplayFontConfigured", True)
 
 
 def _stylesheet_mono_font_family() -> str:
@@ -2938,9 +2993,9 @@ class CandleWidget(QWidget):
         self.is_green = is_green
         self.update()  # triggers a repaint
 
-    def set_engulfing_pair(self, previous_is_green: bool, current_is_green: bool, body_ratio: float):
+    def set_engulfing_pair(self, previous_is_green: bool, current_is_green: bool, body_ratio: float, c1_body_pct=60.0):
         """Draw the two bodies used by an engulfing pattern, not a substitute candle."""
-        self.engulfing_pair = (previous_is_green, current_is_green, max(1.0, float(body_ratio)))
+        self.engulfing_pair = (previous_is_green, current_is_green, max(1.0, float(body_ratio)), c1_body_pct)
         self.update()
 
     def paintEvent(self, event):
@@ -2953,16 +3008,17 @@ class CandleWidget(QWidget):
         painter.drawRect(0, 0, w - 1, h - 1)
 
         if self.engulfing_pair is not None:
-            previous_green, current_green, ratio = self.engulfing_pair
+            previous_green, current_green, ratio, c1_pct = self.engulfing_pair
             center_y, span = h / 2, max(28.0, h * 0.48)
-            previous_h = max(18.0, min(span * 0.62, span / ratio))
-            current_h = min(span, max(previous_h * ratio, previous_h + 12.0))
+            previous_h = min(span / max(ratio, 100 / max(.001, c1_pct)), span * .62)
+            current_h = previous_h * ratio
             for x, body_h, is_green in (
                 (w * 0.34, previous_h, previous_green), (w * 0.66, current_h, current_green),
             ):
                 top, bottom = center_y - body_h / 2, center_y + body_h / 2
                 painter.setPen(QPen(QColor("#555555"), 2))
-                painter.drawLine(int(x), int(top - 20), int(x), int(bottom + 20))
+                wick_h = body_h * (100 / max(.001, c1_pct) - 1) / 2 if x == w * .34 else body_h * .2
+                painter.drawLine(int(x), int(top - wick_h), int(x), int(bottom + wick_h))
                 painter.setPen(QPen(QColor("#333333"), 1.5))
                 painter.setBrush(QBrush(QColor("#2ECC71") if is_green else QColor("#E74C3C")))
                 painter.drawRect(int(x - w * 0.12), int(top), int(w * 0.24), int(body_h))
@@ -3162,10 +3218,12 @@ class PatternContextChart(QWidget):
         self.update()
 
     def set_engulfing_data(self, *, side, context_count, rr_multiple, max_sl_usd,
-                           timeframe_label, entry_rule, entry_offset, min_body=0.0, max_body=0.0):
+                           timeframe_label, entry_rule, entry_offset, min_body=0.0, max_body=0.0, config=None):
         """Use a genuine C1/C2 pair in the context chart for Engulfing."""
         self.engulfing_preview = True
         self.engulfing_body_bounds = (float(min_body), float(max_body))
+        self.engulfing_config = config
+        self.engulfing_dimensions = engulfing_logic.preview_dimensions(config, side.lower()) if config else (1.0, 1.25, 60.0)
         self.preview_trade_side = "SELL" if side == "SELL" else "BUY"
         self.engulfing_context_count = max(0, min(12, int(context_count or 0)))
         self.rr_multiple = float(rr_multiple)
@@ -3194,26 +3252,46 @@ class PatternContextChart(QWidget):
             y1, y2 = center - half, center + half
             painter.setPen(QPen(QColor("#69727E"), 1.2)); painter.drawLine(int(cx), int(y1 - wick), int(cx), int(y2 + wick))
             painter.setPen(QPen(color.darker(125), 1.2)); painter.setBrush(QBrush(color)); painter.drawRoundedRect(cx - cw / 2, y1, cw, max(3, y2-y1), 2, 2)
-        # Context immediately before C1: falling red closes for BUY; rising green closes for SELL.
+        # Context is anchored to C1, using the same reference as detection.
+        base = top + ph * (.70 if buy else .30)
+        b1, b2, pct = self.engulfing_dimensions
+        ratio = b2 / b1
+        c1_half = ph * .17 / max(ratio, 100 / max(.001, pct))
+        c2_half = c1_half * ratio
+        c1_center = base
+        c2_center = base + c1_half - c2_half if buy else base - c1_half + c2_half
+        c1_wick = c1_half * (100 / max(.001, pct) - 1)
+        cfg = getattr(self, "engulfing_config", None)
+        prefix = "buy" if buy else "sell"
+        reference = getattr(cfg, f"{prefix}_context_reference", "Prior close trend")
+        comparison = getattr(cfg, f"{prefix}_context_comparison", "At or above" if buy else "At or below")
+        level_y = {"C1 body midpoint": c1_center, "C1 high": c1_center-c1_half-c1_wick,
+                   "C1 low": c1_center+c1_half+c1_wick}.get(reference)
         x = mx + gap / 2
         for i in range(count):
             frac = (i + 1) / max(1, count + 1)
-            center = top + ph * ((.35 + .42 * frac) if buy else (.68 - .42 * frac))
-            candle(x, center, ph * .075, red if buy else green, 7); x += gap
-        # C1/C2 bodies are distinct and C2 is visibly larger. Their wick extreme is the stop.
-        base = top + ph * (.70 if buy else .30)
-        c1_center, c2_center = (base - ph*.02, base - ph*.11) if buy else (base + ph*.02, base + ph*.11)
-        c1_half, c2_half = ph*.10, ph*.17
+            if reference == "Prior close trend":
+                center = top + ph * ((.35 + .24 * frac) if buy else (.68 - .24 * frac))
+            else:
+                center = level_y + ph * (-.07 if comparison == "At or above" else .07)
+            candle(x, center, ph * .025, red if buy else green, 7)
+            x += gap
         c1x, c2x = x, x + gap
-        candle(c1x, c1_center, c1_half, red if buy else green, 13)
+        candle(c1x, c1_center, c1_half, red if buy else green, c1_wick)
         candle(c2x, c2_center, c2_half, green if buy else red, 16)
-        painter.setPen(QPen(QColor("#5F6368"))); painter.drawText(int(c1x-cw), int(bottom+14), "C1")
-        painter.drawText(int(c2x-cw), int(bottom+14), "C2")
+        painter.setPen(QPen(QColor("#5F6368"))); painter.drawText(int(c1x-cw), int(c1_center-c1_half-c1_wick-6), "C1")
+        painter.drawText(int(c2x-cw), int(c2_center-c2_half-22), "C2")
+        if reference != "Prior close trend":
+            level_y = {"C1 body midpoint": c1_center, "C1 high": c1_center-c1_half-c1_wick,
+                       "C1 low": c1_center+c1_half+c1_wick}[reference]
+            painter.setPen(QPen(QColor("#8E63CE"), 1, Qt.DashLine))
+            painter.drawLine(mx, int(level_y), int(c2x+cw), int(level_y))
+            painter.drawText(mx, 35, f"Prior closes {comparison.lower()} {reference}")
         # Next candle opens the entry by default; keep it neutral because it is not pattern data.
         nextx = c2x + gap; candle(nextx, c2_center + (-ph*.06 if buy else ph*.06), ph*.09, grey, 8)
         rule = (self.entry_rule or "NEXT_CANDLE_OPEN").replace("_", " ").lower()
         entry_y = c2_center - c2_half if buy else c2_center + c2_half
-        stop_y = max(c1_center+c1_half+13, c2_center+c2_half+16) if buy else min(c1_center-c1_half-13, c2_center-c2_half-16)
+        stop_y = max(c1_center+c1_half+c1_wick, c2_center+c2_half+16) if buy else min(c1_center-c1_half-c1_wick, c2_center-c2_half-16)
         risk = abs(stop_y-entry_y); target_y = entry_y - risk*max(.1,self.rr_multiple) if buy else entry_y + risk*max(.1,self.rr_multiple)
         target_y = max(top+4, min(bottom-4, target_y))
         right = min(w-mx, nextx+gap*.7)
@@ -3226,7 +3304,7 @@ class PatternContextChart(QWidget):
         minimum, maximum = self.engulfing_body_bounds
         bounds = f"C2 body ≥ {minimum:g}" + (f", ≤ {maximum:g}" if maximum else "; no maximum") + " price units"
         painter.setPen(QPen(QColor("#5F6368")))
-        painter.drawText(mx, h-25, bounds)
+        painter.drawText(mx, h-25, f"C1 body {b1:g} ({pct:g}%) · C2 body {b2:g} · ratio {ratio:g}×")
         painter.drawText(mx, h-10, f"C2 > C1 body · entry: {rule} · RR {self.rr_multiple:g}")
 
     def _regenerate_context_candles(self, timeframe_label: str, trade_side: str = "BUY"):
@@ -7713,6 +7791,9 @@ class BacktestDashboard(QMainWindow):
         )
         open_tg.triggered.connect(self._open_live_notifications)
         notify_menu.addAction(open_tg)
+        email_settings = QAction("Trade report email settings…", self)
+        email_settings.triggered.connect(lambda: TradeEmailSettingsDialog(self).exec())
+        notify_menu.addAction(email_settings)
 
     def _build_fetch_menu(self):
         """Top-level Fetch menu — pulls history from nearest MT5 into data/."""
@@ -8275,14 +8356,16 @@ class BacktestDashboard(QMainWindow):
         engulf_layout = QVBoxLayout(engulf_inner)
         engulf_layout.setContentsMargins(16, 16, 16, 16)
         engulf_layout.addWidget(self._make_info_icon(
-            "BUY checks lower closes before red C1. SELL checks higher closes before green C1. "
+            "Check only candles before C1. Choose a C1 low, high or body midpoint reference and "
+            "require every prior close at or above/below it. Prior close trend keeps the previous "
+            "falling BUY / rising SELL close rule. "
             "Set either prior-candle count to 0 or uncheck its box to turn off only that side.",
             label="How Context works",
         ))
         side_row = QHBoxLayout()
         for title, fields in (
-            ("BUY — lower closes before red C1", ENGULFING_CONTEXT_FIELDS[:2]),
-            ("SELL — higher closes before green C1", ENGULFING_CONTEXT_FIELDS[2:]),
+            ("BUY — before red C1", ENGULFING_CONTEXT_FIELDS[:4]),
+            ("SELL — before green C1", ENGULFING_CONTEXT_FIELDS[4:]),
         ):
             side_box = QGroupBox(title)
             side_grid = QGridLayout(side_box)
@@ -8611,16 +8694,20 @@ class BacktestDashboard(QMainWindow):
         layout.addWidget(plain_box)
         self._plain_body_box = plain_box
 
-        engulf_body_box = QGroupBox("Engulfing C2 body limits")
-        engulf_body_layout = QHBoxLayout(engulf_body_box)
+        engulf_body_box = QGroupBox("Engulfing C1 and C2 body rules")
+        engulf_body_outer = QVBoxLayout(engulf_body_box)
+        engulf_body_outer.addWidget(self._make_info_icon(ENGULFING_BODY_HELP, label="How C1 / C2 body rules work"))
+        engulf_body_layout = QHBoxLayout()
+        engulf_body_outer.addLayout(engulf_body_layout)
         for title, fields in (
-            ("BUY — red C1 → green C2", ENGULFING_BODY_FIELDS[:2]),
-            ("SELL — green C1 → red C2", ENGULFING_BODY_FIELDS[2:]),
+            ("BUY — red C1 → green C2", ENGULFING_BODY_FIELDS[:8]),
+            ("SELL — green C1 → red C2", ENGULFING_BODY_FIELDS[8:]),
         ):
             side_box = QGroupBox(title)
             side_grid = QGridLayout(side_box)
             self._add_fields_to_grid(side_grid, fields, engulfing_logic.EngulfingConfig(), live_preview=True, columns_per_row=1)
-            engulf_body_layout.addWidget(side_box)
+            side_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+            engulf_body_layout.addWidget(side_box, 1, Qt.AlignTop)
         layout.addWidget(engulf_body_box)
         self._engulf_body_box = engulf_body_box
 
@@ -10635,29 +10722,33 @@ class BacktestDashboard(QMainWindow):
         """Preview the combined two-candle pattern for the selected BUY or SELL side."""
         try:
             cfg = self._build_engulfing_strategy_config()
-        except Exception:
-            cfg = engulfing_logic.EngulfingConfig()
+        except (ValueError, TypeError) as exc:
+            self.preview_summary_label.setText(f"Invalid Engulfing settings: {exc}")
+            self._set_tolerance_hint(str(exc))
+            return
         trade_side = getattr(self, "_preview_trade_side", "BUY")
         is_buy = trade_side != "SELL"
         c1_green, c2_green = (False, True) if is_buy else (True, False)
-        body_pct, lower_wick, upper_wick = 60.0, 20.0, 20.0
-        self.candle_widget.set_engulfing_pair(c1_green, c2_green, 1.25)
-        self.tolerance_widget_min.set_engulfing_pair(c1_green, c2_green, 1.01)
-        self.tolerance_label_min.setText(
-            "BUY: C1 red, C2 green\nSELL: C1 green, C2 red"
-        )
-        self.tolerance_widget_max.set_engulfing_pair(c1_green, c2_green, 1.5)
-        self.tolerance_label_max.setText(
-            "C2 body > C1 body\n" + f"{trade_side} C2 body " + engulfing_logic.body_limits_text(cfg, trade_side.lower())
-        )
-        detail = engulfing_logic.describe_engulfing(cfg)
+        try:
+            b1, b2, pct = engulfing_logic.preview_dimensions(cfg, trade_side.lower())
+        except ValueError as exc:
+            self.preview_summary_label.setText(str(exc)) if hasattr(self, "preview_summary_label") else None
+            self._set_tolerance_hint(str(exc))
+            return
+        ratio = b2 / b1
+        for widget in (self.candle_widget, self.tolerance_widget_min, self.tolerance_widget_max):
+            widget.set_engulfing_pair(c1_green, c2_green, ratio, pct)
+        self.tolerance_label_min.setText(f"{trade_side}: C1 body {b1:g} · {pct:g}% of C1 range\nC2 body {b2:g} · ratio {ratio:g}×")
+        self.tolerance_label_max.setText(engulfing_logic.body_rules_text(cfg, trade_side.lower()).replace(" · ", "\n"))
+        detail = (f"{trade_side}: " + engulfing_logic.body_rules_text(cfg, trade_side.lower()) +
+                  "; context " + engulfing_logic.context_text(cfg, trade_side.lower()))
         self._update_preview_summary_label(
             pattern="Engulfing", variant="BULLISH_ENGULFING" if is_buy else "BEARISH_ENGULFING",
             is_green=c2_green, trade_side="BUY" if is_buy else "SELL", detection_line=detail,
         )
         if hasattr(self, "tolerance_hint_label"):
             self._set_tolerance_hint(
-                "Detection ignores wicks: C2's body must be larger than C1's. "
+                "Body ratio uses open-to-close bodies only; C1 percentage uses its full high-low range. "
                 "BUY stop = lower low of C1/C2; SELL stop = higher high of C1/C2."
             )
         self._update_engulfing_context_charts(cfg, "BUY" if is_buy else "SELL")
@@ -11109,7 +11200,7 @@ class BacktestDashboard(QMainWindow):
                                      rr_multiple=rr, max_sl_usd=max_sl, timeframe_label=tf,
                                      entry_rule=rule, entry_offset=offset,
                                      min_body=getattr(cfg, f"{side.lower()}_min_c2_body", 0),
-                                     max_body=getattr(cfg, f"{side.lower()}_max_c2_body", 0))
+                                     max_body=getattr(cfg, f"{side.lower()}_max_c2_body", 0), config=cfg)
 
     def _update_context_charts(
         self, body_pct, dominant_pct, small_pct, wick_side, is_green, is_doji: bool = False,
@@ -12054,7 +12145,7 @@ class BacktestDashboard(QMainWindow):
             "Each row is one bot on this MT5 login.\n"
             "Edit slot → assign a Strategy preset (save from Parameters first) and set Dry run for that slot.\n"
             "After an unexpected stop, the slot shows recovery needed with its last strategy and journal. "
-            "Start live = selected row. Start all = every stopped slot. Stop live = all running slots.",
+            "Use the Start / Stop buttons on a row for that strategy only. Start selected starts the selected row. Start all / Stop all affect this account's slots.",
             label="How slots work",
         ))
         desk_btns = QHBoxLayout()
@@ -12078,9 +12169,9 @@ class BacktestDashboard(QMainWindow):
         desk_btns.addWidget(self.live_remove_slot_btn)
         desk_btns.addStretch()
         desk_layout.addLayout(desk_btns)
-        self.live_desk_table = QTableWidget(0, 9)
+        self.live_desk_table = QTableWidget(0, 10)
         self.live_desk_table.setHorizontalHeaderLabels(
-            ["Alert", "Slot", "Symbol", "TF", "Strategy", "Magic", "Lots", "Mode", "Status"]
+            ["Alert", "Slot", "Symbol", "TF", "Strategy", "Magic", "Lots", "Mode", "Status", "Strategy controls"]
         )
         self.live_desk_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.live_desk_table.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -12410,18 +12501,19 @@ class BacktestDashboard(QMainWindow):
         disconnect_btn = QPushButton("Disconnect")
         disconnect_btn.setObjectName("secondaryButton")
         disconnect_btn.clicked.connect(lambda: self._on_live_disconnect_account(account_id))
-        start_btn = QPushButton("Start live")
+        start_btn = QPushButton("Start selected")
         start_btn.setObjectName("liveStartButton")
         start_btn.setToolTip("Start the selected slot on this Live tab.")
         start_btn.clicked.connect(lambda: self._on_live_start_account(account_id))
         start_all_btn = QPushButton("Start all")
         start_all_btn.setObjectName("liveStartButton")
         start_all_btn.setToolTip(
-            "Start every stopped slot on this Live tab (mirrors Stop live)."
+            "Start every stopped slot on this Live tab."
         )
         start_all_btn.clicked.connect(lambda: self._on_live_start_all_for_account(account_id))
-        stop_btn = QPushButton("Stop live")
+        stop_btn = QPushButton("Stop all")
         stop_btn.setObjectName("secondaryButton")
+        stop_btn.setToolTip("Stop all strategies on this account. Use a row's Stop for only that strategy.")
         stop_btn.setEnabled(False)
         stop_btn.clicked.connect(lambda: self._stop_live_slots_for_account(account_id))
         self._live_stop_buttons[account_id] = stop_btn
@@ -12456,7 +12548,7 @@ class BacktestDashboard(QMainWindow):
         desk_box = QGroupBox("Slots on this account")
         desk_layout = QVBoxLayout(desk_box)
         desk_layout.addWidget(self._make_info_icon(
-            "Select a row, then Start live — or Start all for every stopped slot.\n"
+            "Use each row's Start / Stop for that strategy only. Start all / Stop all affect this account.\n"
             "Edit slot → assign a saved preset.json so Strategy column shows the strategy. "
             "Timeframe is set on the slot.",
             label="How slots work",
@@ -12476,9 +12568,9 @@ class BacktestDashboard(QMainWindow):
         btns.addWidget(remove_slot)
         btns.addStretch()
         desk_layout.addLayout(btns)
-        table = QTableWidget(0, 9)
+        table = QTableWidget(0, 10)
         table.setHorizontalHeaderLabels(
-            ["Alert", "Slot", "Symbol", "TF", "Strategy", "Magic", "Lots", "Mode", "Status"]
+            ["Alert", "Slot", "Symbol", "TF", "Strategy", "Magic", "Lots", "Mode", "Status", "Strategy controls"]
         )
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
         table.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -12653,7 +12745,7 @@ class BacktestDashboard(QMainWindow):
         self.live_disconnect_btn = QPushButton("Disconnect")
         self.live_disconnect_btn.setObjectName("secondaryButton")
         self.live_disconnect_btn.clicked.connect(self._on_live_disconnect)
-        self.live_start_btn = QPushButton("Start live")
+        self.live_start_btn = QPushButton("Start selected")
         self.live_start_btn.setObjectName("liveStartButton")
         self.live_start_btn.setToolTip(
             "Start the selected slot on this Live tab. "
@@ -12665,12 +12757,12 @@ class BacktestDashboard(QMainWindow):
         self.live_start_all_btn = QPushButton("Start all")
         self.live_start_all_btn.setObjectName("liveStartButton")
         self.live_start_all_btn.setToolTip(
-            "Start every stopped slot on this Live tab (same as Stop live stopping all)."
+            "Start every stopped slot on this Live tab."
         )
         self.live_start_all_btn.clicked.connect(
             lambda: self._on_live_start_all_for_account(self._primary_live_account_id)
         )
-        self.live_stop_btn = QPushButton("Stop live")
+        self.live_stop_btn = QPushButton("Stop all")
         self.live_stop_btn.setObjectName("secondaryButton")
         self.live_stop_btn.setToolTip("Stop all running slots on this Live tab. Disconnect drops the MT5 link.")
         self.live_stop_btn.setEnabled(False)
@@ -13963,6 +14055,9 @@ class BacktestDashboard(QMainWindow):
                     if sid:
                         self._live_workers.pop(sid, None)
                         getattr(self, "_live_stopping_slots", set()).discard(sid)
+                        slot = self._live_desk.slot_by_id(sid)
+                        if slot is not None:
+                            self._set_slot_recovery_state(slot, "stopped")
                     self._refresh_live_desk_tables()
                     self._update_live_stop_buttons()
                     if not self._live_workers:
@@ -14515,6 +14610,30 @@ class BacktestDashboard(QMainWindow):
                 item = QTableWidgetItem(text)
                 item.setData(Qt.UserRole, slot.id)
                 table.setItem(row, col, item)
+            controls = QWidget(table)
+            actions = QHBoxLayout(controls)
+            actions.setContentsMargins(2, 1, 2, 1)
+            actions.setSpacing(4)
+            running = slot.id in self._live_workers
+            stopping = slot.id in getattr(self, "_live_stopping_slots", set())
+            start = QPushButton("Start", controls)
+            start.setObjectName("secondaryButton")
+            start.setProperty("slotAction", "start")
+            start.setProperty("slotId", slot.id)
+            start.setEnabled(not running and not stopping)
+            start.setToolTip(f"Start only '{slot.name}' using this slot's strategy and settings.")
+            start.clicked.connect(lambda _checked=False, sid=slot.id: self._on_live_start_slot(sid))
+            stop = QPushButton("Stopping…" if stopping else "Stop", controls)
+            stop.setObjectName("secondaryButton")
+            stop.setProperty("slotAction", "stop")
+            stop.setProperty("slotId", slot.id)
+            stop.setEnabled(running and not stopping)
+            stop.setToolTip(f"Stop only '{slot.name}'. Other strategies keep running; this does not close positions.")
+            stop.clicked.connect(lambda _checked=False, sid=slot.id: self._stop_live_slot(sid))
+            actions.addWidget(start)
+            actions.addWidget(stop)
+            table.setCellWidget(row, 9, controls)
+            table.setRowHeight(row, max(table.rowHeight(row), controls.sizeHint().height()))
         table.blockSignals(False)
         selected = False
         if prev:
@@ -14526,6 +14645,10 @@ class BacktestDashboard(QMainWindow):
                     break
         if not selected and table.rowCount():
             table.selectRow(0)
+        header = table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(8, QHeaderView.Stretch)
+        header.setSectionResizeMode(9, QHeaderView.ResizeToContents)
         table.resizeColumnsToContents()
 
     def _refresh_live_desk_tables(self) -> None:
@@ -14981,6 +15104,13 @@ class BacktestDashboard(QMainWindow):
                 self._on_live_desk_selection_changed(account_id)
                 return True
         return False
+
+    def _on_live_start_slot(self, slot_id: str) -> None:
+        slot = self._live_desk.slot_by_id(slot_id)
+        if slot is None or slot.id in self._live_workers or slot.id in self._live_stopping_slots:
+            return
+        if self._select_live_slot_row(slot.account_id, slot.id):
+            self._on_live_start_account(slot.account_id)
 
     def _on_live_start_account(self, account_id: str) -> None:
         acc = self._live_desk.account_by_id(account_id)
@@ -15565,6 +15695,7 @@ class BacktestDashboard(QMainWindow):
                 self._finalize_live_worker_stopped()
 
     def _on_live_slot_finished(self, slot_id: str):
+        self._live_stopping_slots.discard(slot_id)
         worker = self._live_workers.pop(slot_id, None) or {}
         slot = self._live_desk.slot_by_id(slot_id)
         name = slot.name if slot else slot_id
@@ -15587,6 +15718,7 @@ class BacktestDashboard(QMainWindow):
         self._finalize_live_worker_stopped()
 
     def _on_live_slot_crashed(self, slot_id: str, detail: str):
+        self._live_stopping_slots.discard(slot_id)
         worker = self._live_workers.pop(slot_id, None) or {}
         slot = self._live_desk.slot_by_id(slot_id)
         aid = str(worker.get("account_id") or (slot.account_id if slot else "") or "")
@@ -15704,6 +15836,40 @@ class BacktestDashboard(QMainWindow):
                 f"[SAFETY] Account daily loss ${dd:.2f} reached cap ${max_loss:.2f} — stopping all slots."
             )
             self._stop_live_trading()
+
+    def _stop_live_slot(self, slot_id: str) -> None:
+        """Stop exactly one slot; keep its account connection and sibling slots alive."""
+        slot = self._live_desk.slot_by_id(slot_id)
+        worker = self._live_workers.get(slot_id)
+        if slot is None or worker is None or slot_id in self._live_stopping_slots:
+            return
+        if worker.get("account_id") != slot.account_id:
+            self._live_log(f"[WARN] Cannot stop '{slot.name}': account routing mismatch.")
+            return
+        try:
+            if worker.get("remote"):
+                handle = self._account_handles.get(slot.account_id)
+                if handle is None or not handle.is_alive():
+                    self._live_log(f"[WARN] Cannot send Stop for '{slot.name}': account worker unavailable.", account_id=slot.account_id)
+                    return
+                handle.send("stop_slot", slot_id=slot.id)
+            else:
+                engine, thread = worker.get("engine"), worker.get("thread")
+                if engine is not None:
+                    engine.request_stop()
+                if thread is not None and thread.isRunning():
+                    thread.request_stop()
+        except Exception as exc:
+            self._live_log(f"[WARN] Stop '{slot.name}' failed: {exc}", account_id=slot.account_id)
+            return
+        # Keep the row registered until its finished event. This prevents a second
+        # engine being started while the old one is still completing broker work.
+        self._live_stopping_slots.add(slot.id)
+        self._live_log(f"Stopping only slot '{slot.name}'…", account_id=slot.account_id)
+        if not worker.get("remote") and (worker.get("thread") is None or not worker["thread"].isRunning()):
+            self._on_live_slot_finished(slot.id)
+        else:
+            self._refresh_live_desk_tables()
 
     def _stop_live_slots_for_account(self, account_id: str) -> None:
         ids = {s.id for s in self._live_desk.slots_for_account(account_id)}
@@ -16692,12 +16858,23 @@ class BacktestDashboard(QMainWindow):
             bad.append({"widget": widget, "where": where, "text": widget.text(), "problem": problem})
         if self.pattern_combo.currentText() == "Engulfing":
             for side in ("buy", "sell"):
-                lo = self.field_widgets[f"engulfing_{side}_min_c2_body"]
-                hi = self.field_widgets[f"engulfing_{side}_max_c2_body"]
+                for quantity in ("c1_body", "c1_body_pct", "c2_body"):
+                    lo = self.field_widgets[f"engulfing_{side}_min_{quantity}"]
+                    hi = self.field_widgets[f"engulfing_{side}_max_{quantity}"]
+                    try:
+                        low, high = float(lo.text()), float(hi.text())
+                        problem = "Minimum cannot exceed maximum" if high > 0 and low > high else ""
+                        if quantity == "c1_body_pct" and max(low, high) > 100:
+                            problem = "C1 body percentages must be between 0 and 100"
+                        if problem:
+                            bad.append({"widget": lo, "where": f"Body · {side.upper()}", "text": lo.text(), "problem": problem})
+                    except ValueError:
+                        pass
+                ratio = self.field_widgets[f"engulfing_{side}_max_body_ratio"]
                 try:
-                    if float(hi.text()) > 0 and float(lo.text()) > float(hi.text()):
-                        bad.append({"widget": lo, "where": f"Body · {side.upper()}", "text": lo.text(),
-                                    "problem": "Minimum C2 body size cannot exceed maximum"})
+                    if 0 < float(ratio.text()) <= 1:
+                        bad.append({"widget": ratio, "where": f"Body · {side.upper()}", "text": ratio.text(),
+                                    "problem": "Maximum C2/C1 body ratio must exceed 1; 0 disables the cap"})
                 except ValueError:
                     pass
         start_w, end_w = self.field_widgets.get("start_date"), self.field_widgets.get("end_date")
@@ -17592,8 +17769,10 @@ class BacktestDashboard(QMainWindow):
         self._display_charts(plots_dir)
 
         db_summary, db_detail = self._save_run_to_database(tables, output_dir, plots_dir)
+        ledger = tables.get("ledger")
+        empty_note = "No trades matched these settings. " if ledger is None or ledger.height == 0 else ""
         self._set_app_status(
-            f"Done. {db_summary}",
+            f"Done. {empty_note}{db_summary}",
             tooltip=f"Output: {output_dir}\n{db_detail}",
         )
         self._show_results_metrics()
@@ -19235,7 +19414,8 @@ class BacktestDashboard(QMainWindow):
             table.setRowCount(1)
             table.setColumnCount(1)
             table.setHorizontalHeaderLabels([""])
-            table.setItem(0, 0, QTableWidgetItem("No data for this table."))
+            table.setItem(0, 0, QTableWidgetItem("No trades matched these settings. Review ignored signals or adjust your filters."))
+            table.resizeColumnsToContents()
             return
 
         exit_models = df["exit_model"].to_list()
@@ -20776,6 +20956,92 @@ class BacktestDashboard(QMainWindow):
             os.system(f'xdg-open "{path}"')
 
 
+def _trade_email_settings_owner(widget):
+    owner = widget
+    while owner is not None and not hasattr(owner, "_settings") and owner.parent() is not None:
+        owner = owner.parent()
+    settings = getattr(owner, "_settings", None)
+    return owner or widget, settings if settings is not None else QSettings("HammerDashboard", "BacktestDashboard")
+
+
+class TradeEmailSettingsDialog(QDialog):
+    """One-time sender configuration, separate from the client's report button."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        from notification import email as email_notify
+        self.setWindowTitle("Trade report email settings")
+        self.resize(520, 310)
+        self._owner, self._settings = _trade_email_settings_owner(parent)
+        config = email_notify.load_settings(self._settings, getattr(self._owner, "_trade_email_password", ""))
+        layout = QVBoxLayout(self)
+        hint = QLabel(f"Reports send from {config.sender} to {config.recipient}. Enter the sending account's Google App Password below, then click Save. The inspection envelope sends reports directly.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        help_link = QLabel('<a href="https://myaccount.google.com/apppasswords">Create a Google App Password</a> — enable Google 2-Step Verification first.')
+        help_link.setOpenExternalLinks(True)
+        help_link.setWordWrap(True)
+        layout.addWidget(help_link)
+        password_row = QHBoxLayout()
+        password_row.addWidget(QLabel("Google App Password"))
+        layout.addLayout(password_row)
+        advanced_toggle = QToolButton()
+        advanced_toggle.setText("Advanced server settings")
+        advanced_toggle.setCheckable(True)
+        layout.addWidget(advanced_toggle)
+        advanced = QWidget()
+        form = QGridLayout(advanced)
+        form.setContentsMargins(0, 0, 0, 0)
+        self._smtp_fields = {}
+        for row, (name, label, value) in enumerate((
+            ("recipient", "Report recipient", config.recipient),
+            ("host", "SMTP server", config.host), ("port", "Port", str(config.port)),
+            ("security", "Security", config.security), ("username", "SMTP username", config.username),
+            ("password", "SMTP / app password", config.password), ("sender", "Sender email", config.sender),
+        )):
+            widget = QComboBox() if name == "security" else QLineEdit(value)
+            if name == "security":
+                widget.addItems(["STARTTLS", "SSL/TLS"])
+                widget.setCurrentText(value)
+            elif name == "password":
+                widget.setEchoMode(QLineEdit.Password)
+            self._smtp_fields[name] = widget
+            if name == "password":
+                widget.setPlaceholderText("Paste the app password here, not your normal Gmail password")
+                password_row.addWidget(widget, 1)
+            else:
+                form.addWidget(QLabel(label), row, 0)
+                form.addWidget(widget, row, 1)
+        layout.addWidget(advanced)
+        advanced_toggle.toggled.connect(advanced.setVisible)
+        advanced.setVisible(config.host != email_notify.DEFAULT_SMTP_HOST)
+        advanced_toggle.setChecked(config.host != email_notify.DEFAULT_SMTP_HOST)
+        storage_hint = QLabel("STARTTLS usually uses port 587; SSL/TLS usually uses 465. The password is encrypted for this Windows user. On other systems it is kept only for this app session.")
+        storage_hint.setWordWrap(True)
+        layout.addWidget(storage_hint)
+        self._status = QLabel("")
+        self._status.setWordWrap(True)
+        layout.addWidget(self._status)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self._save_settings)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _save_settings(self):
+        from notification import email as email_notify
+        try:
+            values = {name: widget.currentText() if isinstance(widget, QComboBox) else widget.text()
+                      for name, widget in self._smtp_fields.items()}
+            values["port"] = int(values["port"])
+            config = email_notify.SMTPSettings(**values)
+            email_notify.save_settings(self._settings, config)
+            self._owner._trade_email_password = config.password
+        except (ValueError, TypeError, OSError) as exc:
+            self._status.setText(str(exc))
+            return
+        self.accept()
+
+
 class TradeInspectDialog(QDialog):
     """Candlestick chart for one backtest trade: prior bars + entry/SL/TP/exit."""
 
@@ -20810,8 +21076,18 @@ class TradeInspectDialog(QDialog):
         self.setMinimumSize(960, 640)
         self.setFocusPolicy(Qt.StrongFocus)
         self._cfg = backtest_config
+        _, self._appearance_settings = _trade_email_settings_owner(parent)
+        try:
+            prefs = json.loads(str(self._appearance_settings.value("inspection/indicator_styles", "{}")))
+            self._indicator_style_prefs = prefs if isinstance(prefs, dict) else {}
+        except (ValueError, TypeError):
+            self._indicator_style_prefs = {}
+        self._indicator_artists = {}
+        self._syncing_indicator_style = False
         self._candles_df = None
         self._details_text = ""
+        self._email_report_worker = None
+        self._email_report_sent = set()
         self._ledger_rows: List[dict] = []
         if ledger_df is not None and getattr(ledger_df, "height", 0):
             self._ledger_rows = list(ledger_df.iter_rows(named=True))
@@ -20841,6 +21117,10 @@ class TradeInspectDialog(QDialog):
         nav.addWidget(self._prev_btn)
         nav.addWidget(self._next_btn)
         nav.addWidget(self._nav_label, 1)
+        self._indicator_style_toggle = QPushButton("Indicators")
+        self._indicator_style_toggle.setCheckable(True)
+        self._indicator_style_toggle.setToolTip("Adjust indicator thickness, colour, line style and visibility. You can also double-click an indicator line.")
+        nav.addWidget(self._indicator_style_toggle)
         self._toolbox_toggle = QPushButton("Drawing tools")
         self._toolbox_toggle.setCheckable(True)
         self._toolbox_toggle.setToolTip("Show or hide drawing modes, colours, and chart navigation tools")
@@ -20862,13 +21142,28 @@ class TradeInspectDialog(QDialog):
         copy_btn.setToolTip("Copy the full breakdown (why, math checks, candle by candle) as text")
         copy_btn.clicked.connect(self._copy_details)
         nav.addWidget(copy_btn)
+        self._email_report_button = QToolButton()
+        self._email_report_button.setText("✉")
+        self._email_report_button.setAccessibleName("Email trade report")
+        self._email_report_button.setToolTip("Click once to email this trade's full inspection details to support")
+        self._email_report_button.setAutoRaise(True)
+        self._email_report_button.setFixedSize(28, 28)
+        self._email_report_button.clicked.connect(self._email_trade_report)
+        nav.addWidget(self._email_report_button)
+        self._email_report_status = QLabel("")
+        self._email_report_status.setObjectName("sectionHint")
+        nav.addWidget(self._email_report_status)
         layout.addLayout(nav)
         for button in (self._prev_btn, self._next_btn, self._toolbox_toggle,
-                       self._details_toggle, self._info_toggle, self._focus_toggle, copy_btn):
+                       self._details_toggle, self._info_toggle, self._focus_toggle, self._indicator_style_toggle, copy_btn):
             button.setObjectName("secondaryButton")
             button.setStyleSheet("QPushButton {padding:5px 12px; min-height:22px;} "
                                 "QPushButton:checked {background:#E6F4EA; color:#008C3A; border:1px solid #00B050;}")
         self._refresh_nav_controls()
+        self._indicator_style_panel = self._make_indicator_style_panel()
+        layout.addWidget(self._indicator_style_panel)
+        self._indicator_style_panel.hide()
+        self._indicator_style_toggle.toggled.connect(self._indicator_style_panel.setVisible)
 
         self._compact_summary = QLabel(self._compact_trade_summary(trade))
         self._compact_summary.setObjectName("sectionHint")
@@ -21113,6 +21408,7 @@ class TradeInspectDialog(QDialog):
         self._nav = NavigationToolbar2QT(canvas, self)
         toolbox_layout.addWidget(self._nav)
         self._draw_chart(fig, trade, backtest_config)
+        self._refresh_indicator_style_controls()
         canvas.draw()
         self._install_draw_events()
         self._refresh_details(trade)
@@ -21125,6 +21421,168 @@ class TradeInspectDialog(QDialog):
         close.clicked.connect(self.accept)
         footer.addWidget(close)
         layout.addLayout(footer)
+
+    def _make_indicator_style_panel(self):
+        panel = QFrame()
+        panel.setObjectName("inspectIndicatorStyle")
+        row = QHBoxLayout(panel)
+        row.setContentsMargins(6, 4, 6, 4)
+        row.addWidget(QLabel("Indicator"))
+        self._indicator_style_combo = QComboBox()
+        self._indicator_style_combo.setMinimumContentsLength(15)
+        self._indicator_style_combo.currentIndexChanged.connect(self._sync_indicator_style_controls)
+        row.addWidget(self._indicator_style_combo)
+        row.addWidget(QLabel("Thickness"))
+        self._indicator_width = QDoubleSpinBox()
+        self._indicator_width.setRange(.5, 8.0)
+        self._indicator_width.setSingleStep(.5)
+        self._indicator_width.setDecimals(1)
+        self._indicator_width.setSuffix(" pt")
+        self._indicator_width.valueChanged.connect(self._change_indicator_style)
+        row.addWidget(self._indicator_width)
+        self._indicator_color = QPushButton("Colour")
+        self._indicator_color.clicked.connect(self._pick_indicator_color)
+        row.addWidget(self._indicator_color)
+        self._indicator_line_style = QComboBox()
+        for label, value in (("Solid", "-"), ("Dashed", "--"), ("Dotted", ":"), ("Dash-dot", "-.")):
+            self._indicator_line_style.addItem(label, value)
+        self._indicator_line_style.currentIndexChanged.connect(self._change_indicator_style)
+        row.addWidget(self._indicator_line_style)
+        self._indicator_visible = QCheckBox("Show line")
+        self._indicator_visible.toggled.connect(self._change_indicator_style)
+        row.addWidget(self._indicator_visible)
+        self._indicator_reset = QPushButton("Reset style")
+        self._indicator_reset.clicked.connect(self._reset_indicator_style)
+        row.addWidget(self._indicator_reset)
+        row.addStretch(1)
+        panel.setToolTip("Appearance only: these controls never change indicator values, saved strategy parameters or backtest results.")
+        return panel
+
+    def _register_indicator_artists(self, key, label, artists):
+        from matplotlib.colors import to_hex
+        entry = self._indicator_artists.setdefault(key, {"label": label, "artists": [], "defaults": []})
+        for artist in artists:
+            entry["artists"].append(artist)
+            entry["defaults"].append(dict(width=artist.get_linewidth(), color=to_hex(artist.get_color()),
+                                          style=artist.get_linestyle(), visible=artist.get_visible()))
+            artist.set_gid("indicator-style:" + key)
+            artist.set_picker(5)
+        self._apply_indicator_style(key)
+
+    def _apply_indicator_style(self, key):
+        entry = self._indicator_artists[key]
+        custom = self._indicator_style_prefs.get(key, {})
+        if not isinstance(custom, dict):
+            custom = {}
+        for artist, default in zip(entry["artists"], entry["defaults"]):
+            values = {**default, **custom}
+            try:
+                width = float(values["width"])
+                if not math.isfinite(width) or not .5 <= width <= 8:
+                    width = default["width"]
+            except (ValueError, TypeError):
+                width = default["width"]
+            color = values["color"] if isinstance(values["color"], str) and QColor(values["color"]).isValid() else default["color"]
+            style = values["style"] if values["style"] in ("-", "--", ":", "-.") else default["style"]
+            visible = values["visible"] if isinstance(values["visible"], bool) else default["visible"]
+            artist.set_linewidth(width)
+            artist.set_color(color)
+            artist.set_linestyle(style)
+            artist.set_visible(visible)
+
+    def _refresh_indicator_style_controls(self):
+        previous = self._indicator_style_combo.currentData()
+        self._indicator_style_combo.blockSignals(True)
+        self._indicator_style_combo.clear()
+        for key, entry in self._indicator_artists.items():
+            self._indicator_style_combo.addItem(entry["label"], key)
+        if not self._indicator_artists:
+            self._indicator_style_combo.addItem("No indicator lines in this trade", None)
+        index = self._indicator_style_combo.findData(previous)
+        self._indicator_style_combo.setCurrentIndex(max(0, index))
+        self._indicator_style_combo.blockSignals(False)
+        self._sync_indicator_style_controls()
+        self._refresh_indicator_legends()
+
+    def _sync_indicator_style_controls(self, *_):
+        key = self._indicator_style_combo.currentData()
+        available = key in self._indicator_artists
+        for widget in (self._indicator_width, self._indicator_color, self._indicator_line_style,
+                       self._indicator_visible, self._indicator_reset):
+            widget.setEnabled(available)
+        if not available:
+            return
+        artist = self._indicator_artists[key]["artists"][0]
+        self._syncing_indicator_style = True
+        try:
+            from matplotlib.colors import to_hex
+            self._indicator_width.setValue(artist.get_linewidth())
+            self._indicator_color_value = to_hex(artist.get_color())
+            self._indicator_color.setStyleSheet(f"border-bottom: 4px solid {self._indicator_color_value};")
+            self._indicator_line_style.setCurrentIndex(max(0, self._indicator_line_style.findData(artist.get_linestyle())))
+            self._indicator_visible.setChecked(artist.get_visible())
+        finally:
+            self._syncing_indicator_style = False
+
+    def _change_indicator_style(self, *_):
+        key = self._indicator_style_combo.currentData()
+        if self._syncing_indicator_style or key not in self._indicator_artists:
+            return
+        self._indicator_style_prefs[key] = dict(width=self._indicator_width.value(), color=self._indicator_color_value,
+                                                style=self._indicator_line_style.currentData(), visible=self._indicator_visible.isChecked())
+        self._apply_indicator_style(key)
+        self._save_indicator_styles()
+        self._refresh_indicator_legends()
+        self._canvas.draw_idle()
+
+    def _save_indicator_styles(self):
+        self._appearance_settings.setValue("inspection/indicator_styles", json.dumps(self._indicator_style_prefs))
+        self._appearance_settings.sync()
+
+    def _pick_indicator_color(self):
+        color = QColorDialog.getColor(QColor(self._indicator_color_value), self, "Indicator colour")
+        if color.isValid():
+            self._indicator_color_value = color.name()
+            self._indicator_color.setStyleSheet(f"border-bottom: 4px solid {color.name()};")
+            self._change_indicator_style()
+
+    def _reset_indicator_style(self):
+        key = self._indicator_style_combo.currentData()
+        if key not in self._indicator_artists:
+            return
+        self._indicator_style_prefs.pop(key, None)
+        self._apply_indicator_style(key)
+        self._save_indicator_styles()
+        self._sync_indicator_style_controls()
+        self._refresh_indicator_legends()
+        self._canvas.draw_idle()
+
+    def _refresh_indicator_legends(self):
+        lookup = {artist.get_label(): artist for entry in self._indicator_artists.values() for artist in entry["artists"]
+                  if artist.get_label() and not artist.get_label().startswith("_")}
+        for axis in self._fig.axes:
+            legend = axis.get_legend()
+            if legend is None:
+                continue
+            for text, handle in zip(legend.get_texts(), legend.legend_handles):
+                source = lookup.get(text.get_text())
+                if source is not None:
+                    handle.set_color(source.get_color())
+                    handle.set_linewidth(source.get_linewidth())
+                    handle.set_linestyle(source.get_linestyle())
+                    handle.set_alpha(1 if source.get_visible() else .25)
+                    text.set_alpha(1 if source.get_visible() else .4)
+
+    def _on_indicator_pick(self, event):
+        if not getattr(event.mouseevent, "dblclick", False) or getattr(self, "_draw_mode", "cursor") != "cursor":
+            return
+        gid = event.artist.get_gid() or ""
+        if gid.startswith("indicator-style:"):
+            key = gid.removeprefix("indicator-style:")
+            index = self._indicator_style_combo.findData(key)
+            if index >= 0:
+                self._indicator_style_combo.setCurrentIndex(index)
+                self._indicator_style_toggle.setChecked(True)
 
     @staticmethod
     def _compact_trade_summary(trade):
@@ -21150,14 +21608,14 @@ class TradeInspectDialog(QDialog):
             self._inspect_splitter.setSizes(getattr(self, "_inspect_saved_sizes", [1040, 360]))
 
     def _toggle_inspect_focus(self, enabled):
-        toggles = (self._toolbox_toggle, self._details_toggle, self._info_toggle)
+        toggles = (self._toolbox_toggle, self._details_toggle, self._info_toggle, self._indicator_style_toggle)
         if enabled:
             self._inspect_before_focus = [button.isChecked() for button in toggles]
             for button in toggles:
                 button.setChecked(False)
             self._focus_toggle.setText("Restore layout")
         else:
-            for button, checked in zip(toggles, getattr(self, "_inspect_before_focus", [False, True, False])):
+            for button, checked in zip(toggles, getattr(self, "_inspect_before_focus", [False, True, False, False])):
                 button.setChecked(checked)
             self._focus_toggle.setText("Chart only")
 
@@ -21190,6 +21648,8 @@ class TradeInspectDialog(QDialog):
             return
         index = max(0, min(int(index), len(trades) - 1))
         self._trade_index = index
+        if getattr(self, "_email_report_worker", None) is None and hasattr(self, "_email_report_status"):
+            self._email_report_status.clear()
         trade = trades[index]
         self._refresh_nav_controls()
         if hasattr(self, "_compact_summary"):
@@ -21219,6 +21679,7 @@ class TradeInspectDialog(QDialog):
             self._ax = ax
             self._canvas.draw()
             self._set_indicator_panel_html(self._empty_indicator_panel_html())
+        self._refresh_indicator_style_controls()
         self._refresh_details(trade)
         # Sync parent trades table selection
         parent = self.parent()
@@ -21292,6 +21753,59 @@ class TradeInspectDialog(QDialog):
             self._details_text = ""
             panel.setHtml(f"<b>Could not build trade details:</b> {e}")
             traceback.print_exc()
+
+    def _email_trade_report(self) -> None:
+        from notification import email as email_notify
+        from notification.workers import TradeEmailWorker
+        from version import __version__
+        import weakref
+        if self._email_report_worker is not None:
+            return
+        details = getattr(self, "_details_text", "")
+        if not details.strip():
+            self._email_report_status.setText("No details")
+            self._email_report_status.setToolTip("Trade details are unavailable. Reload the trade first.")
+            return
+        key = (self._trade_index, hashlib.sha256(details.encode("utf-8")).hexdigest())
+        if key in self._email_report_sent:
+            self._email_report_status.setText("Already sent")
+            return
+        owner, settings = _trade_email_settings_owner(self)
+        config = email_notify.load_settings(settings, getattr(owner, "_trade_email_password", ""))
+        try:
+            config.validate()
+        except ValueError:
+            self._email_report_status.setText("Setup needed")
+            self._email_report_status.setToolTip("Administrator: open Notifications → Trade report email settings once to configure the sender.")
+            return
+        trade = self._trades[self._trade_index]
+        summary = (f"{getattr(self._cfg, 'symbol', '')} · {getattr(self._cfg, 'pattern_type', '')} · "
+                   + self._compact_trade_summary(trade))
+        app = QApplication.instance()
+        # The application owns the send, so closing inspection cannot destroy a running QThread.
+        worker = TradeEmailWorker(config, details, summary=summary, app_version=__version__, parent=app)
+        if not hasattr(app, "_trade_email_workers"):
+            app._trade_email_workers = set()
+        app._trade_email_workers.add(worker)
+        app.aboutToQuit.connect(worker.wait)
+        self._email_report_worker = worker
+        self._email_report_button.setEnabled(False)
+        self._email_report_status.setText("Sending…")
+        dialog_ref = weakref.ref(self)
+        def finished():
+            ok, message = worker.result
+            dialog = dialog_ref()
+            if dialog is not None and _qt_widget_valid(dialog):
+                dialog._email_report_worker = None
+                dialog._email_report_button.setEnabled(True)
+                dialog._email_report_status.setText("Sent" if ok else "Failed")
+                dialog._email_report_status.setToolTip(message + "\n" + summary)
+                if ok:
+                    dialog._email_report_sent.add(key)
+            app._trade_email_workers.discard(worker)
+            worker.deleteLater()
+        worker.finished.connect(finished, Qt.QueuedConnection)
+        worker.start()
 
     def _copy_details(self) -> None:
         text = getattr(self, "_details_text", "")
@@ -21785,6 +22299,7 @@ class TradeInspectDialog(QDialog):
         )
 
     def _draw_chart(self, fig, trade: dict, cfg) -> None:
+        self._indicator_artists = {}
         import numpy as np
         from matplotlib.patches import Rectangle
         from indicators.supertrend import compute_supertrend
@@ -21937,35 +22452,36 @@ class TradeInspectDialog(QDialog):
         # SuperTrend: green = bullish, red = bearish (same as filter engine)
         st_plotted = False
         if st_win is not None and len(st_win) == len(x):
-            st_label_used = False
+            st_label_used = set()
             for i in range(len(x) - 1):
                 a, b = st_win[i], st_win[i + 1]
                 if a != a or b != b:  # NaN
                     continue
                 bull = int(dir_win[i]) >= 0 if dir_win is not None else True
                 col = "#34A853" if bull else "#EA4335"
-                lbl = None
-                if not st_label_used:
-                    lbl = "SuperTrend"
-                    st_label_used = True
-                ax.plot([i, i + 1], [a, b], color=col, linewidth=2.2, zorder=6, label=lbl)
+                label = "SuperTrend bullish" if bull else "SuperTrend bearish"
+                lbl = label if label not in st_label_used else None
+                st_label_used.add(label)
+                lines = ax.plot([i, i + 1], [a, b], color=col, linewidth=2.2, zorder=6, label=lbl)
+                self._register_indicator_artists("supertrend_up" if bull else "supertrend_down",
+                                                "SuperTrend bullish" if bull else "SuperTrend bearish", lines)
                 st_plotted = True
 
         vwap_plotted = False
         if vwap_win is not None and len(vwap_win) == len(x):
             ys = [float(v) if v == v else np.nan for v in vwap_win]
             if any(v == v for v in ys):
-                ax.plot(x, ys, color="#1A73E8", linewidth=2.0, linestyle="--", zorder=6, label="VWAP")
+                self._register_indicator_artists("vwap", "VWAP", ax.plot(x, ys, color="#1A73E8", linewidth=2.0, linestyle="--", zorder=6, label="VWAP"))
                 vwap_plotted = True
 
         rolling_plotted = False
         if rolling_win is not None and len(rolling_win) == len(x):
             ys = [float(v) if v == v else np.nan for v in rolling_win]
             if any(v == v for v in ys):
-                ax.plot(
+                self._register_indicator_artists("rolling_vwap", "Rolling VWAP", ax.plot(
                     x, ys, color="#9334E6", linewidth=2.0, linestyle=":",
                     zorder=6, label="Rolling VWAP",
-                )
+                ))
                 rolling_plotted = True
 
         # Highlight signal (pattern) bar and entry bar
@@ -22158,7 +22674,7 @@ class TradeInspectDialog(QDialog):
             period = coerce_rsi_period(stack.rsi.period)
             buy_lv = float(stack.rsi.buy_above)
             sell_lv = float(stack.rsi.sell_below)
-            ax_rsi.plot(x, rsi_ys, color="#E37400", linewidth=1.8, zorder=4, label=f"RSI {period}")
+            self._register_indicator_artists("rsi", "RSI", ax_rsi.plot(x, rsi_ys, color="#E37400", linewidth=1.8, zorder=4, label=f"RSI {period}"))
             ax_rsi.axhline(
                 buy_lv, color="#188038", linestyle="--", linewidth=1.1, zorder=3,
                 label=f"BUY if > {buy_lv:g}",
@@ -22205,14 +22721,15 @@ class TradeInspectDialog(QDialog):
 
         if ax_macd is not None and macd_all is not None:
             line, sig, hist = [arr[start:end] for arr in macd_all]
-            ax_macd.plot(x, line, color="#7E57C2", label="MACD", linewidth=1.2)
-            ax_macd.plot(x, sig, color="#E37400", label="Signal", linewidth=1.2)
+            self._register_indicator_artists("macd", "MACD line", ax_macd.plot(x, line, color="#7E57C2", label="MACD", linewidth=1.2))
+            self._register_indicator_artists("macd_signal", "MACD signal", ax_macd.plot(x, sig, color="#E37400", label="Signal", linewidth=1.2))
             ax_macd.bar(x, hist, color=["#188038" if v>=0 else "#D93025" for v in hist], alpha=.45, label="Histogram")
             ax_macd.axhline(0, color="#9AA0A6", linewidth=.7)
             ax_macd.set_ylabel("MACD")
         if ax_adx is not None and adx_all is not None:
             for arr, name, color in zip(adx_all, ("ADX", "+DI", "−DI"), ("#00897B", "#188038", "#D93025")):
-                ax_adx.plot(x, arr[start:end], color=color, label=name, linewidth=1.2)
+                key = {"ADX": "adx", "+DI": "adx_plus_di", "−DI": "adx_minus_di"}[name]
+                self._register_indicator_artists(key, "ADX / " + name, ax_adx.plot(x, arr[start:end], color=color, label=name, linewidth=1.2))
             for level, label in ((stack.adx.min_adx, "Min"), (stack.adx.max_adx, "Max")):
                 if level > 0:
                     ax_adx.axhline(level, color="#9AA0A6", linestyle="--", linewidth=.8, label=f"{label} {level:g}")
@@ -22384,12 +22901,13 @@ class TradeInspectDialog(QDialog):
         self._cid_click = self._canvas.mpl_connect("button_press_event", self._on_draw_click)
         self._cid_move = self._canvas.mpl_connect("motion_notify_event", self._on_draw_move)
         self._cid_key = self._canvas.mpl_connect("key_press_event", self._on_draw_key)
+        self._cid_indicator_pick = self._canvas.mpl_connect("pick_event", self._on_indicator_pick)
         self._canvas.setFocus()
 
     def _disconnect_draw_events(self) -> None:
         if self._canvas is None:
             return
-        for attr in ("_cid_click", "_cid_move", "_cid_key"):
+        for attr in ("_cid_click", "_cid_move", "_cid_key", "_cid_indicator_pick"):
             cid = getattr(self, attr, None)
             if cid is not None:
                 try:
@@ -22729,6 +23247,7 @@ def launch(app=None) -> None:
         raise
 
     QDir.addSearchPath("checkicon", _generate_checkmark_icon())
+    apply_app_font(app)
     app.setStyleSheet(STYLESHEET)
 
     # Custom app icon: logo.ico or app_icon.ico next to the app / bundled via PyInstaller datas.

@@ -275,7 +275,7 @@ def _side_context(rows, signal_idx, lookback, is_buy, config, pattern_type):
     if anchor_idx < 0:
         return "C1 is missing from the loaded data", []
     signal = rows[anchor_idx]
-    reference = "Prior close trend" if pattern_type == "engulfing" else getattr(config, f"{side}_context_reference", "Prior close trend")
+    reference = getattr(config, f"{side}_context_reference", "Prior close trend")
     comparison = getattr(config, f"{side}_context_comparison", "At or above" if is_buy else "At or below")
     level = {"C1 body midpoint": (float(signal["open"])+float(signal["close"]))/2,
              "C1 high": float(signal["high"]), "C1 low": float(signal["low"])}.get(reference)
@@ -376,6 +376,16 @@ def _pattern_sections(rows, signal_idx, config, pattern_type, trade):
             detail.append((f"{name.title()} wick check",f"{actual:.3f}% ≤ {cap:g}% → {'PASS' if actual<=cap else 'FAIL'}"))
     elif pattern_type == "engulfing" and signal_idx > 0:
         c1=candle(signal_idx-1)
+        for quantity, label, value in (("c1_body", "C1 body size", logic.clean_price(c1.body)),
+                                       ("c1_body_pct", "C1 body % of range", logic.clean_price(100*c1.body/c1.range_) if c1.range_ else 0),
+                                       ("body_ratio", "C2/C1 body ratio", logic.clean_price(c.body/c1.body) if c1.body else 0)):
+            lo, hi = engulfing.rule_limits(config, side.lower(), quantity)
+            ok = value >= lo and (not hi or value <= hi)
+            detail.append((label, f"{value:g} ≥ {lo:g}" + (f" and ≤ {hi:g}" if hi else "; no maximum") +
+                           (" → PASS" if ok else " → FAIL")))
+        if getattr(config, f"{side.lower()}_require_close_beyond_c1_open", True):
+            ok = c.close > c1.open if side == "BUY" else c.close < c1.open
+            detail.append(("C2 close beyond C1 open", f"{_px(c.close)} {'>' if side=='BUY' else '<'} {_px(c1.open)} → {'PASS' if ok else 'FAIL'}"))
         detail.append(("C2 body > C1 body", f"{_px(c.body)} > {_px(c1.body)} → {'PASS' if c.body>c1.body else 'FAIL'}"))
         minimum = float(getattr(config, f"{side.lower()}_min_c2_body", 0) or 0)
         body = logic.clean_price(c.body)

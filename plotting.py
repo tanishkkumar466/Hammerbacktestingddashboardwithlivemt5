@@ -147,8 +147,11 @@ def _apply_light_theme():
     dark mode, applied fresh before every figure so no residual style
     from a previous plot leaks in.
     """
+    # Preserve the application font when resetting chart colours and styling.
+    font_family = list(plt.rcParams["font.family"])
     plt.rcdefaults()
     plt.rcParams.update({
+        "font.family": font_family,
         "figure.facecolor": COLORS["background"],
         "axes.facecolor": COLORS["background"],
         "savefig.facecolor": COLORS["background"],
@@ -180,8 +183,11 @@ def load_trade_ledger(config: PlottingConfig) -> pl.DataFrame:
             f"Could not find {path}. Run backtest.py first, and make sure "
             f"PlottingConfig.backtest_output_dir points at the right run folder."
         )
-    df = pl.read_csv(path, try_parse_dates=True)
-    return df
+    try:
+        return pl.read_csv(path, try_parse_dates=True)
+    except pl.exceptions.NoDataError:
+        # Older zero-trade exports can contain only a newline.
+        return pl.DataFrame()
 
 
 def load_summary(config: PlottingConfig, name: str) -> pl.DataFrame:
@@ -189,7 +195,10 @@ def load_summary(config: PlottingConfig, name: str) -> pl.DataFrame:
     path = os.path.join(config.backtest_output_dir, f"summary_{name}.csv")
     if not os.path.exists(path):
         return pl.DataFrame()
-    return pl.read_csv(path, try_parse_dates=True)
+    try:
+        return pl.read_csv(path, try_parse_dates=True)
+    except pl.exceptions.NoDataError:
+        return pl.DataFrame()
 
 
 def load_benchmark_returns(path: Optional[str]) -> Optional[pl.DataFrame]:
@@ -201,7 +210,10 @@ def load_benchmark_returns(path: Optional[str]) -> Optional[pl.DataFrame]:
     """
     if path is None or not os.path.exists(path):
         return None
-    df = pl.read_csv(path, try_parse_dates=True)
+    try:
+        df = pl.read_csv(path, try_parse_dates=True)
+    except pl.exceptions.NoDataError:
+        return None
     if "date" not in df.columns or "return_pct" not in df.columns:
         print(f"[WARN] Benchmark CSV {path} must have columns [date, return_pct]. "
               f"Ignoring -- Treynor will show as N/A.")
@@ -1524,6 +1536,9 @@ def generate_all_plots(config: PlottingConfig) -> None:
     print("=" * 70)
 
     ledger = load_trade_ledger(config)
+    if ledger.is_empty():
+        print("[SKIP] No trades matched these settings. Trade charts are unavailable; review ignored_signals.csv for rejection reasons.")
+        return
     summary_overall = load_summary(config, "overall")
     summary_by_year = load_summary(config, "by_year")
     summary_by_month = load_summary(config, "by_month")
@@ -1580,7 +1595,9 @@ def generate_yearly_summary(config: PlottingConfig) -> pl.DataFrame:
 
     os.makedirs(config.output_dir, exist_ok=True)
     out_path = os.path.join(config.output_dir, "yearly_detailed_summary.csv")
-    yearly.write_csv(out_path)
+    # A header-only CSV is readable by Polars, including on the next app launch.
+    exported = yearly if yearly.columns else pl.DataFrame(schema={"year": pl.Int64, "exit_model": pl.Utf8})
+    exported.write_csv(out_path)
     print(f"[OK] Yearly detailed summary saved to: {out_path}")
 
     if yearly.height:

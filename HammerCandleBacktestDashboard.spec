@@ -107,7 +107,7 @@ hiddenimports = [
     "API", "API.accounts", "API.algo_desk", "API.bindings", "API.engine_process", "API.fleet", "API.paths",
     "API.preset_meta", "API.runtime", "API.secret_store", "API.service",
     "notification", "notification.telegram", "notification.workers",
-    "notification.manager", "notification.store",
+    "notification.manager", "notification.store", "notification.email",
     "version", "hammer_boot",
     "update", "update.updater", "update.workers", "update.window",
     "update.paths", "update.migrate", "update.stub",

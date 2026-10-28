@@ -176,6 +176,7 @@ def _run_dashboard() -> None:
     boot_log("main: import dashboard ...")
     app.processEvents()
     import dashboard
+    dashboard.apply_app_font(app)
     boot_log("main: import dashboard OK")
     startup_timing("dashboard import complete", phase)
     splash.close()
