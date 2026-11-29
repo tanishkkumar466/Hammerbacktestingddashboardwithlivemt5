@@ -380,3 +380,47 @@ def test_unreadable_existing_row_is_backed_up_before_a_valid_download_replaces_i
                           history_warmed=True, log=lambda m:None)
     assert next(tmp_path.rglob("*.bak")).read_bytes() == original
     assert len(fetcher.read_csv_candles(path)) == 1
+
+
+# App-owned auto-update scheduling uses local wall-clock time.
+def test_auto_schedule_daily_and_weekly_boundaries():
+    row = fetcher.AutoFetchSchedule('a', ['XAUUSD'], ['5min'], at_time='18:00')
+    assert row.next_after(datetime(2026, 11, 29, 17, 59)) == datetime(2026, 11, 29, 18)
+    assert row.next_after(datetime(2026, 11, 29, 18)) == datetime(2026, 11, 30, 18)
+    row.frequency, row.weekday = 'Weekly', 0
+    assert row.next_after(datetime(2026, 11, 29, 19)) == datetime(2026, 11, 30, 18)
+    assert row.next_after(datetime(2026, 11, 30, 18)) == datetime(2026, 12, 7, 18)
+
+
+def test_auto_schedule_overdue_catches_up_once_and_disabled_never_runs():
+    row = fetcher.AutoFetchSchedule('a', ['XAUUSD'], ['5min'], next_run='2026-01-01T18:00:00')
+    now = datetime(2026, 11, 29, 19)
+    assert row.due(now)
+    row.next_run = row.next_after(now).isoformat()
+    assert row.next_run == '2026-11-30T18:00:00'
+    assert not row.due(now)
+    row.next_run, row.enabled = '2026-01-01T18:00:00', False
+    assert not row.due(now)
+
+
+def test_auto_schedule_validation_and_no_credentials_in_storage():
+    import pytest
+    raw = dict(account_id='a', symbols=['XAUUSD', 'XAUUSD'], timeframes=['5min'], password='secret')
+    row = fetcher.AutoFetchSchedule.from_dict(raw)
+    assert row.symbols == ['XAUUSD']
+    assert 'password' not in row.to_dict()
+    for overrides in [dict(symbols=['../data']), dict(timeframes=[]), dict(at_time='25:00'),
+                      dict(frequency='Hourly'), dict(weekday=8), dict(enabled='false'),
+                      dict(next_run='2026-01-01T18:00:00+05:30')]:
+        with pytest.raises((ValueError, TypeError)):
+            fetcher.AutoFetchSchedule.from_dict(dict(raw, **overrides))
+
+
+def test_auto_fetch_status_does_not_hide_failed_or_cancelled_chunks():
+    result = dict(results=[('XAUUSD', '5min', {})], total_saved=3, up_to_date_count=0)
+    assert fetcher.auto_fetch_result_status(result)[0]
+    for key in ['failed_chunks', 'unavailable_chunks', 'preserved_chunks', 'verify_problems', 'cancelled']:
+        assert not fetcher.auto_fetch_result_status(dict(result, **{key: 1}))[0]
+    assert not fetcher.auto_fetch_result_status(dict(results=[], total_saved=0))[0]
+    assert fetcher.auto_fetch_result_status(dict(result, total_saved=0, up_to_date_count=1))[0]
+    assert not fetcher.auto_fetch_result_status(dict(result, results=[('XAUUSD','5min',{'verify':{'ok':False}})]))[0]

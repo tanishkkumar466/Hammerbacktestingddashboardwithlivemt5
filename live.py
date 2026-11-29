@@ -333,6 +333,21 @@ def indicator_snapshot_text(
                     f"[{macd_cfg.rule}; {macd_cfg.source}]"
                 )
 
+        if indicator_stack.ema.enabled:
+            from indicators.EMA import compute_ema_arrays, config_problem
+            first, second = compute_ema_arrays(df, indicator_stack.ema)
+            e = indicator_stack.ema
+            values = f"first={first[idx]:.5f}" + (f", slow={second[idx]:.5f}" if second is not None else "")
+            problem = config_problem(e)
+            parts.append(f"EMA ({e.mode}, {e.fast_period}/{e.slow_period}, {e.source}): {values}; "
+                         f"{e.rule}; filter {'ON' if e.apply_trade_filter else 'OFF'}" + (f"; {problem}" if problem else ""))
+        s = indicator_stack.stochastic
+        if s.enabled:
+            from indicators.stochastic import compute_stochastic
+            k, d = compute_stochastic(high, low, close, s.k_period, s.smooth_k, s.d_period)
+            parts.append(f"Stochastic({s.k_period},{s.smooth_k},{s.d_period}): "
+                         f"K={k[idx]:.2f}, D={d[idx]:.2f}; {s.rule}; "
+                         f"filter {'ON' if s.apply_trade_filter else 'OFF'}")
         adx_cfg = indicator_stack.adx
         if adx_cfg.enabled:
             from indicators.adx import compute_adx
@@ -2277,8 +2292,15 @@ class LiveTradingEngine:
         self._check_position_exits()
 
         sym = self._active_symbol or cfg.symbol
+        history_bars = cfg.history_bars
+        ema_cfg = self.indicator_stack.ema
+        ema_history = 0
+        if ema_cfg.enabled:
+            from indicators.EMA import warmup_bars
+            ema_history = warmup_bars(ema_cfg) + 1
+            history_bars = max(history_bars, ema_history)
         closed, forming, err, rate_meta = self._fetch_rates_for_live(
-            sym, cfg.timeframe_label, history_fetch_count(cfg.history_bars, cfg.timeframe_label),
+            sym, cfg.timeframe_label, history_fetch_count(history_bars, cfg.timeframe_label),
         )
         if err:
             self.log(f"[WARN] {sym}: {err}")
@@ -2293,6 +2315,11 @@ class LiveTradingEngine:
             self._manage_pending_orders(sym, closed, forming)
         except Exception as e:
             self.log(f"[WARN] Pending order check failed: {e} (will retry)")
+
+        if ema_cfg.enabled and ema_cfg.apply_trade_filter and len(closed) < ema_history:
+            self.log(f"[WARN] EMA needs at least {ema_history} closed history bars for stable values; "
+                     f"MT5 supplied {len(closed)} after day alignment. Load more history in MT5; new entries are skipped.")
+            return
 
         self._poll_ticks += 1
         stale = rate_meta.get("stale_warning")

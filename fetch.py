@@ -6,6 +6,8 @@ import os
 import sys
 import time
 import argparse
+from dataclasses import dataclass, field, asdict
+import uuid
 import random
 import re
 from contextlib import contextmanager
@@ -1694,6 +1696,110 @@ def run_fetch_job(
         "unavailable_chunks": sum(len(r.get("unavailable_chunks", [])) for _, _, r in all_results),
         "preserved_chunks": sum(len(r.get("preserved_chunks", [])) for _, _, r in all_results),
     }
+
+
+# Saved desktop schedules contain settings and status only, never credentials.
+@dataclass
+class AutoFetchSchedule:
+    account_id: str
+    symbols: List[str]
+    timeframes: List[str]
+    frequency: str = "Daily"
+    at_time: str = "18:00"
+    weekday: int = 0  # Monday=0
+    start_year: int = 2020
+    market_type: str = "auto"
+    enabled: bool = True
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    next_run: str = ""  # computer-local wall clock; follows local DST/clock changes
+    last_started: str = ""
+    last_finished: str = ""
+    state: str = "idle"
+    last_result: str = "Not run yet"
+
+    def validate(self):
+        if not isinstance(self.account_id, str) or not self.account_id.strip():
+            raise ValueError("Choose a Live account.")
+        if not isinstance(self.id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self.id):
+            raise ValueError("Invalid schedule ID.")
+        if self.frequency not in ("Daily", "Weekly"):
+            raise ValueError("Choose Daily or Weekly.")
+        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", str(self.at_time)):
+            raise ValueError("Choose a time between 00:00 and 23:59.")
+        if isinstance(self.weekday, bool) or not isinstance(self.weekday, int) or not 0 <= self.weekday <= 6:
+            raise ValueError("Choose a weekday.")
+        if not isinstance(self.enabled, bool):
+            raise ValueError("Enabled must be true or false.")
+        if isinstance(self.start_year, bool) or not isinstance(self.start_year, int) or not 1990 <= self.start_year <= datetime.now().year:
+            raise ValueError("Start year must be between 1990 and the current year.")
+        if not isinstance(self.symbols, list) or not self.symbols or any(
+                not isinstance(s, str) or not s.strip() or s != s.strip() or s in (".", "..")
+                or any(c in s for c in ("/", "\\", "\n", "\r", "\x00")) for s in self.symbols):
+            raise ValueError("Enter broker symbols separated by commas; folder paths are not symbols.")
+        if not isinstance(self.timeframes, list) or not self.timeframes or any(t not in TIMEFRAMES for t in self.timeframes):
+            raise ValueError("Select at least one supported MT5 timeframe.")
+        if self.market_type not in ("auto", "spot", "futures"):
+            raise ValueError("Choose Auto, Spot or Futures.")
+        for key in ("next_run", "last_started", "last_finished"):
+            value = getattr(self, key)
+            if value:
+                parsed = datetime.fromisoformat(value)
+                if parsed.tzinfo is not None:
+                    raise ValueError("Schedule timestamps must use the computer's local wall clock.")
+        return self
+
+    @classmethod
+    def from_dict(cls, raw):
+        if not isinstance(raw, dict):
+            raise ValueError("Invalid saved schedule.")
+        # Reject accidental credential persistence; whitelist declared fields.
+        allowed = cls.__dataclass_fields__
+        row = cls(**{k: v for k, v in raw.items() if k in allowed})
+        row.validate()
+        row.symbols = list(dict.fromkeys(row.symbols))
+        row.timeframes = list(dict.fromkeys(row.timeframes))
+        row.last_result = str(row.last_result)[:2000]
+        return row
+
+    def to_dict(self):
+        self.validate()
+        return asdict(self)
+
+    def next_after(self, now: datetime) -> datetime:
+        """Next strictly future local occurrence, with no backlog replay."""
+        self.validate()
+        if now.tzinfo is not None:
+            raise ValueError("Use local naive time when scheduling.")
+        hh, mm = map(int, self.at_time.split(":"))
+        candidate = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if self.frequency == "Weekly":
+            candidate += timedelta(days=(self.weekday - now.weekday()) % 7)
+        if candidate <= now:
+            candidate += timedelta(days=7 if self.frequency == "Weekly" else 1)
+        return candidate
+
+    def due(self, now: datetime) -> bool:
+        return bool(self.enabled and self.next_run and datetime.fromisoformat(self.next_run) <= now)
+
+
+def auto_fetch_result_status(result: dict):
+    """An incomplete/failed fetch must never be recorded as a successful update."""
+    if not isinstance(result, dict) or result.get("cancelled"):
+        return False, "Cancelled; incomplete months were not committed."
+    entries = result.get("results") or []
+    bad = any(result.get(k) for k in ("verify_problems", "failed_chunks", "unavailable_chunks", "preserved_chunks"))
+    for entry in entries:
+        if not isinstance(entry, (tuple, list)) or len(entry) != 3 or not isinstance(entry[2], dict):
+            return False, "Unexpected fetch response; inspect the Fetch log."
+        row = entry[2]
+        ver = row.get("verify") or {}
+        bad = bad or any(row.get(k) for k in ("failed_chunks", "unavailable_chunks", "preserved_chunks", "cancelled"))
+        bad = bad or bool(ver and (not ver.get("ok") or not ver.get("candles") or ver.get("gaps_unexpected")))
+    if bad:
+        return False, "Needs review: download or history-integrity problems; see the Fetch log."
+    if not entries or not (result.get("total_saved") or result.get("up_to_date_count")):
+        return False, "No confirmed data update; check the account and available history."
+    return True, f"Complete — {int(result.get('total_saved') or 0):,} candles written; {int(result.get('up_to_date_count') or 0)} timeframe(s) already current."
 
 
 # ============================================================================

@@ -48,6 +48,7 @@ import logic
 from API.runtime import strategy_from_preset
 from backtest import BacktestConfig, ExitModel, PositionSizingMode, TradeOutcome
 from indicators.config import IndicatorStackConfig, RSIConfig
+from indicators.EMA import EMAConfig, MODE_DOUBLE, RULE_PAIR
 from notification.telegram import short_strategy_name
 
 RR = 2.0
@@ -451,6 +452,8 @@ def test_backtest_and_live_call_only_the_patterns_own_engine(label):
 SCENARIOS = {
     "plain": dict(),
     "london_session_only": dict(sessions=["London"]),
+    "ema_single": dict(stack=IndicatorStackConfig(ema=EMAConfig(enabled=True, fast_period=9, apply_trade_filter=True))),
+    "ema_double": dict(stack=IndicatorStackConfig(ema=EMAConfig(enabled=True, mode=MODE_DOUBLE, fast_period=9, slow_period=21, rule=RULE_PAIR, apply_trade_filter=True))),
     "rsi_filter": dict(stack=IndicatorStackConfig(
         rsi=RSIConfig(enabled=True, period=14, buy_above=50.0, sell_below=50.0, apply_trade_filter=True),
     )),
@@ -487,7 +490,7 @@ def test_live_finds_exactly_the_backtest_signals(label, scenario):
             mismatches.append(f"bar {signal_bar}: backtest {_describe(want_ign)} | live {_describe(_snap(act))}")
             continue
         if want_ign is not None:
-            if scenario != "plain" and ("Session" in want_ign["reason"] or "RSI" in want_ign["reason"]):
+            if scenario != "plain" and ("Session" in want_ign["reason"] or "RSI" in want_ign["reason"] or "EMA" in want_ign["reason"]):
                 filtered += 1
             if ign is None or not _same(want_ign, ign):
                 mismatches.append(f"bar {signal_bar}: backtest {_describe(want_ign)} | live "

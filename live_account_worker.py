@@ -164,11 +164,14 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
 
     def _on_fetch_job(msg: Dict[str, Any]) -> None:
         nonlocal fetch_thread
+        request_id = str(msg.get("request_id") or "")
+        def fetch_emit(kind, **payload):
+            emit(kind, request_id=request_id, **payload)
         if fetch_thread is not None and fetch_thread.is_alive():
-            emit("fetch_failed", message="Fetch already running on this account.")
+            fetch_emit("fetch_failed", message="Fetch already running on this account.")
             return
         if not broker.is_connected or broker.raw_mt5 is None:
-            emit(
+            fetch_emit(
                 "fetch_failed",
                 message="Not connected — Connect MT5 on this Live account first.",
             )
@@ -188,7 +191,7 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
             "account_name": str(msg.get("account_name") or account_name or ""),
         }
         if not job["output_root"]:
-            emit("fetch_failed", message="fetch_job missing output_root")
+            fetch_emit("fetch_failed", message="fetch_job missing output_root")
             return
 
         fetch_stop.clear()
@@ -212,12 +215,12 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
                     mt5_module=broker.raw_mt5,
                     own_connection=False,
                     api_lock=getattr(broker, "api_lock", None),
-                    log=lambda m: emit("fetch_log", message=str(m)),
+                    log=lambda m: fetch_emit("fetch_log", message=str(m)),
                     should_stop=lambda: fetch_stop.is_set() or stop_all,
                 )
-                emit("fetch_done", result=result if isinstance(result, dict) else {})
-            except Exception as exc:
-                emit(
+                fetch_emit("fetch_done", result=result if isinstance(result, dict) else {})
+            except BaseException as exc:
+                fetch_emit(
                     "fetch_failed",
                     message=f"{exc}\n{traceback.format_exc()}",
                 )
@@ -227,14 +230,14 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
             name=f"fetch-{account_id}",
             daemon=True,
         )
-        fetch_thread.start()
-        emit(
+        fetch_emit(
             "fetch_log",
             message=(
                 f"[INFO] Fetch via Live worker for '{account_name}' "
                 "(shared MT5 — Live keeps running)."
             ),
         )
+        fetch_thread.start()
 
     def _on_fetch_stop() -> None:
         fetch_stop.set()

@@ -85,3 +85,86 @@ def test_worker_source_defines_fetch_job_cmd():
     assert 'cmd == "fetch_job"' in src
     assert "own_connection=False" in src
     assert 'cmd == "fetch_stop"' in src
+
+
+def test_real_account_worker_correlates_scheduled_and_manual_fetch_events(monkeypatch, tmp_path):
+    """Exercise the actual worker loop with an isolated fake broker, not a copied handler."""
+    import queue
+    import time
+    import broker as broker_module
+    import fetch
+    import live_account_worker as law
+    monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
+    class Broker:
+        is_connected = True
+        raw_mt5 = object()
+        api_lock = threading.RLock()
+        def account_info_dict(self):
+            return {'login': 101}
+        def disconnect(self):
+            self.is_connected = False
+    monkeypatch.setattr(broker_module, 'MT5Broker', Broker)
+    calls = []
+    def download(**kwargs):
+        calls.append(kwargs)
+        kwargs['log']('downloading')
+        return {'total_saved': 3}
+    monkeypatch.setattr(fetch, 'run_fetch_job', download)
+    commands, events = queue.Queue(), queue.Queue()
+    worker = threading.Thread(target=law.account_worker_main, args=('a','Demo',commands,events))
+    worker.start()
+    try:
+        for request in ['auto-fetch:123', '']:
+            commands.put(dict(cmd='fetch_job', request_id=request, output_root=str(tmp_path), expected_login=101))
+            deadline = time.monotonic()+5
+            seen=[]
+            while time.monotonic()<deadline:
+                event = events.get(timeout=2)
+                if event.get('kind','').startswith('fetch_'):
+                    seen.append(event)
+                    if event['kind'] == 'fetch_done':
+                        break
+            assert any(e['kind']=='fetch_done' for e in seen)
+            assert all(e['request_id']==request for e in seen)
+        assert len(calls)==2 and all(c['own_connection'] is False for c in calls)
+        assert all(c['expected_login']==101 for c in calls)
+    finally:
+        commands.put({'cmd':'shutdown'})
+        worker.join(5)
+        assert not worker.is_alive()
+
+
+def test_real_account_worker_reports_system_exit_from_fetch(monkeypatch, tmp_path):
+    import queue
+    import time
+    import broker as broker_module
+    import fetch
+    import live_account_worker as law
+    monkeypatch.setenv('QT_QPA_PLATFORM','offscreen')
+    class Broker:
+        is_connected=True
+        raw_mt5=object()
+        api_lock=threading.RLock()
+        def account_info_dict(self): return {'login':101}
+        def disconnect(self): self.is_connected=False
+    monkeypatch.setattr(broker_module,'MT5Broker',Broker)
+    def abort(**kwargs): raise SystemExit('MT5 wrapper aborted')
+    monkeypatch.setattr(fetch,'run_fetch_job',abort)
+    commands,events=queue.Queue(),queue.Queue()
+    worker=threading.Thread(target=law.account_worker_main,args=('a','Demo',commands,events))
+    worker.start()
+    try:
+        commands.put(dict(cmd='fetch_job',request_id='auto-fetch:abort',output_root=str(tmp_path)))
+        deadline=time.monotonic()+5
+        failed=None
+        while time.monotonic()<deadline:
+            event=events.get(timeout=2)
+            if event.get('kind')=='fetch_failed':
+                failed=event
+                break
+        assert failed and failed['request_id']=='auto-fetch:abort'
+        assert 'MT5 wrapper aborted' in failed['message']
+    finally:
+        commands.put({'cmd':'shutdown'})
+        worker.join(5)
+        assert not worker.is_alive()

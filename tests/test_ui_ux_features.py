@@ -577,7 +577,9 @@ def test_batch_run_builds_isolated_jobs_and_saves_each_to_history(dash, tmp_path
     w._set_backtest_datasets(datasets)
     cfg = w._build_backtest_config(w._build_strategy_config())
     monkeypatch.setattr(d.backtest, "expand_market_targets", lambda root, sym, *a, **k: [("spot", root, sym)])
-    monkeypatch.setattr(d.backtest, "find_csv_files", lambda *a, **k: ["sample.csv"])
+    sample_csv = tmp_path / "sample.csv"
+    sample_csv.write_text("datetime,open,high,low,close\n2026-01-01 00:00:00,100,104,98,102\n")
+    monkeypatch.setattr(d.backtest, "find_csv_files", lambda *a, **k: [str(sample_csv)])
     monkeypatch.setattr(plotting, "generate_all_plots", lambda c: None)
     monkeypatch.setattr(plotting, "generate_yearly_summary", lambda c: None)
     monkeypatch.setattr(w, "_display_charts", lambda path: None)
@@ -926,7 +928,7 @@ def _all_indicator_inspector(dash,monkeypatch):
     df=pl.DataFrame(rows)
     monkeypatch.setattr(backtest,'load_candles_with_warmup',lambda *a,**kw:(df,0))
     stack=IndicatorStackConfig()
-    for name in ('supertrend','vwap','rolling_vwap','rsi','macd','adx'):
+    for name in ('supertrend','vwap','rolling_vwap','rsi','macd','adx','stochastic','ema'):
         getattr(stack,name).enabled=True
     cfg=backtest.BacktestConfig(indicator_stack=stack)
     first=dict(direction='BUY',timeframe='3m',outcome='WIN',entry_price=102.,stop_loss=98.,target=110.,pnl_usd=800.,
@@ -999,3 +1001,341 @@ def test_inspector_appearance_restores_and_invalid_saved_styles_do_not_break_cha
     assert rsi.get_linewidth()==3 and rsi.get_color()=='#123456' and rsi.get_linestyle()=='-.'
     assert vwap.get_linewidth()==2 and vwap.get_visible()
     dialog.deleteLater();app.processEvents()
+
+
+def test_stochastic_dashboard_preset_and_inspection(dash, monkeypatch):
+    from API.runtime import build_indicator_stack
+    from indicators.stochastic import RULE_CROSS
+    w, _, app, _ = dash
+    w._add_indicator("stochastic")
+    app.processEvents()
+    assert not w.field_widgets["indicators_stochastic_apply_filter"].isChecked()
+    w.field_widgets["indicators_stochastic_k_period"].setText("9")
+    w.field_widgets["indicators_stochastic_smooth_k"].setText("2")
+    w.field_widgets["indicators_stochastic_d_period"].setText("4")
+    w.field_widgets["indicators_stochastic_rule"].setCurrentText(RULE_CROSS)
+    w.field_widgets["indicators_stochastic_apply_filter"].setChecked(True)
+    expected = w._build_indicator_stack().stochastic
+    snap = w._collect_preset_snapshot()
+    assert build_indicator_stack(snap).stochastic == expected
+    assert snap["indicators"]["stochastic"]["k_period"] == "9"
+    w._remove_indicator("stochastic")
+    w._apply_preset_snapshot(snap)
+    assert w._build_indicator_stack().stochastic == expected
+    assert any("Stochastic(9,2,4) filter ON" in line for line in w._live_indicator_preflight_lines(w._build_indicator_stack()))
+    dialog, cfg = _all_indicator_inspector(dash, monkeypatch)
+    assert {"stochastic_k", "stochastic_d"} <= set(dialog._indicator_artists)
+    assert "Stochastic %K" in dialog._chart_indicator_values
+    dialog._indicator_style_combo.setCurrentIndex(dialog._indicator_style_combo.findData("stochastic_k"))
+    dialog._indicator_width.setValue(4)
+    assert dialog._indicator_artists["stochastic_k"]["artists"][0].get_linewidth() == 4
+    assert "Stochastic" in dialog._summary_html({"direction": "BUY"}, cfg, cfg.indicator_stack).title()
+    dialog.deleteLater()
+    app.processEvents()
+
+
+def test_ema_controls_and_preset_roundtrip_for_both_modes(dash):
+    from indicators import EMA as e
+    from API.runtime import build_indicator_stack
+    w, _, app, _ = dash
+    w._add_indicator("ema")
+    field = w.field_widgets
+    mode, rule = field["indicators_ema_mode"], field["indicators_ema_rule"]
+    assert not field["indicators_ema_apply_filter"].isChecked()
+    assert not field["indicators_ema_slow_period"].isEnabled()
+    assert not field["indicators_ema_cross_within_bars"].isEnabled()
+    assert [rule.itemText(i) for i in range(rule.count())] == e.SINGLE_RULES
+    for selected_mode, selected_rule in ((e.MODE_DOUBLE,e.RULE_PAIR_CROSS),(e.MODE_SINGLE,e.RULE_PRICE_SLOPE)):
+        mode.setCurrentText(selected_mode)
+        rule.setCurrentText(selected_rule)
+        field["indicators_ema_fast_period"].setText("9")
+        field["indicators_ema_slow_period"].setText("21")
+        field["indicators_ema_source"].setCurrentText("OHLC4")
+        field["indicators_ema_cross_within_bars"].setText("3")
+        field["indicators_ema_slope_bars"].setText("2")
+        field["indicators_ema_apply_filter"].setChecked(True)
+        expected=w._build_indicator_stack().ema
+        assert expected.mode==selected_mode and expected.rule==selected_rule
+        assert field["indicators_ema_slow_period"].isEnabled() == (selected_mode==e.MODE_DOUBLE)
+        assert field["indicators_ema_cross_within_bars"].isEnabled() == (selected_rule==e.RULE_PAIR_CROSS)
+        assert field["indicators_ema_slope_bars"].isEnabled() == (selected_rule==e.RULE_PRICE_SLOPE)
+        snap=w._collect_preset_snapshot()
+        assert build_indicator_stack(snap).ema==expected
+        assert snap["indicators"]["ema"]["source"]=="OHLC4"
+        # External JSON key order must not change the selected mode/condition.
+        snap["fields"]=dict(reversed(list(snap["fields"].items())))
+        mode.setCurrentText(e.MODE_SINGLE)
+        rule.setCurrentText(e.RULE_PRICE)
+        w._apply_preset_snapshot(snap)
+        assert w._build_indicator_stack().ema==expected
+        assert any("EMA (" in line and "filter ON" in line for line in w._live_indicator_preflight_lines(w._build_indicator_stack()))
+    field["indicators_ema_fast_period"].setText("501")
+    assert any("between 1 and 500" in row["problem"] for row in w._invalid_parameter_fields())
+    field["indicators_ema_fast_period"].setText("9")
+    mode.setCurrentText(e.MODE_DOUBLE)
+    field["indicators_ema_slow_period"].setText("5")
+    assert any("fast EMA period must be smaller" in row["problem"] for row in w._invalid_parameter_fields())
+    assert any("fast EMA period must be smaller" in row["problem"] for row in w._invalid_parameter_fields(for_live=True))
+    w._remove_indicator("ema")
+    assert not any("fast EMA period must be smaller" in row["problem"] for row in w._invalid_parameter_fields())
+    app.processEvents()
+
+
+def test_ema_inspection_lines_styles_values_and_filter_explanations(dash,monkeypatch):
+    from indicators import EMA as e
+    _, _, app, _ = dash
+    dialog,cfg=_all_indicator_inspector(dash,monkeypatch)
+    # Start in single-EMA mode: one editable price overlay, no extra oscillator pane.
+    assert 'ema_fast' in dialog._indicator_artists and 'ema_slow' not in dialog._indicator_artists
+    assert 'EMA fast' in dialog._chart_indicator_values
+    line=dialog._indicator_artists['ema_fast']['artists'][0]
+    dialog._indicator_style_combo.setCurrentIndex(dialog._indicator_style_combo.findData('ema_fast'))
+    dialog._indicator_width.setValue(3.5)
+    assert line.get_linewidth()==3.5
+    cfg.indicator_stack.ema.mode=e.MODE_DOUBLE
+    cfg.indicator_stack.ema.rule=e.RULE_PAIR
+    cfg.indicator_stack.ema.apply_trade_filter=True
+    dialog._navigate(1)
+    assert {'ema_fast','ema_slow'} <= set(dialog._indicator_artists)
+    assert dialog._indicator_artists['ema_fast']['artists'][0].get_linewidth()==3.5
+    assert 'EMA slow' in dialog._chart_indicator_values
+    html=dialog._build_indicator_panel_html({'direction':'BUY'},cfg.indicator_stack,
+        close_sig=100,close_ent=101,signal_ts=None,entry_ts=None,
+        ema_sig=(98,95),ema_ent=(98,99),ema_checks={'Signal':(True,''),'Entry':(False,'EMA condition fails')})
+    assert 'EMA' in html and '98' in html and '95' in html and 'PASS' in html and 'FAIL' in html
+    assert 'EMA condition fails' in html
+    assert 'EMA' in dialog._summary_html({'direction':'BUY'},cfg,cfg.indicator_stack)
+    dialog.deleteLater();app.processEvents()
+
+
+def test_local_tradingview_source_picker_refreshes_new_symbols_and_sets_source_clock(dash,tmp_path,monkeypatch):
+    w, _, app, dashboard = dash
+    root=tmp_path/'csv-data'
+    nifty=root/'NIFTY';nifty.mkdir(parents=True)
+    empty=root/'BANKNIFTY';empty.mkdir()
+    content='time,open,high,low,close\n2026-11-27T09:15:00+05:30,100,104,98,102\n2026-11-27T09:20:00+05:30,102,106,100,104\n'
+    (nifty/'NSE_DLY_NIFTY, 5 (1).csv').write_text(content)
+    monkeypatch.setattr(dashboard,'DEFAULT_DATA_DIR',str(root))
+    w._refresh_data_account_combo()
+    index=w.data_account_combo.findData('__local_csv__')
+    assert index>=0
+    w.data_account_combo.setCurrentIndex(index)
+    app.processEvents()
+    assert w.field_widgets['data_root'].text()==str(root)
+    values=[w.data_symbol_combo.itemData(i) for i in range(w.data_symbol_combo.count())]
+    assert ('NIFTY','spot') in values and ('BANKNIFTY','spot') not in values
+    w.data_symbol_combo.setCurrentIndex(w.data_symbol_combo.findData(('NIFTY','spot')))
+    w._on_data_symbol_chosen(w.data_symbol_combo.currentIndex())
+    for tf,checkbox in w.timeframe_enabled_widgets.items():checkbox.setChecked(tf=='5min')
+    cfg=w._build_backtest_config(w._build_strategy_config())
+    assert cfg.symbol=='NIFTY' and cfg.data_root==str(root) and cfg.broker_utc_offset_hours==5.5
+    assert 'Local CSVs' in w.data_account_path_label.text()
+    (empty/'NSE_BANKNIFTY, 5.csv').write_text(content)
+    w.data_inventory_refresh_button.click();app.processEvents()
+    assert ('BANKNIFTY','spot') in [w.data_symbol_combo.itemData(i) for i in range(w.data_symbol_combo.count())]
+    assert w._selected_data_account() is None
+
+
+# Automatic market-data updates: real Qt UI/controller, no real broker calls.
+def _auto_setup(dash, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    w, popups, app, d = dash
+    monkeypatch.setattr(d, 'DEFAULT_DATA_DIR', str(tmp_path / 'data'))
+    scheduler = d.AutoFetchScheduler(w)
+    scheduler._timer.stop()
+    w._auto_fetch_scheduler._timer.stop()
+    w._auto_fetch_scheduler = scheduler
+    acc = w._live_desk.accounts[0]
+    acc.login, acc.server = '101', 'Demo'
+    monkeypatch.setattr(w, '_broker_credentials_for_account', lambda a:
+                        SimpleNamespace(login=101, server='Demo', password='test-secret', terminal_path=''))
+    sent = []
+    handle = SimpleNamespace(connected=True, is_alive=lambda: True,
+                             poll_events=lambda **kwargs: [], running_slots=set(), account_name=acc.name,
+                             send=lambda cmd, **payload: sent.append((cmd, payload)))
+    w._account_handles[acc.id] = handle
+    row = d.data_fetcher.AutoFetchSchedule(acc.id, ['XAUUSD'], ['5min'], at_time='18:00')
+    scheduler.save_row(row, reset_next=True, now=datetime(2026, 11, 28, 17))
+    return w, app, d, scheduler, acc, row, sent
+
+
+def test_auto_fetch_window_editor_and_saved_account_schedules(dash, tmp_path, monkeypatch):
+    w, app, d, scheduler, acc, row, sent = _auto_setup(dash, tmp_path, monkeypatch)
+    dialog = d.FetchDataDialog(w)
+    assert [dialog.fetch_pages.tabText(i) for i in range(2)] == ['Fetch now', 'Auto-update']
+    assert dialog.auto_table.rowCount() == 1
+    editor = d.AutoFetchScheduleDialog(w, row)
+    editor.frequency.setCurrentText('Weekly')
+    editor.weekday.setCurrentIndex(4)
+    editor.symbols.setText('XAUUSD, XAGUSD')
+    editor._save()
+    assert editor.result_row.symbols == ['XAUUSD', 'XAGUSD']
+    assert editor.result_row.frequency == 'Weekly' and editor.result_row.weekday == 4
+    scheduler.save_row(editor.result_row, reset_next=True, now=datetime(2026,11,29,19))
+    assert scheduler.reload()[0].next_run == '2026-12-04T18:00:00'
+    saved = str(w._settings.value(scheduler.SETTINGS_KEY))
+    assert 'test-secret' not in saved and 'password' not in saved
+    # Recreating the view/controller preserves both config and next occurrence.
+    restored = d.AutoFetchScheduler(w)
+    restored._timer.stop()
+    assert restored.reload()[0].to_dict() == scheduler.reload()[0].to_dict()
+    dialog.deleteLater()
+    editor.deleteLater()
+
+
+def test_auto_fetch_catchup_account_routing_and_stale_result_isolation(dash, tmp_path, monkeypatch):
+    w, app, d, scheduler, acc, row, sent = _auto_setup(dash, tmp_path, monkeypatch)
+    now = datetime(2026,11,29,19)
+    scheduler.tick(now)
+    assert scheduler.busy and len(sent) == 1
+    cmd, job = sent[0]
+    assert cmd == 'fetch_job' and job['expected_login'] == 101
+    assert job['update_existing'] and job['flat_under_root']
+    assert job['output_root'] == str(tmp_path / 'data' / acc.data_slug())
+    assert 'password' not in job and 'login' not in job
+    scheduler.tick(now)
+    assert len(sent) == 1
+    request = scheduler.active['request_id']
+    assert scheduler.on_worker_event('other-account', dict(kind='fetch_done', request_id=request, result={}))
+    assert scheduler.busy
+    assert not scheduler.on_worker_event(acc.id, dict(kind='fetch_done',result={}))
+    result = dict(results=[('XAUUSD','5min',{})], total_saved=0, up_to_date_count=1)
+    scheduler.on_worker_event(acc.id, dict(kind='fetch_done',request_id=request,result=result))
+    assert not scheduler.busy
+    assert scheduler.reload()[0].state == 'complete'
+    assert datetime.fromisoformat(scheduler.reload()[0].next_run) > datetime.now()
+
+
+def test_auto_fetch_stop_retains_lock_until_completion_and_redacts_errors(dash, tmp_path, monkeypatch):
+    w, app, d, scheduler, acc, row, sent = _auto_setup(dash, tmp_path, monkeypatch)
+    assert scheduler.start(row.id, force=True)
+    scheduler.cancel()
+    assert sent[-1][0] == 'fetch_stop' and scheduler.busy
+    request = scheduler.active['request_id']
+    scheduler.on_worker_event(acc.id,dict(kind='fetch_failed',request_id=request,message='test-secret failed'))
+    assert not scheduler.busy and scheduler.reload()[0].state == 'cancelled'
+    assert 'test-secret' not in str(scheduler.logs) + str(w._settings.value(scheduler.SETTINGS_KEY))
+
+
+def test_auto_fetch_partial_symbols_retry_instead_of_success(dash, tmp_path, monkeypatch):
+    w, app, d, scheduler, acc, row, sent = _auto_setup(dash, tmp_path, monkeypatch)
+    row.symbols.append('XAGUSD')
+    scheduler.save_row(row)
+    scheduler.start(row.id, force=True)
+    request = scheduler.active['request_id']
+    scheduler.on_worker_event(acc.id,dict(kind='fetch_done',request_id=request,
+        result=dict(results=[('XAUUSD','5min',{})],total_saved=10)))
+    stored = scheduler.reload()[0]
+    assert stored.state == 'error' and 'Not all requested' in stored.last_result
+    delay = (datetime.fromisoformat(stored.next_run) - datetime.now()).total_seconds()
+    assert 295 < delay <= 300
+
+
+def test_auto_fetch_manual_overlap_and_other_account_connection_protected(dash, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    w, app, d, scheduler, acc, row, sent = _auto_setup(dash, tmp_path, monkeypatch)
+    dialog = d.FetchDataDialog(w)
+    dialog._fetch_via_worker = True
+    assert not scheduler.start(row.id, force=True)
+    dialog._fetch_via_worker = False
+    w._account_handles.pop(acc.id)
+    w._account_handles['other'] = SimpleNamespace(connected=True)
+    assert not scheduler.start(row.id, force=True)
+    assert 'other connected accounts' in scheduler.reload()[0].last_result
+    assert not scheduler.busy and not sent
+    assert scheduler._lock.tryLock(0)
+    scheduler._lock.unlock()
+    dialog.deleteLater()
+
+
+def test_auto_fetch_corrupt_settings_are_not_overwritten(dash, tmp_path, monkeypatch):
+    w, app, d, scheduler, acc, row, sent = _auto_setup(dash, tmp_path, monkeypatch)
+    for raw in ['{broken', '[]', '{"version":99,"schedules":[]}']:
+        w._settings.setValue(scheduler.SETTINGS_KEY,raw)
+        assert scheduler.reload() == [] and scheduler.load_error
+        with pytest.raises(ValueError):
+            scheduler.save_row(row)
+        assert w._settings.value(scheduler.SETTINGS_KEY) == raw
+
+
+def test_auto_fetch_local_qthread_completion_waits_for_worker_and_does_not_change_backtest(dash, tmp_path, monkeypatch):
+    import time
+    w, app, d, scheduler, acc, row, sent = _auto_setup(dash, tmp_path, monkeypatch)
+    w._account_handles.clear()
+    calls=[]
+    def download(**kwargs):
+        calls.append(kwargs)
+        return dict(results=[('XAUUSD','5min',{})], total_saved=3)
+    monkeypatch.setattr(d.data_fetcher, 'run_fetch_job', download)
+    before = w.field_widgets['symbol'].text()
+    assert scheduler.start(row.id, force=True)
+    deadline = time.monotonic()+5
+    while scheduler.busy and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(.01)
+    assert not scheduler.busy
+    assert scheduler.reload()[0].state == 'complete'
+    assert calls[0]['own_connection'] and calls[0]['expected_login'] == 101
+    assert w.field_widgets['symbol'].text() == before
+    assert not sent
+
+
+def test_auto_fetch_other_app_instance_cannot_duplicate_run(dash, tmp_path, monkeypatch):
+    w, app, d, scheduler, acc, row, sent = _auto_setup(dash, tmp_path, monkeypatch)
+    second = d.AutoFetchScheduler(w)
+    second._timer.stop()
+    assert scheduler.start(row.id, force=True)
+    assert not second.start(row.id, force=True)
+    assert len(sent) == 1
+    scheduler._finish(True, 'Already up to date')
+    assert not second.start(row.id, now=datetime.now())
+    assert len(sent) == 1
+
+
+def test_auto_fetch_close_and_connection_changes_wait_for_remote_completion(dash, tmp_path, monkeypatch):
+    w, app, d, scheduler, acc, row, sent = _auto_setup(dash, tmp_path, monkeypatch)
+    scheduler.start(row.id, force=True)
+    w._on_live_connect_account(acc.id)
+    assert len(sent) == 1  # no reconnect command while history is downloading
+    assert not scheduler.prepare_close()
+    assert scheduler.busy and sent[-1][0] == 'fetch_stop'
+    scheduler._finish(False, 'Cancelled')
+    assert scheduler.prepare_close()
+
+
+def test_auto_fetch_shares_main_broker_without_login_or_shutdown(dash, tmp_path, monkeypatch):
+    import threading
+    import time
+    from types import SimpleNamespace
+    w, app, d, scheduler, acc, row, sent = _auto_setup(dash, tmp_path, monkeypatch)
+    w._account_handles.clear()
+    broker = SimpleNamespace(is_connected=True, raw_mt5=object(), api_lock=threading.RLock())
+    monkeypatch.setattr(w, 'mt5_broker', broker)
+    w._live_desk.active_account_id = acc.id
+    calls=[]
+    monkeypatch.setattr(d.data_fetcher, 'run_fetch_job', lambda **kwargs:
+                        calls.append(kwargs) or dict(results=[('XAUUSD','5min',{})],total_saved=1))
+    assert scheduler.start(row.id, force=True)
+    deadline=time.monotonic()+5
+    while scheduler.busy and time.monotonic()<deadline:
+        app.processEvents()
+        time.sleep(.01)
+    assert not scheduler.busy and scheduler.reload()[0].state == 'complete'
+    assert calls[0]['mt5_module'] is broker.raw_mt5
+    assert calls[0]['api_lock'] is broker.api_lock and calls[0]['own_connection'] is False
+    assert calls[0]['login'] == 0 and calls[0]['password'] == ''
+    assert broker.is_connected
+
+
+def test_auto_fetch_does_not_start_when_schedule_cannot_be_persisted(dash, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    w, app, d, scheduler, acc, row, sent = _auto_setup(dash, tmp_path, monkeypatch)
+    original=w._settings
+    broken=SimpleNamespace(sync=original.sync, value=original.value, setValue=original.setValue,
+                           status=lambda: 1)
+    monkeypatch.setattr(w, '_settings', broken)
+    assert not scheduler.start(row.id, force=True)
+    assert not scheduler.busy and sent==[]
+    assert any('could not be saved' in message for message in scheduler.logs)
+    assert scheduler._lock.tryLock(0)
+    scheduler._lock.unlock()

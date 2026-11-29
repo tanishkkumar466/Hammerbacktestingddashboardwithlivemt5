@@ -64,12 +64,13 @@ import sys
 import tempfile
 import threading
 import traceback
-from datetime import datetime, timezone
+import uuid
+from datetime import datetime, timezone, timedelta
 from enum import Enum
 from html import escape as html_escape
 from typing import Any, Dict, List, Optional, Tuple, Set
 
-from PySide6.QtCore import Qt, Signal, QObject, QTimer, QDir, QPoint, QPointF, QSettings, QRectF, QUrl, QThread, QTime
+from PySide6.QtCore import Qt, Signal, QObject, QTimer, QDir, QPoint, QPointF, QSettings, QRectF, QUrl, QThread, QTime, QLockFile
 from PySide6.QtGui import (
     QPainter, QColor, QPen, QBrush, QPixmap, QPolygonF, QImage, QAction, QKeySequence,
     QLinearGradient, QRadialGradient, QPainterPath, QFontMetrics, QIcon, QDesktopServices,
@@ -96,6 +97,7 @@ import backtest
 import sessions
 from indicators.config import (
     ADXConfig,
+    StochasticConfig,
     IndicatorCombineMode,
     IndicatorStackConfig,
     MACDConfig,
@@ -106,6 +108,8 @@ from indicators.config import (
 )
 from indicators import adx as adx_ind
 from indicators import macd as macd_ind
+from indicators import stochastic as stoch_ind
+from indicators import EMA as ema_ind
 from indicators.registry import INDICATOR_REGISTRY, INDICATOR_COMBINE_HELP, INDICATOR_FILTER_LOGIC_FILE
 import live as live_trading
 from notification import TelegramTestWorker
@@ -280,7 +284,7 @@ def _compute_param_hash(backtest_config) -> str:
 
 # Config keys added after older History runs were saved. A run saved before a feature existed
 # was hashed without its keys; with the feature switched off the engine behaves as before it existed.
-LATER_CONFIG_FEATURES = ("Custom context", "Actual buffer", "Min SL", "MACD", "ADX")
+LATER_CONFIG_FEATURES = ("Custom context", "Actual buffer", "Min SL", "MACD", "ADX", "Stochastic", "EMA")
 
 
 def _drop_feature_keys(cd: dict, feature: str) -> bool:
@@ -307,6 +311,16 @@ def _drop_feature_keys(cd: dict, feature: str) -> bool:
         if (stack.get("macd") or {}).get("enabled"):
             return False
         stack.pop("macd", None)
+    elif feature == "EMA":
+        stack = cd.get("indicator_stack") or {}
+        if (stack.get("ema") or {}).get("enabled"):
+            return False
+        stack.pop("ema", None)
+    elif feature == "Stochastic":
+        stack = cd.get("indicator_stack") or {}
+        if (stack.get("stochastic") or {}).get("enabled"):
+            return False
+        stack.pop("stochastic", None)
     elif feature == "ADX":
         stack = cd.get("indicator_stack") or {}
         if (stack.get("adx") or {}).get("enabled"):
@@ -1560,6 +1574,25 @@ INDICATOR_WIDGET_GROUPS: Dict[str, List[tuple]] = {
         ("indicators_rolling_vwap_period", "Period (bars)", FIELD_TYPE_TEXT, None),
         ("indicators_rolling_vwap_apply_filter", "Apply trade filter (backtest + live)", FIELD_TYPE_CHECK, None),
     ],
+    "ema": [
+        ("indicators_ema_mode", "Mode", FIELD_TYPE_DROPDOWN, ema_ind.MODE_CHOICES),
+        ("indicators_ema_fast_period", "EMA / fast period", FIELD_TYPE_TEXT, None),
+        ("indicators_ema_slow_period", "Slow period (two EMAs)", FIELD_TYPE_TEXT, None),
+        ("indicators_ema_source", "EMA price source", FIELD_TYPE_DROPDOWN, ema_ind.SOURCE_CHOICES),
+        ("indicators_ema_rule", "Filter condition", FIELD_TYPE_DROPDOWN, ema_ind.RULE_CHOICES),
+        ("indicators_ema_cross_within_bars", "Crossover within last N candles", FIELD_TYPE_TEXT, None),
+        ("indicators_ema_slope_bars", "Slope lookback (candles)", FIELD_TYPE_TEXT, None),
+        ("indicators_ema_apply_filter", "Apply trade filter (backtest + live)", FIELD_TYPE_CHECK, None),
+    ],
+    "stochastic": [
+        ("indicators_stochastic_k_period", "%K lookback period", FIELD_TYPE_TEXT, None),
+        ("indicators_stochastic_smooth_k", "%K smoothing (SMA)", FIELD_TYPE_TEXT, None),
+        ("indicators_stochastic_d_period", "%D period (SMA)", FIELD_TYPE_TEXT, None),
+        ("indicators_stochastic_rule", "Filter rule", FIELD_TYPE_DROPDOWN, stoch_ind.RULE_CHOICES),
+        ("indicators_stochastic_buy_below", "BUY zone: %K below", FIELD_TYPE_TEXT, None),
+        ("indicators_stochastic_sell_above", "SELL zone: %K above", FIELD_TYPE_TEXT, None),
+        ("indicators_stochastic_apply_filter", "Apply trade filter (backtest + live)", FIELD_TYPE_CHECK, None),
+    ],
     "rsi": [
         ("indicators_rsi_period", "RSI period", FIELD_TYPE_TEXT, None),
         ("indicators_rsi_buy_above", "BUY if RSI above", FIELD_TYPE_TEXT, None),
@@ -1684,6 +1717,14 @@ INDICATOR_UI_DEFAULTS = {
     "indicators_vwap_apply_filter": True,
     "indicators_rolling_vwap_period": 20,
     "indicators_rolling_vwap_apply_filter": True,
+    **{"indicators_ema_" + key: value for key, value in ema_ind.UI_DEFAULTS.items()},
+    "indicators_stochastic_k_period": 14,
+    "indicators_stochastic_smooth_k": 3,
+    "indicators_stochastic_d_period": 3,
+    "indicators_stochastic_rule": stoch_ind.RULE_SIGNAL,
+    "indicators_stochastic_buy_below": 20.0,
+    "indicators_stochastic_sell_above": 80.0,
+    "indicators_stochastic_apply_filter": False,
     "indicators_rsi_period": 14,
     "indicators_rsi_buy_above": 50.0,
     "indicators_rsi_sell_below": 60.0,
@@ -2268,6 +2309,21 @@ FIELD_HELP: Dict[str, str] = {
         "On: BUY only if close is above Rolling VWAP; SELL only if close is below. "
         "Off: still drawn on inspect charts, but does not block trades."
     ),
+    "indicators_ema_mode": "Single EMA uses one length. Two EMAs uses independent fast and slow lengths (not DEMA). Conditions change with the mode.",
+    "indicators_ema_fast_period": "EMA length (1–500). Default 20. In two-EMA mode this must be smaller than the slow period. First output is the SMA of this many prices, followed by EMA smoothing with alpha=2/(period+1). Backtest loads warmup and live requests enough history automatically. If MT5 cannot supply it, an enabled EMA trade filter waits and logs the missing-history reason.",
+    "indicators_ema_slow_period": "Second EMA length (1–500), default 50. Used only in two-EMA mode; must exceed the fast period.",
+    "indicators_ema_source": "Calculate EMA from Close, Open, HL2=(high+low)/2, HLC3=(high+low+close)/3, or OHLC4. Price conditions always compare the candle close with the EMA.",
+    "indicators_ema_rule": "BUY needs above / rising / upward cross; SELL needs below / falling / downward cross. Equality fails. Conditions are checked on the completed signal candle. These filter pattern trades, not standalone EMA trades.",
+    "indicators_ema_cross_within_bars": "For crossover conditions only: 1 means a cross on the signal candle. N includes the signal candle and N−1 earlier candles. The line/price must still be on the correct side at the signal. No future candles are read.",
+    "indicators_ema_slope_bars": "For slope conditions only: compare the current EMA with its value N candles earlier. BUY needs it higher, SELL lower. This is endpoint change, not a requirement that every intervening step rise/fall.",
+    "indicators_ema_apply_filter": "Off by default: display the lines only. On: apply the selected condition in backtest and live, combined using ALL/ANY. Warmup or missing values fail an active filter.",
+    "indicators_stochastic_k_period": "Look back over high/low prices for this many candles (1–500). Default 14. Raw K = 100 × (close − lowest low) / (highest high − lowest low).",
+    "indicators_stochastic_smooth_k": "SMA smoothing of raw K (1–500). Default 3. Set 1 for unsmoothed K.",
+    "indicators_stochastic_d_period": "SMA length of K for the D signal line (1–500). Default 3. Only complete windows are used; flat ranges have no value.",
+    "indicators_stochastic_rule": "K vs D: BUY K>D, SELL K<D. Crossover: cross must happen on the signal candle. Zones: BUY K below its level, SELL K above its level. Equality fails.",
+    "indicators_stochastic_buy_below": "BUY requires K strictly below this level (0–100), only for the Zones rule. Default 20. Also shown on the chart.",
+    "indicators_stochastic_sell_above": "SELL requires K strictly above this level (0–100), only for the Zones rule. Default 80. Also shown on the chart.",
+    "indicators_stochastic_apply_filter": "Off: display only. On: apply the selected rule on the signal candle in backtest and live. Warmup/undefined values fail the filter. Combines with other filters using ALL/ANY.",
     "indicators_rsi_period": "Wilder RSI length on close. Default 14 (same as TradingView RSI).",
     "indicators_rsi_buy_above": (
         "BUY only if RSI is strictly above this level (example 50). "
@@ -3987,6 +4043,301 @@ class FetchDataWorker(QThread):
             self.failed.emit(f"Fetch aborted: {e}")
 
 
+class AutoFetchScheduler(QObject):
+    """App-owned schedules; Fetch dialogs are views and can close independently."""
+    changed = Signal()
+    log_line = Signal(str)
+    SETTINGS_KEY = "fetch/auto_schedules_v1"
+
+    def __init__(self, dashboard):
+        super().__init__(dashboard)
+        self._dash = dashboard
+        self._rows = []
+        self.active = None
+        self.logs = []
+        self.closed = False
+        digest = hashlib.sha256(os.path.normcase(os.path.abspath(DEFAULT_DATA_DIR)).encode()).hexdigest()[:20]
+        self._lock = QLockFile(os.path.join(QDir.tempPath(), f"hammer-auto-fetch-{digest}.lock"))
+        self._timer = QTimer(self)
+        self._timer.setInterval(30000)
+        self._timer.timeout.connect(self.tick)
+        self.reload()
+        self._timer.start()
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.shutdown)
+        QTimer.singleShot(15000, self.tick)  # window and account setup first
+
+    @property
+    def busy(self):
+        return self.active is not None
+
+    @property
+    def owns_connection(self):
+        return bool(self.active and self.active.get("own_connection"))
+
+    def log(self, text):
+        text = str(text)
+        secret = (self.active or {}).get("secret")
+        if secret:
+            text = text.replace(secret, "[hidden]")
+        line = f"{datetime.now():%Y-%m-%d %H:%M:%S} · {text}"
+        self.logs = (self.logs + [line])[-300:]
+        self.log_line.emit(line)
+
+    def reload(self):
+        settings = self._dash._settings
+        settings.sync()
+        try:
+            payload = json.loads(str(settings.value(self.SETTINGS_KEY, '{"version":1,"schedules":[]}')))
+            if not isinstance(payload, dict) or payload.get("version") != 1 or not isinstance(payload.get("schedules"), list):
+                raise ValueError("Unknown saved auto-update format")
+            rows = [data_fetcher.AutoFetchSchedule.from_dict(raw) for raw in payload["schedules"]]
+            if len({r.id for r in rows}) != len(rows):
+                raise ValueError("Duplicate saved schedule IDs")
+            self._rows = rows
+            self.load_error = ""
+        except (ValueError, TypeError, KeyError) as exc:
+            self._rows = []
+            self.load_error = f"Saved auto-updates could not be read; no schedules will run: {exc}"
+        return self._rows
+
+    def save_row(self, row, *, reset_next=False, now=None):
+        if self.busy and self.active["id"] == row.id and reset_next:
+            raise ValueError("Stop the current update before editing its schedule.")
+        row.validate()
+        if reset_next or not row.next_run:
+            row.next_run = row.next_after(now or datetime.now()).isoformat()
+        current = self.reload()
+        if self.load_error:
+            raise ValueError(self.load_error)
+        self._rows = [row if r.id == row.id else r for r in current]
+        if not any(r.id == row.id for r in current):
+            self._rows.append(row)
+        self._write()
+
+    def _write(self):
+        self._dash._settings.setValue(self.SETTINGS_KEY, json.dumps(
+            {"version": 1, "schedules": [r.to_dict() for r in self._rows]}))
+        self._dash._settings.sync()
+        status = self._dash._settings.status()
+        if getattr(status, "value", status) != 0:
+            raise ValueError("Auto-update settings could not be saved. Check settings-file/registry permissions and available disk space.")
+        self.changed.emit()
+
+    def remove(self, schedule_id):
+        if self.busy and self.active["id"] == schedule_id:
+            raise ValueError("Stop this update before deleting its schedule.")
+        rows = self.reload()
+        if self.load_error:
+            raise ValueError(self.load_error)
+        self._rows = [r for r in rows if r.id != schedule_id]
+        self._write()
+
+    def _manual_busy(self):
+        for dialog in self._dash.findChildren(FetchDataDialog):
+            if dialog._fetch_via_worker:
+                return True
+            for worker in (dialog._worker, dialog._convert_worker):
+                if worker is not None and _qt_widget_valid(worker) and worker.isRunning():
+                    return True
+        return False
+
+    def tick(self, now=None):
+        if self.closed or not _qt_widget_valid(self._dash):
+            return
+        if self.busy:
+            handle = self.active.get("handle")
+            if handle is not None and not handle.is_alive():
+                self._finish(False, "Account worker stopped during the update.", now=now)
+            return
+        if self._manual_busy():
+            return
+        now = now or datetime.now()
+        due = sorted((r for r in self.reload() if r.due(now)), key=lambda r: (r.next_run, r.id))
+        if due:
+            self.start(due[0].id, now=now)
+
+    def _job(self, row):
+        d = self._dash
+        acc = d._live_desk.account_by_id(row.account_id)
+        if acc is None:
+            raise ValueError("The selected Live account no longer exists. Edit this schedule.")
+        conflict = d._live_desk.data_folder_conflict(acc.id)
+        if conflict:
+            raise ValueError(conflict)
+        creds = d._broker_credentials_for_account(acc)
+        if not str(acc.login).isdigit() or int(acc.login) <= 0 or not acc.server.strip():
+            raise ValueError("Save this account's MT5 login and server in Live settings first.")
+        if int(creds.login or 0) != int(acc.login) or creds.server.strip().casefold() != acc.server.strip().casefold():
+            raise ValueError("Live form credentials differ from this saved account. Save the account settings first.")
+        self.active["secret"] = creds.password or ""
+        broker = getattr(d, "mt5_broker", None)
+        same = bool(broker and broker.is_connected and broker.raw_mt5 is not None
+                    and d._live_desk.active_account_id == acc.id)
+        handle = d._account_handles.get(acc.id)
+        remote = handle if handle and handle.connected and handle.is_alive() else None
+        job = dict(output_root=os.path.normpath(os.path.join(DEFAULT_DATA_DIR, acc.data_slug())),
+                   symbols=list(row.symbols), timeframes=list(row.timeframes), update_existing=True,
+                   start_date=datetime(row.start_year, 1, 1, tzinfo=timezone.utc),
+                   market_type=None if row.market_type == "auto" else row.market_type,
+                   auto_detect_market=True, flat_under_root=True, expected_login=int(acc.login), account_name=acc.name,
+                   use_mock=False)
+        if remote is not None:
+            return job, remote
+        if same:
+            job.update(mt5_module=broker.raw_mt5, api_lock=broker.api_lock, own_connection=False)
+        else:
+            handles = list(d._account_handles.values()) + list(getattr(d, "_api_handles", {}).values())
+            if (broker and broker.is_connected) or any(h.connected for h in handles) or d._live_worker_running():
+                raise ValueError("Connect the selected account first; other connected accounts will remain untouched.")
+            if not (creds.password or "").strip():
+                raise ValueError("Account password is unavailable. Connect or save it in Live settings first.")
+            job.update(terminal_path=creds.terminal_path, login=int(acc.login), password=creds.password,
+                       server=acc.server, own_connection=True)
+        os.makedirs(job["output_root"], exist_ok=True)
+        return job, None
+
+    def start(self, schedule_id, *, force=False, now=None):
+        if self.closed or self.busy or self._manual_busy():
+            return False
+        if not self._lock.tryLock(0):
+            return False  # another app instance is updating this data tree
+        now = now or datetime.now()
+        row = next((r for r in self.reload() if r.id == schedule_id), None)
+        if row is None or (not force and not row.due(now)):
+            self._lock.unlock()
+            return False
+        request_id = "auto-fetch:" + uuid.uuid4().hex
+        self.active = dict(id=row.id, account_id=row.account_id, request_id=request_id,
+                           worker=None, handle=None, own_connection=False, cancelled=False)
+        row.state, row.last_started, row.last_result = "running", now.isoformat(), "Running…"
+        try:
+            self.save_row(row)
+            job, handle = self._job(row)
+            self.active["own_connection"] = bool(job.get("own_connection"))
+            self.log(f"Auto-update started: {job['account_name']} · {', '.join(row.symbols)} · {', '.join(row.timeframes)}")
+            if handle is not None:
+                self.active["handle"] = handle
+                handle.send("fetch_job", request_id=request_id, **job)
+            else:
+                worker = FetchDataWorker(job, self)
+                self.active["worker"] = worker
+                worker.log_line.connect(self.log)
+                worker.finished_ok.connect(self._local_result)
+                worker.failed.connect(self._local_error)
+                worker.finished.connect(self._local_finished)
+                worker.start()
+        except Exception as exc:
+            self._finish(False, str(exc), now=now)
+            return False
+        self.changed.emit()
+        return True
+
+    def _result_status(self, result):
+        row = next((r for r in self.reload() if self.active and r.id == self.active["id"]), None)
+        if row and isinstance(result, dict):
+            expected = {(symbol, tf) for symbol in row.symbols for tf in row.timeframes}
+            actual = {(entry[0], entry[1]) for entry in (result.get("results") or [])
+                      if isinstance(entry, (list, tuple)) and len(entry) == 3}
+            if not expected.issubset(actual):
+                return False, "Not all requested symbols/timeframes were updated. Check broker symbols and the Fetch log."
+        return data_fetcher.auto_fetch_result_status(result)
+
+    def _local_result(self, result):
+        if self.active:
+            self.active["pending_result"] = self._result_status(result)
+
+    def _local_error(self, detail):
+        if self.active:
+            self.log(detail)
+            self.active["pending_result"] = (False, str(detail).split("\n", 1)[0])
+
+    def _local_finished(self):
+        if self.active:
+            worker = self.active.get("worker")
+            result = self.active.get("pending_result", (False, "Fetch stopped without a result."))
+            self._finish(*result)
+            if worker is not None:
+                worker.deleteLater()
+
+    def on_worker_event(self, account_id, evt):
+        request = str(evt.get("request_id") or "")
+        if not request.startswith("auto-fetch:"):
+            return False
+        if not self.active or self.active["request_id"] != request or self.active["account_id"] != account_id:
+            return True  # late result belongs to an old run, never a manual fetch
+        kind = evt.get("kind")
+        if kind == "fetch_log":
+            self.log(evt.get("message", ""))
+        elif kind == "fetch_done":
+            self._finish(*self._result_status(evt.get("result")))
+        elif kind == "fetch_failed":
+            self.log(evt.get("message", "Fetch failed"))
+            self._finish(False, str(evt.get("message") or "Fetch failed").split("\n", 1)[0])
+        return True
+
+    def _finish(self, ok, message, *, now=None):
+        if not self.active:
+            return
+        now = now or datetime.now()
+        if self.active.get("secret"):
+            message = str(message).replace(self.active["secret"], "[hidden]")
+        cancelled = self.active.get("cancelled", False)
+        row = next((r for r in self.reload() if r.id == self.active["id"]), None)
+        if row is not None:
+            row.last_finished = now.isoformat()
+            row.state = "cancelled" if cancelled else "complete" if ok else "error"
+            row.next_run = (row.next_after(now) if ok or cancelled else now + timedelta(minutes=5)).isoformat()
+            row.last_result = ("Cancelled; next scheduled time retained." if cancelled else str(message))[:2000]
+            if not ok and not cancelled:
+                row.last_result += " Retry in 5 minutes while enabled."
+            try:
+                self.save_row(row)
+            except Exception as exc:
+                self.log(f"Could not save update status: {exc}")
+        self.log(f"Auto-update {'cancelled' if cancelled else 'complete' if ok else 'needs attention'}: {message}")
+        self.active = None
+        self._lock.unlock()
+        self.changed.emit()
+        if not self.closed:
+            QTimer.singleShot(250, self.tick)
+
+    def cancel(self):
+        if not self.active:
+            return
+        self.active["cancelled"] = True
+        worker, handle = self.active.get("worker"), self.active.get("handle")
+        if worker is not None:
+            worker.request_stop()
+        elif handle is not None and handle.is_alive():
+            try:
+                handle.send("fetch_stop")
+            except Exception:
+                pass
+        self.log("Stop requested; the current broker call/chunk will finish safely.")
+        self.changed.emit()
+
+    def prepare_close(self):
+        if not self.active:
+            return True
+        self.cancel()
+        worker = self.active.get("worker")
+        if worker is not None and worker.isRunning():
+            worker.wait(500)
+            return not worker.isRunning()
+        handle = self.active.get("handle")
+        return handle is None or not handle.is_alive()
+
+    def shutdown(self):
+        self.closed = True
+        self._timer.stop()
+        self.cancel()
+        worker = (self.active or {}).get("worker")
+        if worker is not None and worker.isRunning():
+            worker.wait()
+
+
 class ConvertCustomTFWorker(QThread):
     """Resample on-disk 1min CSVs into custom N-minute folders."""
 
@@ -4014,6 +4365,84 @@ class ConvertCustomTFWorker(QThread):
             self.failed.emit(f"{e}\n{traceback.format_exc()}")
 
 
+class AutoFetchScheduleDialog(QDialog):
+    """Edit one account's incremental history update; credentials stay in Live settings."""
+    def __init__(self, dashboard, row=None, defaults=None, parent=None):
+        super().__init__(parent or dashboard)
+        self.setWindowTitle("Auto-update schedule")
+        self.resize(570, 450)
+        self.row = row
+        values = row.to_dict() if row else (defaults or {})
+        root = QVBoxLayout(self)
+        form = QFormLayout()
+        self.account = QComboBox()
+        for acc in dashboard._live_desk.accounts:
+            self.account.addItem(f"{acc.name} · {acc.login or '?'} @ {acc.server or '—'}", acc.id)
+        self.account.setCurrentIndex(max(0, self.account.findData(values.get("account_id"))))
+        form.addRow("Live account", self.account)
+        self.enabled = QCheckBox("Enable automatic updates")
+        self.enabled.setChecked(values.get("enabled", True))
+        form.addRow(self.enabled)
+        self.frequency = QComboBox()
+        self.frequency.addItems(["Daily", "Weekly"])
+        self.frequency.setCurrentText(values.get("frequency", "Daily"))
+        form.addRow("Repeat", self.frequency)
+        self.weekday = QComboBox()
+        self.weekday.addItems(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"])
+        self.weekday.setCurrentIndex(values.get("weekday", 0))
+        self.frequency.currentTextChanged.connect(lambda t: self.weekday.setEnabled(t == "Weekly"))
+        self.weekday.setEnabled(self.frequency.currentText() == "Weekly")
+        form.addRow("Day", self.weekday)
+        self.at_time = QTimeEdit()
+        self.at_time.setDisplayFormat("HH:mm")
+        self.at_time.setTime(QTime.fromString(values.get("at_time", "18:00"), "HH:mm"))
+        form.addRow("Time (computer local)", self.at_time)
+        self.symbols = QLineEdit(", ".join(values.get("symbols", ["XAUUSD"])))
+        self.symbols.setPlaceholderText("XAUUSD, XAGUSD — exact broker symbols")
+        form.addRow("Symbols", self.symbols)
+        self.market = QComboBox()
+        for label, key in [("Auto", "auto"), ("Spot", "spot"), ("Futures", "futures")]:
+            self.market.addItem(label, key)
+        self.market.setCurrentIndex(max(0, self.market.findData(values.get("market_type", "auto"))))
+        form.addRow("Market", self.market)
+        self.year = QSpinBox()
+        self.year.setRange(1990, datetime.now().year)
+        self.year.setValue(values.get("start_year", 2020))
+        form.addRow("Start year if history missing", self.year)
+        root.addLayout(form)
+        grid = QGridLayout()
+        self.timeframes = {}
+        for i, tf in enumerate(data_fetcher.TIMEFRAMES):
+            cb = QCheckBox(tf)
+            cb.setChecked(tf in values.get("timeframes", list(data_fetcher.TIMEFRAMES)))
+            self.timeframes[tf] = cb
+            grid.addWidget(cb, i // 4, i % 4)
+        root.addLayout(grid)
+        hint = QLabel("Updates existing history; missing history downloads from the start year. "
+                      "The app must remain open. MT5 account credentials are managed in Live settings.")
+        hint.setWordWrap(True)
+        root.addWidget(hint)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def _save(self):
+        values = self.row.to_dict() if self.row else {}
+        values.update(account_id=self.account.currentData(), enabled=self.enabled.isChecked(),
+                      frequency=self.frequency.currentText(), weekday=self.weekday.currentIndex(),
+                      at_time=self.at_time.time().toString("HH:mm"),
+                      symbols=list(dict.fromkeys(s.strip() for s in self.symbols.text().split(",") if s.strip())),
+                      timeframes=[tf for tf, cb in self.timeframes.items() if cb.isChecked()],
+                      market_type=self.market.currentData(), start_year=self.year.value())
+        try:
+            self.result_row = data_fetcher.AutoFetchSchedule.from_dict(values)
+        except (ValueError, TypeError) as exc:
+            QMessageBox.warning(self, "Check schedule", str(exc))
+            return
+        self.accept()
+
+
 class FetchDataDialog(QDialog):
     """Fetch / update historical CSVs via fetch.py (menu bar → Fetch)."""
 
@@ -4026,9 +4455,14 @@ class FetchDataDialog(QDialog):
         self._fetch_account_id = ""
         self.setWindowTitle("Fetch market data")
         self.setMinimumSize(560, 480)
-        self.resize(620, 540)
+        self.resize(960, 640)
 
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        self.fetch_pages = QTabWidget()
+        outer.addWidget(self.fetch_pages)
+        manual = QWidget()
+        self.fetch_pages.addTab(manual, "Fetch now")
+        root = QVBoxLayout(manual)
         root.setContentsMargins(14, 12, 14, 12)
         root.setSpacing(8)
 
@@ -4250,6 +4684,130 @@ class FetchDataDialog(QDialog):
         self._set_fetch_tf_mode("standard")
         self._on_symbol_or_market_changed()
         self._on_fetch_account_changed()
+        self._make_auto_fetch_tab()
+
+    def _make_auto_fetch_tab(self):
+        self.auto_scheduler = self._dash._auto_fetch_scheduler
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        hint = QLabel("Schedule daily or weekly MT5 history updates for selected accounts. "
+                      "Times use this computer's local clock. Keep the app open; saved schedules resume "
+                      "after restart and catch up once if overdue. Failed updates retry after 5 minutes. "
+                      "TradingView CSV imports remain manual.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        self.auto_table = QTableWidget(0, 6)
+        self.auto_table.setHorizontalHeaderLabels(["Enabled", "Account", "Schedule", "Symbols / timeframes", "Next update", "Last result"])
+        self.auto_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.auto_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.auto_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.auto_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.auto_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Interactive)
+        self.auto_table.setColumnWidth(3, 230)
+        self.auto_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
+        self.auto_table.itemChanged.connect(self._auto_toggle)
+        layout.addWidget(self.auto_table, 2)
+        buttons = QHBoxLayout()
+        for label, action in [("Add schedule", lambda: self._auto_edit(False)),
+                              ("Edit", lambda: self._auto_edit(True)), ("Delete", self._auto_delete),
+                              ("Run now", self._auto_run), ("Stop update", self.auto_scheduler.cancel)]:
+            btn = QPushButton(label)
+            btn.setObjectName("secondaryButton")
+            btn.clicked.connect(action)
+            buttons.addWidget(btn)
+        layout.addLayout(buttons)
+        self.auto_status = QLabel()
+        self.auto_status.setWordWrap(True)
+        layout.addWidget(self.auto_status)
+        self.auto_log = QPlainTextEdit()
+        self.auto_log.setReadOnly(True)
+        self.auto_log.setObjectName("liveLogConsole")
+        self.auto_log.setMaximumBlockCount(300)
+        self.auto_log.setPlainText("\n".join(self.auto_scheduler.logs))
+        layout.addWidget(self.auto_log, 1)
+        close = QPushButton("Close")
+        close.clicked.connect(self.reject)
+        layout.addWidget(close, 0, Qt.AlignRight)
+        self.fetch_pages.addTab(page, "Auto-update")
+        self.auto_scheduler.changed.connect(self._auto_refresh)
+        self.auto_scheduler.log_line.connect(self.auto_log.appendPlainText)
+        self._auto_refresh()
+
+    def _auto_selected(self):
+        item = self.auto_table.item(self.auto_table.currentRow(), 0)
+        sid = item.data(Qt.UserRole) if item else None
+        return next((r for r in self.auto_scheduler.reload() if r.id == sid), None)
+
+    def _auto_refresh(self):
+        old = self.auto_table.item(self.auto_table.currentRow(), 0)
+        sid = old.data(Qt.UserRole) if old else None
+        rows = self.auto_scheduler.reload()
+        self.auto_table.blockSignals(True)
+        self.auto_table.setRowCount(len(rows))
+        for i, row in enumerate(rows):
+            account = self._dash._live_desk.account_by_id(row.account_id)
+            day = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][row.weekday]
+            values = ["", account.name if account else "Account removed",
+                      f"{row.frequency} {day if row.frequency == 'Weekly' else ''} {row.at_time}",
+                      f"{', '.join(row.symbols)} / {', '.join(row.timeframes)}",
+                      datetime.fromisoformat(row.next_run).strftime("%Y-%m-%d %H:%M") if row.next_run else "Not scheduled",
+                      f"{row.state}: {row.last_result}"]
+            for j, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(value + (f"\nLast finished: {row.last_finished}" if j == 5 else ""))
+                if j == 0:
+                    item.setData(Qt.UserRole, row.id)
+                    item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                    item.setCheckState(Qt.Checked if row.enabled else Qt.Unchecked)
+                self.auto_table.setItem(i, j, item)
+            if row.id == sid:
+                self.auto_table.selectRow(i)
+        self.auto_table.resizeRowsToContents()
+        self.auto_table.blockSignals(False)
+        self.auto_status.setText(self.auto_scheduler.load_error or
+                                ("Update running; closing this window keeps it running." if self.auto_scheduler.busy
+                                 else "Ready. Updates are incremental and run one at a time."))
+
+    def _auto_toggle(self, item):
+        if item.column() != 0:
+            return
+        row = next((r for r in self.auto_scheduler.reload() if r.id == item.data(Qt.UserRole)), None)
+        if row:
+            row.enabled = item.checkState() == Qt.Checked
+            try:
+                self.auto_scheduler.save_row(row)
+            except ValueError as exc:
+                QMessageBox.warning(self, "Auto-update", str(exc))
+                self._auto_refresh()
+
+    def _auto_edit(self, existing):
+        row = self._auto_selected() if existing else None
+        if existing and row is None:
+            return
+        defaults = dict(account_id=self.fetch_account_combo.currentData(),
+                        symbols=[self.symbol_edit.text().strip() or "XAUUSD"],
+                        market_type="futures" if self.market_futures.isChecked() else "spot" if self.market_spot.isChecked() else "auto",
+                        start_year=int(self.start_year_edit.text()) if self.start_year_edit.text().isdigit() and 1990 <= int(self.start_year_edit.text()) <= datetime.now().year else 2020,
+                        timeframes=[tf for tf, cb in self.tf_checks.items() if cb.isChecked()])
+        editor = AutoFetchScheduleDialog(self._dash, row, defaults, self)
+        if editor.exec() == QDialog.Accepted:
+            try:
+                self.auto_scheduler.save_row(editor.result_row, reset_next=True)
+            except ValueError as exc:
+                QMessageBox.warning(self, "Auto-update", str(exc))
+
+    def _auto_delete(self):
+        row = self._auto_selected()
+        if row:
+            try:
+                self.auto_scheduler.remove(row.id)
+            except ValueError as exc:
+                QMessageBox.warning(self, "Auto-update", str(exc))
+
+    def _auto_run(self):
+        row = self._auto_selected()
+        if row and not self.auto_scheduler.start(row.id, force=True):
+            self.auto_status.setText("Update could not start. Another fetch may be running; check the log and last result.")
 
     def _set_fetch_tf_mode(self, mode: str):
         custom = mode == "custom"
@@ -4494,6 +5052,10 @@ class FetchDataDialog(QDialog):
             )
 
     def _start_fetch(self):
+        scheduler = getattr(self._dash, "_auto_fetch_scheduler", None)
+        if scheduler is not None and scheduler.busy:
+            QMessageBox.warning(self, "Auto-update running", "Wait for the automatic update or stop it in the Auto-update tab.")
+            return
         if self._convert_worker is not None and self._convert_worker.isRunning():
             QMessageBox.warning(self, "Busy", "Wait for timeframe conversion to finish before fetching.")
             return
@@ -4836,6 +5398,10 @@ class FetchDataDialog(QDialog):
         self._worker = None
 
     def _start_convert_custom(self):
+        scheduler = getattr(self._dash, "_auto_fetch_scheduler", None)
+        if scheduler is not None and scheduler.busy:
+            QMessageBox.warning(self, "Auto-update running", "Wait for the automatic update or stop it in the Auto-update tab.")
+            return
         if self._fetch_via_worker or (self._worker is not None and self._worker.isRunning()):
             QMessageBox.warning(self, "Busy", "Wait for the current fetch to finish.")
             return
@@ -6985,6 +7551,7 @@ class BacktestDashboard(QMainWindow):
         QTimer.singleShot(400, self._restore_session_state)
         # Flatten clock only needed once Live is in play; delay first ticks
         QTimer.singleShot(2500, self._flatten_timer.start)
+        self._auto_fetch_scheduler = AutoFetchScheduler(self)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -7314,6 +7881,12 @@ class BacktestDashboard(QMainWindow):
         if not getattr(self, "_skip_exit_confirm", False) and not self._confirm_exit():
             event.ignore()
             return
+        if not self._auto_fetch_scheduler.prepare_close():
+            self._set_app_status("Finishing data update before exit; please close again shortly.")
+            event.ignore()
+            return
+        self._auto_fetch_scheduler.closed = True
+        self._auto_fetch_scheduler._timer.stop()
         self._save_session_state(force=True)
         self._stop_live_trading()
         try:
@@ -9463,14 +10036,14 @@ class BacktestDashboard(QMainWindow):
         layout.addWidget(preset_box)
 
         layout.addWidget(self._make_info_icon(
-            "Backtest execution: pick which Live account’s history folder to use "
-            "(data/<account>/SYMBOL/…), then symbol, date range, position sizing, "
+            "Backtest execution: pick a Live account’s history or Local CSV data "
+            "(TradingView exports under data/<SYMBOL>/), then symbol, date range, position sizing, "
             "overlap, commission/slippage. Signal rules come from the other tabs + Timeframes. "
             "Bold labels below = fields used by the current Position Sizing Mode.",
             label="How Run Settings works",
         ))
 
-        data_acc_box = QGroupBox("History data (per Live account)")
+        data_acc_box = QGroupBox("History data (accounts / local CSVs)")
         data_acc_layout = QVBoxLayout(data_acc_box)
         data_acc_row = QHBoxLayout()
         data_acc_row.addWidget(QLabel("Use data from:"))
@@ -9478,19 +10051,25 @@ class BacktestDashboard(QMainWindow):
         self.data_account_combo.setToolTip(
             "Select a Live account to backtest its downloaded history "
             "(data/<account_slug>/SYMBOL/timeframe/). "
-            "Choose Custom to keep whatever is in the Data Folder field."
+            "Choose Local CSV data for TradingView files under data/<SYMBOL>/, "
+            "or Custom to use the Data Folder field."
         )
         self.data_account_combo.currentIndexChanged.connect(
             lambda *_: self._on_data_account_combo_changed(pick_symbol=True)
         )
         data_acc_row.addWidget(self.data_account_combo, 1)
+        self.data_inventory_refresh_button = QPushButton("Refresh data")
+        self.data_inventory_refresh_button.setObjectName("secondaryButton")
+        self.data_inventory_refresh_button.setToolTip("Rescan the selected folder after adding symbols or CSV files.")
+        self.data_inventory_refresh_button.clicked.connect(lambda: self._on_data_account_combo_changed(pick_symbol=True))
+        data_acc_row.addWidget(self.data_inventory_refresh_button)
         data_acc_layout.addLayout(data_acc_row)
         data_sym_row = QHBoxLayout()
         data_sym_row.addWidget(QLabel("Symbol:"))
         self.data_symbol_combo = QComboBox()
         self.data_symbol_combo.setToolTip(
-            "Symbols fetched for the account above (with their timeframes). "
-            "Fetch → same account adds more."
+            "Symbols available in the selected data folder, with their timeframes. "
+            "Local CSV data also supports TradingView exports in data/<SYMBOL>/."
         )
         self.data_symbol_combo.activated.connect(self._on_data_symbol_chosen)
         data_sym_row.addWidget(self.data_symbol_combo, 1)
@@ -9605,7 +10184,9 @@ class BacktestDashboard(QMainWindow):
             QMessageBox.warning(self,"No fetched symbol","Choose an account and a symbol with fetched CSV data first.")
             return
         rows=self._backtest_datasets()
-        rows.append(dict(account_id=acc.id if acc else "",account_name=acc.name if acc else f"Custom: {os.path.basename(root) or root}",
+        local_csv = self.data_account_combo.currentData() == "__local_csv__"
+        rows.append(dict(account_id=acc.id if acc else "__local_csv__" if local_csv else "",
+                         account_name=acc.name if acc else "Local CSV data" if local_csv else f"Custom: {os.path.basename(root) or root}",
                          data_root=root,symbol=symbol,market=market,enabled=True))
         self._set_backtest_datasets(rows)
 
@@ -9641,6 +10222,9 @@ class BacktestDashboard(QMainWindow):
                     cur = os.path.normpath(root_w.text().strip())
                     if cur and os.path.normpath(path) == cur:
                         select_idx = i + 1
+        combo.addItem("Local CSV data → data/ (TradingView / other symbols)", "__local_csv__")
+        if preferred == "__local_csv__":
+            select_idx = combo.count() - 1
         combo.setCurrentIndex(select_idx)
         combo.blockSignals(False)
         self._on_data_account_combo_changed()
@@ -9680,9 +10264,10 @@ class BacktestDashboard(QMainWindow):
                 tfs = ", ".join(sorted(e["timeframes"], key=_timeframe_sort_key))
                 when = f", last fetch {e['updated'].replace('T', ' ')[:16]}" if e["updated"] else ""
                 parts.append(f"{label} ({tfs}{when})")
-            lines.append("Fetched: " + " · ".join(parts))
+            lines.append(("Available CSVs: " if acc is None else "Fetched: ") + " · ".join(parts))
         else:
-            lines.append("Fetched: nothing yet — Fetch with this account first.")
+            lines.append("Fetched: nothing yet — Fetch with this account first." if acc is not None else
+                         "No CSV data found. Add TradingView exports to data/<SYMBOL>/, then Refresh data.")
         if missing:
             lines.append("Not fetched yet (Live slots): " + " · ".join(
                 f"{m['symbol']} {m['timeframe']} (slot '{m['slot']}')" for m in missing
@@ -9702,14 +10287,17 @@ class BacktestDashboard(QMainWindow):
         if combo is None or combo.count() == 0:
             return
         acc = self._selected_data_account()
+        local_csv = combo.currentData() == "__local_csv__"
         desk = getattr(self, "_live_desk", None)
         root_w = self.field_widgets.get("data_root")
         sym_w = self.field_widgets.get("symbol")
+        if local_csv and isinstance(root_w, QLineEdit):
+            root_w.setText(DEFAULT_DATA_DIR)
         for w in (root_w, sym_w):
             if isinstance(w, QLineEdit):
                 w.setReadOnly(acc is not None)
         try:
-            self._settings.setValue("backtest/data_account_id", acc.id if acc is not None else "")
+            self._settings.setValue("backtest/data_account_id", acc.id if acc is not None else "__local_csv__" if local_csv else "")
         except Exception:
             pass
         if acc is not None:
@@ -9722,11 +10310,17 @@ class BacktestDashboard(QMainWindow):
                 cur = data_paths.symbol_key(sym_w.text())
                 if inventory and not any(data_paths.symbol_key(e["symbol"]) == cur for e in inventory):
                     self._set_data_symbol(inventory[0]["symbol"], inventory[0]["market"])
+        if local_csv and pick_symbol and isinstance(sym_w, QLineEdit):
+            _root, available, _missing = self._account_data_inventory(None)
+            if available and not any(data_paths.symbol_key(e["symbol"]) == data_paths.symbol_key(sym_w.text()) for e in available):
+                self._set_data_symbol(available[0]["symbol"], available[0]["market"])
         self._refresh_data_symbol_combo()
         if not hasattr(self, "data_account_path_label"):
             return
         text = "<br>".join(html_escape(line) for line in self._account_data_summary_lines(acc))
-        if acc is None:
+        if local_csv:
+            text += "<br>Local CSVs: use filenames such as SYMBOL, 5.csv / 10.csv / 15.csv / 30.csv / 60.csv inside data/SYMBOL/. ISO timezone offsets are preserved; Volume is used when supplied."
+        elif acc is None:
             text += "<br>Custom folder: the Data Folder and Symbol fields below are used as typed."
         conflict = desk.data_folder_conflict(acc.id) if (acc is not None and desk is not None) else ""
         if conflict:
@@ -9902,7 +10496,8 @@ class BacktestDashboard(QMainWindow):
         session_layout = QVBoxLayout(session_box)
         session_layout.addWidget(self._make_info_icon(
             "Choose one: trading sessions, or Indian time hours. "
-            "IST converts IC Markets server time automatically (GMT+2 winter / GMT+3 summer). "
+            "IST uses the ISO CSV timestamp offset when supplied (IST exports stay in IST); "
+            "otherwise it converts IC Markets server time automatically (GMT+2 winter / GMT+3 summer). "
             "Same setting is used for backtest and live.",
             label="When to take trades",
         ))
@@ -9929,7 +10524,7 @@ class BacktestDashboard(QMainWindow):
             win = sessions.SESSION_WINDOWS[sessions.SESSION_ORDER.index(sess_name)]
             cb = QCheckBox(sess_name)
             cb.setChecked(True)
-            cb.setToolTip(f"{sess_name}: {win[1]}–{win[2]} on IC Markets server clock")
+            cb.setToolTip(f"{sess_name}: {win[1]}–{win[2]} on the data source / broker clock")
             self.session_enabled_widgets[sess_name] = cb
             session_row.addWidget(cb)
         session_row.addStretch()
@@ -11332,6 +11927,30 @@ class BacktestDashboard(QMainWindow):
         self._refresh_indicator_combine_visibility()
         self._redraw_candle_preview()
 
+    def _sync_ema_controls(self, *_args):
+        mode = self.field_widgets.get("indicators_ema_mode")
+        rule = self.field_widgets.get("indicators_ema_rule")
+        if not isinstance(mode, QComboBox) or not isinstance(rule, QComboBox):
+            return
+        allowed = ema_ind.rules_for_mode(mode.currentText())
+        selected = rule.currentText()
+        if [rule.itemText(i) for i in range(rule.count())] != allowed:
+            blocked = rule.blockSignals(True)
+            rule.clear()
+            rule.addItems(allowed)
+            rule.setCurrentText(selected if selected in allowed else allowed[0])
+            rule.blockSignals(blocked)
+        active = {"slow_period": mode.currentText() == ema_ind.MODE_DOUBLE,
+                  "cross_within_bars": rule.currentText() in (ema_ind.RULE_PRICE_CROSS, ema_ind.RULE_PAIR_CROSS),
+                  "slope_bars": rule.currentText() in (ema_ind.RULE_SLOPE, ema_ind.RULE_PRICE_SLOPE, ema_ind.RULE_BOTH_SLOPE)}
+        for key, enabled in active.items():
+            for store in (self.field_widgets, self.field_labels):
+                widget = store.get("indicators_ema_" + key)
+                if widget is not None:
+                    widget.setEnabled(enabled)
+        self.field_labels["indicators_ema_fast_period"].setText(
+            "Fast EMA period" if mode.currentText() == ema_ind.MODE_DOUBLE else "EMA period")
+
     def _refresh_indicator_combine_visibility(self):
         if self.indicator_combine_row is not None:
             self.indicator_combine_row.setVisible(len(self.added_indicator_ids) >= 2)
@@ -11439,7 +12058,7 @@ class BacktestDashboard(QMainWindow):
         outer.addWidget(self._make_info_icon(
             "Add indicators from the dropdown (required — adding alone enables them), tune parameters, "
             "and keep “Apply trade filter (backtest + live)” checked to block trades that fail "
-            "SuperTrend / VWAP / Rolling VWAP / RSI / MACD / ADX on the same timeframe as live trading. "
+            "SuperTrend / VWAP / Rolling VWAP / RSI / MACD / ADX / Stochastic / EMA on the same timeframe as live trading. Stochastic and EMA start with their filters off. "
             "Stop and Start live after changes.",
             label="How Indicators works",
         ))
@@ -11509,6 +12128,10 @@ class BacktestDashboard(QMainWindow):
 
             outer.addWidget(group)
             self.indicator_group_boxes[ind_id] = group
+
+        self.field_widgets["indicators_ema_mode"].currentTextChanged.connect(self._sync_ema_controls)
+        self.field_widgets["indicators_ema_rule"].currentTextChanged.connect(self._sync_ema_controls)
+        self._sync_ema_controls()
 
         self.indicator_combine_row = QFrame()
         combine_layout = QHBoxLayout(self.indicator_combine_row)
@@ -11972,6 +12595,10 @@ class BacktestDashboard(QMainWindow):
         return status
 
     def _on_connect_api_account(self) -> None:
+        scheduler = getattr(self, "_auto_fetch_scheduler", None)
+        if scheduler is not None and scheduler.busy:
+            QMessageBox.warning(self, "Data update running", "Wait for the automatic data update before connecting an account.")
+            return
         acc = self._selected_api_account()
         if acc is None:
             QMessageBox.information(self, "API Accounts", "Select an account row first.")
@@ -13377,6 +14004,19 @@ class BacktestDashboard(QMainWindow):
                 f"ADX({a.period}) filter {filt} (min {a.min_adx:g}, max {a.max_adx:g}, 0 = off; "
                 f"DI: {a.di_rule}) on live timeframe only."
             )
+        if stack.ema.enabled:
+            e = stack.ema
+            lines.append(f"EMA ({e.mode}, {e.fast_period}/{e.slow_period}, {e.source}) filter "
+                         f"{'ON' if e.apply_trade_filter else 'OFF — display only'}; {e.rule}; "
+                         f"cross within {e.cross_within_bars} bars; slope {e.slope_bars} bars. "
+                         f"Live fetches at least {ema_ind.warmup_bars(e) + 1} closed bars for EMA warmup.")
+            if ema_ind.config_problem(e):
+                lines.append("EMA configuration: " + ema_ind.config_problem(e))
+        if stack.stochastic.enabled:
+            s = stack.stochastic
+            lines.append(f"Stochastic({s.k_period},{s.smooth_k},{s.d_period}) filter "
+                         f"{'ON' if s.apply_trade_filter else 'OFF — display only'}; {s.rule}; "
+                         f"BUY zone <{s.buy_below:g}, SELL zone >{s.sell_above:g}.")
         if len(enabled) >= 2:
             lines.append(f"Combine mode: {stack.combine_mode.value}")
         lines.append(
@@ -13967,6 +14607,8 @@ class BacktestDashboard(QMainWindow):
                 apply_worker_event(handle, evt)
                 kind = evt.get("kind") or ""
                 if kind in ("fetch_log", "fetch_done", "fetch_failed"):
+                    if self._auto_fetch_scheduler.on_worker_event(account_id, evt):
+                        continue
                     dlg = getattr(self, "_active_fetch_dialog", None)
                     if (
                         dlg is not None
@@ -14142,6 +14784,10 @@ class BacktestDashboard(QMainWindow):
                 getattr(self, "_live_stopping_slots", set()).discard(sid)
 
     def _on_live_connect_account(self, account_id: str):
+        scheduler = getattr(self, "_auto_fetch_scheduler", None)
+        if scheduler is not None and scheduler.busy:
+            QMessageBox.warning(self, "Data update running", "Wait for the automatic data update before connecting an account.")
+            return
         acc = self._live_desk.account_by_id(account_id) or self._active_live_account()
         if acc is None:
             return
@@ -14273,6 +14919,11 @@ class BacktestDashboard(QMainWindow):
         self._on_live_disconnect_account(str(acc_id) if acc_id else "")
 
     def _on_live_disconnect_account(self, account_id: str) -> None:
+        scheduler = getattr(self, "_auto_fetch_scheduler", None)
+        if scheduler is not None and scheduler.busy and (scheduler.owns_connection or scheduler.active["account_id"] == account_id):
+            scheduler.cancel()
+            self._set_app_status("Stopping data update safely; retry Disconnect when the update finishes.")
+            return
         if not account_id:
             account_id = self._live_desk.active_account_id
         acc = self._live_desk.account_by_id(account_id)
@@ -16729,7 +17380,10 @@ class BacktestDashboard(QMainWindow):
         "max_forward_candles", "starting_capital", "indicators_rsi_period",
         "indicators_st_atr_period", "indicators_st_multiplier", "indicators_rolling_vwap_period",
         "indicators_macd_fast", "indicators_macd_slow", "indicators_macd_signal", "indicators_macd_cross_bars",
-        "indicators_adx_period",
+        "indicators_adx_period", "indicators_stochastic_k_period",
+        "indicators_stochastic_smooth_k", "indicators_stochastic_d_period",
+        "indicators_ema_fast_period", "indicators_ema_slow_period",
+        "indicators_ema_cross_within_bars", "indicators_ema_slope_bars",
     )
 
     def _field_value_check(self, name: str, sources: List[Any]):
@@ -16737,6 +17391,12 @@ class BacktestDashboard(QMainWindow):
             return field_checks.date_problem
         if name in self._FREE_TEXT_FIELDS:
             return None
+        if name in {"indicators_ema_fast_period", "indicators_ema_slow_period",
+                    "indicators_ema_cross_within_bars", "indicators_ema_slope_bars"}:
+            def ema_number_problem(text):
+                problem = field_checks.number_problem(text, integer=True, positive=True)
+                return problem or ("EMA periods / lookbacks must be between 1 and 500" if float(text) > 500 else "")
+            return ema_number_problem
         default = default_value_for_field(name, sources)
         integer = isinstance(default, int) and not isinstance(default, bool)
         allow_negative = "offset" in name
@@ -16856,6 +17516,12 @@ class BacktestDashboard(QMainWindow):
             if for_live and where.startswith("Run Settings"):
                 continue
             bad.append({"widget": widget, "where": where, "text": widget.text(), "problem": problem})
+        if "ema" in self.added_indicator_ids:
+            e = self._build_indicator_stack().ema
+            problem = ema_ind.config_problem(e)
+            if problem:
+                widget = self.field_widgets["indicators_ema_fast_period"]
+                bad.append({"widget": widget, "where": "Indicators · EMA", "text": widget.text(), "problem": problem})
         if self.pattern_combo.currentText() == "Engulfing":
             for side in ("buy", "sell"):
                 for quantity in ("c1_body", "c1_body_pct", "c2_body"):
@@ -17116,6 +17782,23 @@ class BacktestDashboard(QMainWindow):
                 period=coerce_rolling_period(_txt("indicators_rolling_vwap_period", 20)),
                 apply_trade_filter=_chk("indicators_rolling_vwap_apply_filter", True),
             ),
+            ema=ema_ind.config_from_values(
+                {key: (self.field_widgets["indicators_ema_" + key].currentText()
+                       if isinstance(self.field_widgets.get("indicators_ema_" + key), QComboBox)
+                       else _chk("indicators_ema_" + key) if isinstance(default, bool)
+                       else _txt("indicators_ema_" + key, default))
+                 for key, default in ema_ind.UI_DEFAULTS.items()}, enabled="ema" in self.added_indicator_ids,
+            ),
+            stochastic=StochasticConfig(
+                enabled="stochastic" in self.added_indicator_ids,
+                k_period=stoch_ind.coerce_period(_txt("indicators_stochastic_k_period", 14)),
+                smooth_k=stoch_ind.coerce_period(_txt("indicators_stochastic_smooth_k", 3), 3),
+                d_period=stoch_ind.coerce_period(_txt("indicators_stochastic_d_period", 3), 3),
+                rule=_choice("indicators_stochastic_rule", stoch_ind.RULE_CHOICES, stoch_ind.RULE_SIGNAL),
+                buy_below=stoch_ind.coerce_level(_txt("indicators_stochastic_buy_below", 20.0), 20.0),
+                sell_above=stoch_ind.coerce_level(_txt("indicators_stochastic_sell_above", 80.0), 80.0),
+                apply_trade_filter=_chk("indicators_stochastic_apply_filter", False),
+            ),
             rsi=RSIConfig(
                 enabled="rsi" in self.added_indicator_ids,
                 period=coerce_rsi_period(_txt("indicators_rsi_period", 14)),
@@ -17358,6 +18041,7 @@ class BacktestDashboard(QMainWindow):
             kwargs["symbol"] = eff_sym
 
         cfg = backtest.BacktestConfig(**kwargs)
+        backtest.apply_csv_source_clock(cfg)
         sizing_err = backtest.validate_position_sizing_config(cfg)
         if sizing_err:
             raise ValueError(sizing_err)
@@ -17409,6 +18093,11 @@ class BacktestDashboard(QMainWindow):
             if cfg.market_data != backtest.MarketDataSource.BOTH:
                 cfg.data_root, cfg.symbol = backtest.resolve_symbol_data_root(
                     cfg.data_root, cfg.symbol, anchor_dir=APP_DIR, preferred=cfg.market_data)
+            try:
+                backtest.apply_csv_source_clock(cfg)
+            except (ValueError, OSError) as exc:
+                errors.append(f"{label}: {exc}")
+                continue
             cfg.run_name = f"{base_config.run_name}_{index+1:02d}_{re.sub(r'[^A-Za-z0-9_-]', '_', cfg.symbol)}"
             params = self._run_parameter_rows(cfg)
             for row in params:
@@ -20504,6 +21193,18 @@ class BacktestDashboard(QMainWindow):
                     "period": fields.get("indicators_rolling_vwap_period", "20"),
                     "apply_trade_filter": fields.get("indicators_rolling_vwap_apply_filter", True),
                 },
+                "ema": {
+                    "enabled": "ema" in self.added_indicator_ids,
+                    **{("apply_trade_filter" if key == "apply_filter" else key): fields.get("indicators_ema_" + key, default)
+                       for key, default in ema_ind.UI_DEFAULTS.items()},
+                },
+                "stochastic": {
+                    "enabled": "stochastic" in self.added_indicator_ids,
+                    **{key: fields.get("indicators_stochastic_" + key, default) for key, default in
+                       (("k_period", 14), ("smooth_k", 3), ("d_period", 3),
+                        ("rule", stoch_ind.RULE_SIGNAL), ("buy_below", 20), ("sell_above", 80))},
+                    "apply_trade_filter": fields.get("indicators_stochastic_apply_filter", False),
+                },
                 "rsi": {
                     "enabled": "rsi" in self.added_indicator_ids,
                     "period": fields.get("indicators_rsi_period", "14"),
@@ -20608,8 +21309,12 @@ class BacktestDashboard(QMainWindow):
         fields.setdefault("inverted_actual_buffer", False)
         for key, value in CONTEXT_CUSTOM_PRESET_DEFAULTS.items():
             fields.setdefault(key, value)
+        # Mode must precede rule even when an external JSON orders keys differently.
+        if "indicators_ema_mode" in fields:
+            self._set_field_widget_value("indicators_ema_mode", fields["indicators_ema_mode"])
         for name, value in fields.items():
             self._set_field_widget_value(name, value)
+        self._sync_ema_controls()
         # Only fill blank/0 after an old preset — never overwrite a real % the user saved.
         if hammer_context_logic.is_35_pattern_label(pattern):
             self._ensure_pullback_pct_default_if_empty()
@@ -21203,10 +21908,10 @@ class TradeInspectDialog(QDialog):
                     f"SELL&lt;{stack.rsi.sell_below:g})"
                 )
         if stack is not None:
-            for name in ("macd", "adx"):
+            for name in ("macd", "adx", "stochastic", "ema"):
                 indicator = getattr(stack, name, None)
                 if indicator is not None and indicator.enabled:
-                    ind_bits.append(name.upper() + " (separate panel)")
+                    ind_bits.append(name.upper() + (" (price chart)" if name == "ema" else " (separate panel)"))
         context_legend = (
             f"<span style='background:{trade_explain.CONTEXT_BG}; padding:1px 6px;'>context candles</span> "
             f"(<span style='color:#188038'>●</span>/<span style='color:#D93025'>●</span> close passes/fails, "
@@ -21880,6 +22585,12 @@ class TradeInspectDialog(QDialog):
         macd_sig=None,
         macd_ent=None,
         macd_checks=None,
+        stochastic_sig=None,
+        stochastic_ent=None,
+        stochastic_checks=None,
+        ema_sig=None,
+        ema_ent=None,
+        ema_checks=None,
         signal_gate=None,
     ) -> str:
         """HTML side panel: every enabled indicator at signal + entry bars."""
@@ -22075,6 +22786,36 @@ class TradeInspectDialog(QDialog):
                     f"−DI {self._fmt_ind_num(m)}{_pass_fail(ok)}<br>"
                 )
 
+        if getattr(getattr(stack, "stochastic", None), "enabled", False):
+            any_ind = True
+            s = stack.stochastic
+            filt = "filter ON" if s.apply_trade_filter else "filter OFF"
+            rows.append(f"<br><b>Stochastic ({s.k_period}/{s.smooth_k}/{s.d_period}; {filt})</b><br>"
+                        f"{html_escape(s.rule)} · BUY zone &lt;{s.buy_below:g}; SELL zone &gt;{s.sell_above:g}<br>")
+            for label, vals in (("Signal", stochastic_sig), ("Entry", stochastic_ent)):
+                k, d = vals if vals else (None, None)
+                check = (stochastic_checks or {}).get(label)
+                rows.append(f"· {label}: %K <b>{self._fmt_ind_num(k)}</b> · %D {self._fmt_ind_num(d)}"
+                            + (_pass_fail(check[0]) if check and s.apply_trade_filter else "") + "<br>")
+                if check and check[1] and s.apply_trade_filter:
+                    rows.append(html_escape(check[1]) + "<br>")
+
+        if getattr(getattr(stack, "ema", None), "enabled", False):
+            any_ind = True
+            e = stack.ema
+            filt = "filter ON" if e.apply_trade_filter else "filter OFF"
+            lengths = f"{e.fast_period}/{e.slow_period}" if e.mode == ema_ind.MODE_DOUBLE else str(e.fast_period)
+            rows.append(f"<br><b>EMA ({html_escape(e.mode)}; {lengths}; {html_escape(e.source)}; {filt})</b><br>"
+                        f"{html_escape(e.rule)} · crossover {e.cross_within_bars} bars · slope {e.slope_bars} bars<br>")
+            for label, vals in (("Signal", ema_sig), ("Entry", ema_ent)):
+                first, slow = vals if vals else (None, None)
+                check = (ema_checks or {}).get(label)
+                rows.append(f"· {label}: EMA <b>{self._fmt_ind_num(first)}</b>"
+                            + (f" · slow {self._fmt_ind_num(slow)}" if e.mode == ema_ind.MODE_DOUBLE else "")
+                            + (_pass_fail(check[0]) if check and e.apply_trade_filter else "") + "<br>")
+                if check and check[1] and e.apply_trade_filter:
+                    rows.append(html_escape(check[1]) + "<br>")
+
         if not any_ind:
             return self._empty_indicator_panel_html()
 
@@ -22263,7 +23004,7 @@ class TradeInspectDialog(QDialog):
                     f"RSI {int(stack.rsi.period)} BUY&gt;{stack.rsi.buy_above:g} "
                     f"SELL&lt;{stack.rsi.sell_below:g} ({filt})"
                 )
-            for name in ("macd", "adx"):
+            for name in ("macd", "adx", "stochastic", "ema"):
                 indicator = getattr(stack, name, None)
                 if indicator is not None and indicator.enabled:
                     parts.append(f"{name.upper()} (filter {'ON' if indicator.apply_trade_filter else 'OFF'})")
@@ -22368,6 +23109,14 @@ class TradeInspectDialog(QDialog):
         show_rolling_vwap = bool(stack and getattr(stack.rolling_vwap, "enabled", False))
         show_rsi = bool(stack and getattr(stack.rsi, "enabled", False))
         show_adx = bool(stack and getattr(getattr(stack, "adx", None), "enabled", False))
+        show_ema = bool(stack and stack.ema.enabled)
+        ema_all = ema_ind.compute_ema_arrays(df, stack.ema) if show_ema else None
+        show_stochastic = bool(stack and stack.stochastic.enabled)
+        stochastic_all = None
+        if show_stochastic:
+            s = stack.stochastic
+            stochastic_all = stoch_ind.compute_stochastic(df["high"].to_numpy(), df["low"].to_numpy(),
+                                                         df["close"].to_numpy(), s.k_period, s.smooth_k, s.d_period)
         st_win = dir_win = vwap_win = rolling_win = rsi_win = None
         show_macd = bool(stack and getattr(getattr(stack, "macd", None), "enabled", False))
         macd_all = None
@@ -22421,8 +23170,9 @@ class TradeInspectDialog(QDialog):
         local_signal = signal_idx - start
         local_entry = entry_idx - start
 
+        ax_stochastic = None
         ax_rsi = ax_macd = ax_adx = None
-        pane_names = [name for name, on in (("RSI", show_rsi), ("MACD", show_macd), ("ADX", show_adx)) if on]
+        pane_names = [name for name, on in (("RSI", show_rsi), ("MACD", show_macd), ("ADX", show_adx), ("Stochastic", show_stochastic)) if on]
         panes = {}
         if getattr(self, "_canvas", None) is not None:
             self._canvas.setMinimumHeight(440 + 140 * len(pane_names))
@@ -22433,6 +23183,7 @@ class TradeInspectDialog(QDialog):
             for index, name in enumerate(pane_names, 1):
                 panes[name] = fig.add_subplot(gs[index], sharex=ax)
             ax_rsi, ax_macd, ax_adx = (panes.get(name) for name in ("RSI", "MACD", "ADX"))
+            ax_stochastic = panes.get("Stochastic")
             self._ax = ax
             fig.set_size_inches(12.2, 7.8+max(0,len(pane_names)-1)*1.3, forward=True)
 
@@ -22484,6 +23235,14 @@ class TradeInspectDialog(QDialog):
                 ))
                 rolling_plotted = True
 
+        if ema_all is not None:
+            for arr, key, color, length in zip(ema_all, ("ema_fast", "ema_slow"), ("#FF6D00", "#00897B"),
+                                                (stack.ema.fast_period, stack.ema.slow_period)):
+                if arr is not None:
+                    label = f"EMA {length}" + ((" fast" if key == "ema_fast" else " slow") if stack.ema.mode == ema_ind.MODE_DOUBLE else "")
+                    self._register_indicator_artists(key, label, ax.plot(x, arr[start:end], color=color,
+                                                      linewidth=1.8, zorder=6, label=label))
+
         # Highlight signal (pattern) bar and entry bar
         y_vals = list(lows) + list(highs)
         if st_win is not None:
@@ -22492,6 +23251,11 @@ class TradeInspectDialog(QDialog):
             y_vals.extend([float(v) for v in vwap_win if v == v])
         if rolling_win is not None:
             y_vals.extend([float(v) for v in rolling_win if v == v])
+
+        if ema_all is not None:
+            for arr in ema_all:
+                if arr is not None:
+                    y_vals.extend(float(v) for v in arr[start:end] if np.isfinite(v))
 
         signal_e, fill_e, sl_e, tp_e, pull_pct, is_pullback = self._pullback_levels(trade)
         for px in (signal_e, fill_e, sl_e, tp_e):
@@ -22734,6 +23498,14 @@ class TradeInspectDialog(QDialog):
                 if level > 0:
                     ax_adx.axhline(level, color="#9AA0A6", linestyle="--", linewidth=.8, label=f"{label} {level:g}")
             ax_adx.set_ylabel("ADX / DI")
+        if ax_stochastic is not None and stochastic_all is not None:
+            for arr, name, color in zip(stochastic_all, ("%K", "%D"), ("#1A73E8", "#E37400")):
+                self._register_indicator_artists("stochastic_" + name[-1].lower(), "Stochastic " + name,
+                    ax_stochastic.plot(x, arr[start:end], color=color, label=name, linewidth=1.5))
+            for level, label in ((stack.stochastic.buy_below, "BUY zone"), (stack.stochastic.sell_above, "SELL zone")):
+                ax_stochastic.axhline(level, color="#9AA0A6", linestyle="--", linewidth=.8, label=f"{label} {level:g}")
+            ax_stochastic.set_ylim(-5, 105)
+            ax_stochastic.set_ylabel("Stochastic")
         if panes:
             for name, pane in panes.items():
                 pane.axvspan(local_signal-.45, local_signal+.45, color="#FFF2A8", alpha=.35, zorder=0)
@@ -22760,6 +23532,10 @@ class TradeInspectDialog(QDialog):
             ind_title.append("MACD")
         if show_adx:
             ind_title.append("ADX/DI")
+        if show_stochastic:
+            ind_title.append("Stochastic")
+        if show_ema:
+            ind_title.append("EMA")
         ind_sfx = (" + " + "/".join(ind_title)) if ind_title else ""
         ax.set_title(
             f"{cfg.symbol} {tf_folder} — {getattr(cfg, 'pattern_type', '').replace('_', ' ').title()} — {direction}{ind_sfx}",
@@ -22775,10 +23551,15 @@ class TradeInspectDialog(QDialog):
             if arr is not None:
                 self._chart_indicator_values[name] = arr
         for label, arrays, names in (("MACD", macd_all, ("line", "signal", "hist")),
-                                      ("ADX", adx_all, ("ADX", "+DI", "−DI"))):
+                                      ("ADX", adx_all, ("ADX", "+DI", "−DI")),
+                                      ("Stochastic", stochastic_all, ("%K", "%D"))):
             if arrays is not None:
                 for name, arr in zip(names, arrays):
                     self._chart_indicator_values[f"{label} {name}"] = arr[start:end]
+        if ema_all is not None:
+            for label, arr in zip(("EMA fast", "EMA slow"), ema_all):
+                if arr is not None:
+                    self._chart_indicator_values[label] = arr[start:end]
         # Side panel: numeric indicator values at signal + entry bars
         def _at(arr, idx):
             if arr is None or idx is None or idx < 0 or idx >= len(arr):
@@ -22799,6 +23580,8 @@ class TradeInspectDialog(QDialog):
 
         signal_gate = None
         macd_checks = {}
+        stochastic_checks = {}
+        ema_checks = {}
         if stack is not None:
             from indicators.filter import _indicator_checks_at_index, _combine_checks, _macd_passes
             direction_enum = logic.TradeDirection.BUY if ctx_is_buy else logic.TradeDirection.SELL
@@ -22809,10 +23592,17 @@ class TradeInspectDialog(QDialog):
                         vwap_all if vwap_all is not None else missing,
                         rolling_all if rolling_all is not None else missing,
                         rsi_all if rsi_all is not None else missing, stack,
-                        macd=macd_all[:2] if macd_all is not None else None, adx=adx_all)
+                        macd=macd_all[:2] if macd_all is not None else None, adx=adx_all,
+                        stochastic=stochastic_all, ema=ema_all)
             signal_gate = _combine_checks(stack, checks)
             if not checks:
                 signal_gate = (True, "No active indicator filters; enabled indicators are display only.")
+            if ema_all is not None:
+                for label, idx in (("Signal", signal_idx), ("Entry", entry_idx)):
+                    ema_checks[label] = ema_ind.ema_passes(direction_enum, idx, df["close"].to_numpy(), *ema_all, stack.ema)
+            if stochastic_all is not None:
+                for label, idx in (("Signal", signal_idx), ("Entry", entry_idx)):
+                    stochastic_checks[label] = stoch_ind.stochastic_passes(direction_enum, idx, *stochastic_all, stack.stochastic)
             if macd_all is not None:
                 for label, idx in (("Signal", signal_idx), ("Entry", entry_idx)):
                     macd_checks[label] = _macd_passes(direction_enum, idx, macd_all[0], macd_all[1], stack.macd)
@@ -22838,6 +23628,12 @@ class TradeInspectDialog(QDialog):
                 adx_ent=tuple(_at(arr, entry_idx) for arr in adx_all) if adx_all else None,
                 macd_sig=tuple(_at(arr, signal_idx) for arr in macd_all) if macd_all is not None else None,
                 macd_ent=tuple(_at(arr, entry_idx) for arr in macd_all) if macd_all is not None else None,
+                stochastic_sig=tuple(_at(arr, signal_idx) for arr in stochastic_all) if stochastic_all else None,
+                stochastic_ent=tuple(_at(arr, entry_idx) for arr in stochastic_all) if stochastic_all else None,
+                ema_sig=tuple(_at(arr, signal_idx) for arr in ema_all) if ema_all else None,
+                ema_ent=tuple(_at(arr, entry_idx) for arr in ema_all) if ema_all else None,
+                ema_checks=ema_checks,
+                stochastic_checks=stochastic_checks,
                 macd_checks=macd_checks, signal_gate=signal_gate,
             )
         )

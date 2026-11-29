@@ -72,6 +72,35 @@ INDICATOR_REGISTRY = {
         ],
         "filter_fn": "_macd_passes",
     },
+    "ema": {
+        "label": "EMA",
+        "description": "Single EMA or two EMAs; price, slope and crossover filters. SMA seed, then exponential smoothing.",
+        "config_key": "ema",
+        "filter_rules": [
+            "Single EMA: BUY close above EMA, an upward price crossover, rising EMA, or price above a rising EMA; SELL is mirrored.",
+            "Two EMAs: BUY fast above slow, fast crossing above slow, close above both, price plus alignment, or both lines rising; SELL is mirrored.",
+            "Crossovers must occur within the last N candles and still be on the required side. N=1 means the signal candle only.",
+            "Slope compares the signal value with N candles earlier. Equal values fail all directional rules.",
+            "Fast period must be smaller than slow in two-EMA mode. Missing/warmup values cannot pass an active filter.",
+            "EMA = price × 2/(period+1) + previous EMA × (1−2/(period+1)); first value is an SMA seed.",
+            "Trade filtering starts off. EMA source is selectable; price comparisons always use candle close.",
+        ],
+        "filter_fn": "ema_passes", "filter_file": "indicators/EMA.py",
+    },
+    "stochastic": {
+        "label": "Stochastic",
+        "description": "Price Stochastic with SMA-smoothed %K and %D (default 14 / 3 / 3).",
+        "config_key": "stochastic",
+        "filter_rules": [
+            "%K vs %D: BUY needs K > D; SELL needs K < D.",
+            "Crossover: BUY needs K to cross above D on the signal candle; SELL is the mirror.",
+            "Zones: BUY needs K strictly below the BUY level; SELL strictly above the SELL level.",
+            "Calculated on completed signal candles. Full windows required; flat ranges are unavailable.",
+            "Trade filtering is optional and off by default. Levels affect only the Zones rule.",
+        ],
+        "filter_fn": "stochastic_passes",
+        "filter_file": "indicators/stochastic.py",
+    },
     "adx": {
         "label": "ADX",
         "description": (
@@ -109,5 +138,5 @@ def format_filter_rules_for_display(ind_id: str) -> str:
     fn = meta.get("filter_fn", "")
     body = "\n".join(f"• {line}" for line in lines)
     if fn:
-        body += f"\n\n(Code: {INDICATOR_FILTER_LOGIC_FILE} → {fn})"
+        body += f"\n\n(Code: {meta.get('filter_file', INDICATOR_FILTER_LOGIC_FILE)} → {fn})"
     return body

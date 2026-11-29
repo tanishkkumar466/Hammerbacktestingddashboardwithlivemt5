@@ -9,6 +9,8 @@ Add new indicators by:
 
 from indicators.config import (
     ADXConfig,
+    StochasticConfig,
+    EMAConfig,
     IndicatorStackConfig,
     MACDConfig,
     RollingVWAPConfig,
@@ -27,6 +29,8 @@ __all__ = [
     "RSIConfig",
     "MACDConfig",
     "ADXConfig",
+    "StochasticConfig",
+    "EMAConfig",
     "apply_indicator_filters",
     "INDICATOR_REGISTRY",
     "list_indicator_ids",

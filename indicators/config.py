@@ -4,6 +4,8 @@ from typing import List
 
 from indicators.adx import DEFAULT_MAX_ADX, DEFAULT_MIN_ADX, DEFAULT_PERIOD as ADX_DEFAULT_PERIOD, DI_OFF
 from indicators.macd import RULE_SIGNAL, SOURCE_TRADINGVIEW
+from indicators.stochastic import StochasticConfig
+from indicators.EMA import EMAConfig
 
 
 class IndicatorCombineMode(Enum):
@@ -76,6 +78,16 @@ class IndicatorStackConfig:
     rsi: RSIConfig = field(default_factory=RSIConfig)
     macd: MACDConfig = field(default_factory=MACDConfig)
     adx: ADXConfig = field(default_factory=ADXConfig)
+    stochastic: StochasticConfig = field(default_factory=StochasticConfig)
+    ema: EMAConfig = field(default_factory=EMAConfig)
+
+    def __setstate__(self, state):
+        # Last-session pickles made before Stochastic lack this factory field.
+        self.__dict__.update(state)
+        if "stochastic" not in state:
+            self.stochastic = StochasticConfig()
+        if "ema" not in state:
+            self.ema = EMAConfig()
 
     def enabled_indicator_ids(self) -> List[str]:
         ids = []
@@ -91,4 +103,8 @@ class IndicatorStackConfig:
             ids.append("macd")
         if self.adx.enabled:
             ids.append("adx")
+        if self.stochastic.enabled:
+            ids.append("stochastic")
+        if self.ema.enabled:
+            ids.append("ema")
         return ids

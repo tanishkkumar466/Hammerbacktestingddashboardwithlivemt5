@@ -26,6 +26,7 @@ import logic
 from broker import BrokerCredentials
 from indicators.config import (
     ADXConfig,
+    StochasticConfig,
     IndicatorCombineMode,
     IndicatorStackConfig,
     RollingVWAPConfig,
@@ -348,6 +349,10 @@ def build_indicator_stack(data: dict) -> IndicatorStackConfig:
     rsi = inds.get("rsi") or {}
     macd = inds.get("macd") or {}
     adx = inds.get("adx") or {}
+    ema = inds.get("ema") or {}
+    from indicators import EMA as ema_mod
+    sto = inds.get("stochastic") or {}
+    from indicators import stochastic as stoch_mod
     added = set(data.get("indicators_added") or [])
     from indicators import adx as adx_mod
     from indicators import macd as macd_mod
@@ -382,6 +387,21 @@ def build_indicator_stack(data: dict) -> IndicatorStackConfig:
                 _f(fields, "indicators_rolling_vwap_apply_filter", rv.get("apply_trade_filter")),
                 True,
             ),
+        ),
+        ema=ema_mod.config_from_values(
+            {key: _f(fields, "indicators_ema_" + key, ema.get("apply_trade_filter" if key == "apply_filter" else key, default))
+             for key, default in ema_mod.UI_DEFAULTS.items()},
+            enabled="ema" in added or _bool(ema.get("enabled"), False),
+        ),
+        stochastic=StochasticConfig(
+            enabled="stochastic" in added or _bool(sto.get("enabled"), False),
+            k_period=stoch_mod.coerce_period(_f(fields, "indicators_stochastic_k_period", sto.get("k_period", 14))),
+            smooth_k=stoch_mod.coerce_period(_f(fields, "indicators_stochastic_smooth_k", sto.get("smooth_k", 3)), 3),
+            d_period=stoch_mod.coerce_period(_f(fields, "indicators_stochastic_d_period", sto.get("d_period", 3)), 3),
+            rule=stoch_mod.coerce_rule(_f(fields, "indicators_stochastic_rule", sto.get("rule"))),
+            buy_below=stoch_mod.coerce_level(_f(fields, "indicators_stochastic_buy_below", sto.get("buy_below", 20)), 20),
+            sell_above=stoch_mod.coerce_level(_f(fields, "indicators_stochastic_sell_above", sto.get("sell_above", 80)), 80),
+            apply_trade_filter=_bool(_f(fields, "indicators_stochastic_apply_filter", sto.get("apply_trade_filter")), False),
         ),
         rsi=RSIConfig(
             enabled="rsi" in added or _bool(rsi.get("enabled"), False),

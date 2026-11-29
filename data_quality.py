@@ -61,7 +61,9 @@ def _fmt_length(delta: timedelta) -> str:
 def _read_file(path: str, report: dict) -> Optional[pl.DataFrame]:
     name = os.path.basename(path)
     try:
-        raw = pl.read_csv(path, infer_schema_length=0)
+        info = data_paths.csv_source_info(path)
+        local_csv = info["tradingview"] or info["utc_offset_hours"] is not None
+        raw = data_paths.read_candles_csv(path, info) if local_csv else pl.read_csv(path, infer_schema_length=0)
     except Exception as exc:
         report["problems"].append(f"{name}: could not be read ({exc})")
         report["unreadable_files"] += 1
@@ -72,9 +74,9 @@ def _read_file(path: str, report: dict) -> Optional[pl.DataFrame]:
         report["unreadable_files"] += 1
         return None
     df = raw.select(
-        pl.col("datetime").str.strip_chars().str.strptime(
+        (pl.col("datetime") if local_csv else pl.col("datetime").str.strip_chars().str.strptime(
             pl.Datetime, format=DATETIME_FORMAT, strict=False,
-        ),
+        )),
         *[pl.col(c).cast(pl.Float64, strict=False) for c in PRICE_COLUMNS],
     )
     bad = pl.any_horizontal(pl.all().is_null()) | ~pl.all_horizontal(
@@ -116,7 +118,7 @@ def _read_file(path: str, report: dict) -> Optional[pl.DataFrame]:
     return df
 
 
-def _classify_gaps(times: List[datetime], step: timedelta, report: dict) -> None:
+def _classify_gaps(times: List[datetime], step: timedelta, report: dict, *, daily_break_max=DAILY_BREAK_MAX) -> None:
     gaps = [(a, b) for a, b in zip(times, times[1:]) if b - a > step]
     if step <= timedelta(minutes=SHORT_GAP_TIMEFRAME_MAX):
         short = [(a, b) for a, b in gaps if b - a <= SHORT_GAP_MAX]
@@ -138,7 +140,7 @@ def _classify_gaps(times: List[datetime], step: timedelta, report: dict) -> None
     by_start: Dict[tuple, List[timedelta]] = defaultdict(list)
     days_by_start: Dict[tuple, set] = defaultdict(set)
     for a, b in weekday_gaps:
-        if b - a <= DAILY_BREAK_MAX:
+        if b - a <= daily_break_max:
             key = (a.hour, a.minute)
             by_start[key].append(b - a)
             days_by_start[key].add(a.date())
@@ -196,6 +198,13 @@ def verify_files(paths: Sequence[str], timeframe_folder: str) -> dict:
         minutes = timeframe_minutes(timeframe_folder)
         if minutes:
             of_day = times.dt.hour().cast(pl.Int32) * 60 + times.dt.minute().cast(pl.Int32)
+            local_exports = not report["unreadable_files"] and bool(paths) and all(data_paths.csv_source_info(path)["tradingview"] for path in paths)
+            if local_exports:
+                # Exchange-session candles can start at 09:15, unlike a broker's
+                # midnight grid. Validate spacing against each day's first bar.
+                origins = pl.DataFrame({"time": times, "minute": of_day}).with_columns(
+                    pl.col("time").dt.date().alias("day"))
+                of_day = origins.select(pl.col("minute") - pl.col("minute").min().over("day")).to_series()
             off = times.filter(((of_day % minutes) != 0) | (times.dt.second() != 0)) if minutes <= 1440 \
                 else times.filter(times.dt.second() != 0)
             if off.len():
@@ -203,7 +212,8 @@ def verify_files(paths: Sequence[str], timeframe_folder: str) -> dict:
                 report["problems"].append(
                     f"{off.len()} timestamp(s) not on the {timeframe_folder} grid, e.g. {_fmt(off[0])}"
                 )
-            _classify_gaps(times.to_list(), timedelta(minutes=minutes), report)
+            _classify_gaps(times.to_list(), timedelta(minutes=minutes), report,
+                           daily_break_max=timedelta(hours=24) if local_exports else DAILY_BREAK_MAX)
     report["ok"] = not report["problems"]
     report["complete"] = report["ok"] and report["candles"] > 0 and report["gaps_unexpected"] == 0
     return report

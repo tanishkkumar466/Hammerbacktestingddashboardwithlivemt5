@@ -73,6 +73,16 @@ jobs:
       - name: Unit tests (updater + paths)
         run: python -m pytest tests/test_updater.py tests/test_logs_layout.py -q --tb=short
 
+      - name: Indicator, CSV and fetch regression checks
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest tests/test_ema.py tests/test_stochastic.py tests/test_data_paths.py tests/test_fetch.py tests/test_fetch_while_live.py -q --tb=short
+
+      - name: Scheduled-fetch UI regression checks
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest tests/test_ui_ux_features.py -k auto_fetch -q --tb=short
+
       - name: Build C++ MT5 API engine (hammer_mt5_engine.exe)
         shell: pwsh
         run: |

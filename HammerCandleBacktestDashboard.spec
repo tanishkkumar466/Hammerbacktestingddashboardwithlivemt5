@@ -114,7 +114,7 @@ hiddenimports = [
     "auth", "auth.client", "auth.device", "auth.gate", "auth.license_config", "auth.tokens",
     "indicators", "indicators.config", "indicators.filter", "indicators.registry",
     "indicators.supertrend", "indicators.vwap", "indicators.rolling_vwap", "indicators.rsi",
-    "indicators.macd", "indicators.adx",
+    "indicators.macd", "indicators.adx", "indicators.stochastic", "indicators.EMA",
     # --- stdlib ---
     "sqlite3", "_sqlite3",
     "ssl", "_ssl", "hashlib", "_hashlib",

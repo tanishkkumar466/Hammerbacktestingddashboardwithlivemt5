@@ -11,6 +11,8 @@ already holds the symbol instead of starting a second one.
 """
 from __future__ import annotations
 
+import csv
+from datetime import datetime
 import json
 import os
 import re
@@ -75,8 +77,99 @@ def find_symbol_folder(parent: str, names: Iterable[str]) -> Optional[str]:
     return matches[0] if matches else None
 
 
+def tradingview_timeframe(filename: str) -> Optional[str]:
+    """TradingView export names: SYMBOL, 5.csv / SYMBOL, 60 (1).csv."""
+    match = re.search(r",\s*(\d+)(?:\s*\(\d+\))?\.csv$", filename, re.IGNORECASE)
+    if not match or int(match[1]) < 1:
+        return None
+    from candle_resample import folder_for_minutes
+    return folder_for_minutes(int(match[1]))
+
+
+def loose_tradingview_files(symbol_dir: str) -> List[str]:
+    try:
+        files = [os.path.join(symbol_dir, name) for name in os.listdir(symbol_dir)
+                 if tradingview_timeframe(name) and os.path.isfile(os.path.join(symbol_dir, name))]
+        # Newer exports win when downloaded copies overlap; unique older bars remain.
+        return sorted(files, key=lambda path: (-os.stat(path).st_mtime_ns, path))
+    except OSError:
+        return []
+
+
+def csv_source_info(path: str) -> dict:
+    """Read only the CSV header and first row; do not scan price histories for inventory."""
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        reader = csv.reader(f)
+        header = next(reader, [])
+        first = next(reader, [])
+    columns = {}
+    for i, label in enumerate(header):
+        key = label.strip().lower()
+        if key in ("time", "datetime", "open", "high", "low", "close", "volume"):
+            columns.setdefault("datetime" if key == "time" else key, i)
+    offset = None
+    if "datetime" in columns and len(first) > columns["datetime"]:
+        try:
+            stamp = datetime.fromisoformat(first[columns["datetime"]].replace("Z", "+00:00"))
+            if stamp.utcoffset() is not None:
+                offset = stamp.utcoffset().total_seconds() / 3600
+        except ValueError:
+            pass
+    return {"columns": columns, "utc_offset_hours": offset, "tradingview": "time" in [h.strip().lower() for h in header]}
+
+
+def read_candles_csv(path: str, info: Optional[dict] = None):
+    """Normalize OHLC(V) and ISO local timestamps; leave row validation to callers.
+
+    Imported lazily so folder discovery does not import Polars or load whole CSVs.
+    Extra TradingView studies (including duplicate headers) are never used as prices.
+    """
+    import polars as pl
+    filepath = path
+    info = csv_source_info(path) if info is None else info
+    columns = info["columns"]
+    required = {"datetime", "open", "high", "low", "close"}
+    if not required.issubset(columns):
+        raise ValueError(f"Missing OHLC/time columns: {sorted(required - columns.keys())}")
+    # Ignore exported study columns, including duplicate EMA / Plot headers.
+    selected = sorted(columns.items(), key=lambda item: item[1])
+    # Price columns must not infer integer dtype from an all-integer prefix.
+    # Volume stays text until coercion so optional N/A volume remains supported.
+    df = pl.read_csv(filepath, columns=[i for _, i in selected],
+                     new_columns=[key for key, _ in selected], try_parse_dates=False,
+                     schema_overrides=[pl.String if key in ("datetime", "volume") else pl.Float64
+                                       for key, _ in selected])
+    df = df.with_columns(pl.col("datetime").cast(pl.String))
+    raw = pl.col("datetime")
+    offset = info["utc_offset_hours"]
+    if offset is not None:
+        zones = df.select(raw.str.extract(r"(Z|[+-]\d{2}:?\d{2})$", 1).alias("zone"))["zone"]
+        normalized_zones = zones.str.replace_all(":", "").str.replace("Z", "+0000")
+        if zones.null_count() or normalized_zones.n_unique() != 1:
+            raise ValueError("Use one consistent ISO timestamp offset within each CSV; mixed or missing offsets cannot be assigned one source clock.")
+        # Polars normalizes aware timestamps to UTC; restore the CSV's local
+        # wall clock so 09:15+05:30 remains 09:15 for Indian-market charts.
+        parsed = raw.str.to_datetime(strict=False, time_zone="UTC").dt.replace_time_zone(None) + pl.duration(minutes=int(round(offset * 60)))
+    else:
+        if info["tradingview"] and df.select(raw.str.contains(r"(?:Z|[+-]\d{2}:?\d{2})$").any()).item():
+            raise ValueError("Mixed or invalid timestamp offsets; use one consistent ISO clock within the CSV.")
+        parsed = pl.coalesce(raw.str.strptime(pl.Datetime, format="%Y-%m-%d %H:%M:%S", strict=False),
+                             raw.str.to_datetime(strict=False))
+    df = df.with_columns(parsed.alias("datetime"),
+                         *[pl.col(key).cast(pl.Float64, strict=False) for key in columns if key != "datetime"])
+    if info["tradingview"] or offset is not None:
+        if df["datetime"].null_count():
+            raise ValueError("Some CSV timestamps could not be parsed; use ISO dates/times consistently.")
+    if "volume" in df.columns:
+        df = df.with_columns(pl.when(pl.col("volume").is_finite() & (pl.col("volume") >= 0))
+                             .then(pl.col("volume")).otherwise(0.0).alias("volume"))
+    return df
+
+
 def has_csv(symbol_dir: str) -> bool:
-    """True when any <tf>/ or <tf>/<YYYY>/ under the symbol folder holds a CSV."""
+    """Native timeframe folders or direct TradingView exports under a symbol."""
+    if loose_tradingview_files(symbol_dir):
+        return True
     for tf in _subdirs(symbol_dir):
         base = os.path.join(symbol_dir, tf)
         try:
@@ -96,10 +189,11 @@ def has_csv(symbol_dir: str) -> bool:
 
 
 def csv_files_for_timeframe(symbol_dir: str, timeframe_folder: str) -> List[str]:
-    """Monthly CSVs under <symbol_dir>/<tf>/<YYYY>/, else loose CSVs in <symbol_dir>/<tf>/."""
+    """Native monthly/timeframe CSVs first; otherwise direct TradingView exports."""
     base = os.path.join(symbol_dir, timeframe_folder)
+    direct = [p for p in loose_tradingview_files(symbol_dir) if tradingview_timeframe(os.path.basename(p)) == timeframe_folder]
     if not os.path.isdir(base):
-        return []
+        return direct
     monthly = []
     for year in _subdirs(base):
         if not year.isdigit():
@@ -116,12 +210,14 @@ def csv_files_for_timeframe(symbol_dir: str, timeframe_folder: str) -> List[str]
     except OSError:
         return []
     return [os.path.join(base, f) for f in loose
-            if f.endswith(".csv") and os.path.isfile(os.path.join(base, f))]
+            if f.endswith(".csv") and os.path.isfile(os.path.join(base, f))] or direct
 
 
 def timeframes_with_data(symbol_dir: str) -> List[str]:
     """Timeframe folders under a symbol folder that contain at least one CSV."""
-    return [tf for tf in _subdirs(symbol_dir) if csv_files_for_timeframe(symbol_dir, tf)]
+    folders = [tf for tf in _subdirs(symbol_dir) if csv_files_for_timeframe(symbol_dir, tf)]
+    folders += [tradingview_timeframe(os.path.basename(p)) for p in loose_tradingview_files(symbol_dir)]
+    return sorted(set(folders))
 
 
 def symbols_with_data(root: str) -> List[dict]:

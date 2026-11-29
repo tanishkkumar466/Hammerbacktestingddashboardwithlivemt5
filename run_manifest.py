@@ -29,7 +29,8 @@ def _fmt(dt: Optional[datetime]) -> Optional[str]:
 
 def _line_time(line: bytes) -> Optional[datetime]:
     try:
-        return datetime.strptime(line.split(b",", 1)[0].strip().decode("utf-8"), "%Y-%m-%d %H:%M:%S")
+        value = line.split(b",", 1)[0].decode("utf-8-sig").strip().strip('"')
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).replace(tzinfo=None)
     except (ValueError, UnicodeDecodeError):
         return None
 
@@ -58,6 +59,9 @@ def file_facts(path: str) -> Dict[str, Any]:
 def symbol_dir_of(csv_path: str) -> str:
     """<symbol>/<tf>/<YYYY>/file.csv or <symbol>/<tf>/file.csv → <symbol> folder."""
     d = os.path.dirname(os.path.abspath(csv_path))
+    if data_paths.tradingview_timeframe(os.path.basename(csv_path)) and not (
+            os.path.basename(d).isdigit() or data_quality.timeframe_minutes(os.path.basename(d))):
+        return d
     if os.path.basename(d).isdigit():
         d = os.path.dirname(d)
     return os.path.dirname(d)
@@ -89,11 +93,15 @@ def _input_entry(rec: dict) -> Dict[str, Any]:
         f["used"] = bool(lo and hi and f["_first"] and f["_last"] and f["_first"] <= hi and f["_last"] >= lo)
     check = data_quality.verify_files(rec["files"], rec["timeframe"])
     symbol_dir = symbol_dir_of(rec["files"][0]) if rec["files"] else ""
+    account = account_facts(symbol_dir) if symbol_dir else {}
+    if rec["files"] and all(data_paths.csv_source_info(path)["tradingview"] for path in rec["files"]):
+        account["source"] = "TradingView CSV"
     return {
         "market": rec["market"],
         "timeframe": rec["timeframe"],
         "symbol_dir": symbol_dir,
-        "account": account_facts(symbol_dir) if symbol_dir else {},
+        "account": account,
+        "source_utc_offset_hours": rec.get("source_utc_offset_hours"),
         "candles_loaded": rec["candles_loaded"],
         "warmup_candles": rec["warmup_candles"],
         "candles_in_range": rec["candles_loaded"] - rec["warmup_candles"],
@@ -173,6 +181,8 @@ def account_label(acc: Dict[str, Any]) -> str:
     if acc.get("server"):
         logins = ", ".join(str(x) for x in acc.get("logins") or []) or "?"
         bits.append(f"server {acc['server']} (login {logins})")
+    elif acc.get("source"):
+        bits.append(acc["source"])
     elif not acc.get("stamped"):
         bits.append("no fetch stamp — server unknown")
     return " · ".join(bits)

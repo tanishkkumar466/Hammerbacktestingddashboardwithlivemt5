@@ -443,17 +443,25 @@ def indicator_values(bcfg, df, sig):
     c = float(close[idx])
     names = [n for n, ind in (("SuperTrend", stack.supertrend), ("VWAP", stack.vwap),
                               ("Rolling VWAP", stack.rolling_vwap), ("RSI", stack.rsi), ("MACD", stack.macd),
-                              ("ADX", stack.adx))
+                              ("ADX", stack.adx), ("Stochastic", stack.stochastic), ("EMA", stack.ema))
              if ind.enabled and ind.apply_trade_filter]
     checks = fl._indicator_checks_at_index(sig.direction, idx, close, st_line, st_dir,
                                            vwap, rvwap, rsi, stack, macd=fl._compute_macd_arrays(df, stack),
-                                           adx=fl._compute_adx_arrays(df, stack))
+                                           adx=fl._compute_adx_arrays(df, stack),
+                                           stochastic=fl._compute_stochastic_arrays(df, stack), ema=fl._compute_ema_arrays(df, stack))
     for name, (ok, reason) in zip(names, checks):
         rows.append((name, ok, f"{name}: {reason or 'passes'}"))
     ok_all, why = fl._combine_checks(stack, checks)
     rows.append(("combined", ok_all, f"combine mode {getattr(stack.combine_mode, 'value', stack.combine_mode)}"
                  + (f" → {why}" if not ok_all else "")))
     vals = [f"close={c:.2f}"]
+    if stack.ema.enabled:
+        first, slow = fl._compute_ema_arrays(df, stack)
+        vals.append(f"EMA={first[idx]:.5f}" + (f", slow={slow[idx]:.5f}" if slow is not None else "")
+                    + f"; {stack.ema.rule}")
+    if stack.stochastic.enabled:
+        k, d = fl._compute_stochastic_arrays(df, stack)
+        vals.append(f"Stochastic K={k[idx]:.2f}, D={d[idx]:.2f}; {stack.stochastic.rule}")
     if stack.rsi.enabled:
         vals.append(f"RSI{stack.rsi.period}={rsi[idx]:.2f} (BUY needs > {stack.rsi.buy_above:g}, "
                     f"SELL needs < {stack.rsi.sell_below:g})")
@@ -673,9 +681,11 @@ def signal_table(bt, bcfg, tf, candles, rec, verdicts, rows, since=None):
         ts_map = fl._build_timestamp_index(ts_arr)
         macd_arrays = fl._compute_macd_arrays(rec.df, stack)
         adx_arrays = fl._compute_adx_arrays(rec.df, stack)
+        stochastic_arrays = fl._compute_stochastic_arrays(rec.df, stack)
+        ema_arrays = fl._compute_ema_arrays(rec.df, stack)
     names = [n for n, ind in (("SuperTrend", stack.supertrend), ("VWAP", stack.vwap),
                               ("Rolling VWAP", stack.rolling_vwap), ("RSI", stack.rsi), ("MACD", stack.macd),
-                              ("ADX", stack.adx))
+                              ("ADX", stack.adx), ("Stochastic", stack.stochastic), ("EMA", stack.ema))
              if ind.enabled and ind.apply_trade_filter]
     idx = {c.timestamp: i for i, c in enumerate(candles)}
     W = bt.ExitModel.WORST_CASE
@@ -693,7 +703,7 @@ def signal_table(bt, bcfg, tf, candles, rec, verdicts, rows, since=None):
         else:
             j = fl._index_for_timestamp(ts_arr, k[0], ts_map)
             checks = fl._indicator_checks_at_index(s0.direction, j, close, st_line, st_dir,
-                                                   vwap, rvwap, rsi, stack, macd=macd_arrays, adx=adx_arrays)
+                                                   vwap, rvwap, rsi, stack, macd=macd_arrays, adx=adx_arrays, stochastic=stochastic_arrays, ema=ema_arrays)
             ok_all, _ = fl._combine_checks(stack, checks)
             bits = [f"close {close[j]:.2f}"]
             for name, (ok, _r) in zip(names, checks):
@@ -703,6 +713,13 @@ def signal_table(bt, bcfg, tf, candles, rec, verdicts, rows, since=None):
                 elif name == "Rolling VWAP":
                     bits.append(f"RVWAP{stack.rolling_vwap.period} {rvwap[j]:.3f} "
                                 f"{'close above' if is_buy else 'close below'} {'ok' if ok else 'FAIL'}")
+                elif name == "EMA":
+                    first, slow = ema_arrays
+                    bits.append(f"EMA={first[j]:.5f}" + (f" slow={slow[j]:.5f}" if slow is not None else "")
+                                + f" {stack.ema.rule} {'ok' if ok else 'FAIL'}")
+                elif name == "Stochastic":
+                    sk, sd = stochastic_arrays
+                    bits.append(f"Stochastic K={sk[j]:.2f} D={sd[j]:.2f} {stack.stochastic.rule} {'ok' if ok else 'FAIL'}")
                 elif name == "VWAP":
                     bits.append(f"VWAP {vwap[j]:.2f} {'ok' if ok else 'FAIL'}")
                 else:

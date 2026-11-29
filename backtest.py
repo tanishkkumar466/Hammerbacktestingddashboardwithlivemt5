@@ -563,6 +563,29 @@ def parse_date_range_bound(text: Optional[str], *, is_end: bool) -> Optional[dat
     return day
 
 
+def apply_csv_source_clock(config):
+    offsets = set()
+    native = False
+    for tf in config.timeframes_to_test:
+        for path in find_csv_files(config.data_root, config.symbol, tf, preferred=market_preferred_for_config(config)):
+            info = data_paths.csv_source_info(path)
+            if info["utc_offset_hours"] is not None:
+                offsets.add(info["utc_offset_hours"])
+            else:
+                native = True
+    if len(offsets) > 1 or (offsets and native):
+        raise ValueError("CSV timezones differ within this dataset; use one consistent timestamp clock per symbol.")
+    # Batch jobs copy the current config. Do not carry an automatically detected
+    # NIFTY/IST clock into a separate broker dataset (or lose a manual broker offset).
+    current = getattr(config, "broker_utc_offset_hours", None)
+    previous = getattr(config, "_csv_clock_detection", None)
+    original = previous[0] if previous and current == previous[1] else current
+    detected = offsets.pop() if offsets else original
+    config.broker_utc_offset_hours = detected
+    config._csv_clock_detection = (original, detected)
+    return config
+
+
 def load_candles_df(
     data_root: str,
     symbol: str,
@@ -596,33 +619,16 @@ def load_candles_df(
 
     frames = []
     for filepath in files:
+        info = {}
         try:
-            df = pl.read_csv(
-                filepath,
-                try_parse_dates=False,
-                schema_overrides={"open": pl.Float64, "high": pl.Float64,
-                                   "low": pl.Float64, "close": pl.Float64},
-            )
+            info = data_paths.csv_source_info(filepath)
+            df = data_paths.read_candles_csv(filepath, info)
+            frames.append(df)
         except Exception as e:
+            if info.get("tradingview") or info.get("utc_offset_hours") is not None or data_paths.tradingview_timeframe(os.path.basename(filepath)):
+                raise ValueError(f"Could not read local CSV {filepath}: {e}") from e
             print(f"    [WARN] Could not read {filepath}: {e}")
             continue
-        if "datetime" not in df.columns:
-            print(f"    [WARN] No datetime column in {filepath} — skipped")
-            continue
-        # parse datetime column explicitly (format matches fetcher.py's
-        # "%Y-%m-%d %H:%M:%S" output); fall back to flexible parse if needed
-        parsed = pl.col("datetime").str.strptime(
-            pl.Datetime, format="%Y-%m-%d %H:%M:%S", strict=False,
-        )
-        df = df.with_columns(parsed.alias("datetime"))
-        if df.filter(pl.col("datetime").is_not_null()).height == 0:
-            try:
-                df = df.with_columns(
-                    pl.col("datetime").str.to_datetime(strict=False).alias("datetime")
-                )
-            except Exception:
-                pass
-        frames.append(df)
 
     if not frames:
         return pl.DataFrame(schema={
@@ -631,6 +637,10 @@ def load_candles_df(
         })
 
     combined = pl.concat(frames, how="diagonal_relaxed")
+    if "volume" in combined.columns:
+        # A newer export may contain Volume while an older disjoint export does not.
+        # Zero retains the existing indicator convention: missing volume uses weight 1.
+        combined = combined.with_columns(pl.col("volume").fill_null(0.0))
 
     valid_ohlc = (
         pl.col("datetime").is_not_null()
@@ -675,6 +685,13 @@ def warmup_bars_for(config: "BacktestConfig") -> int:
             n = max(n, WARMUP_MIN_BARS + int(stack.rolling_vwap.period))
         if stack.macd.enabled:
             n = max(n, 40 * (int(stack.macd.slow_period) + int(stack.macd.signal_period)))
+        if stack.ema.enabled:
+            from indicators.EMA import warmup_bars
+            n = max(n, warmup_bars(stack.ema))
+        if stack.stochastic.enabled:
+            from indicators.stochastic import coerce_period
+            s = stack.stochastic
+            n = max(n, coerce_period(s.k_period) + coerce_period(s.smooth_k, 3) + coerce_period(s.d_period, 3) - 3)
         if stack.adx.enabled:
             n = max(n, 2 * 60 * int(stack.adx.period))
     except (AttributeError, TypeError, ValueError):
@@ -685,6 +702,7 @@ def warmup_bars_for(config: "BacktestConfig") -> int:
 def load_candles_with_warmup(config: "BacktestConfig", timeframe_folder: str) -> Tuple[pl.DataFrame, int]:
     """Run candles plus warmup_bars_for(config) bars before start_date.
     Returns (df, index of the first bar at/after start_date)."""
+    apply_csv_source_clock(config)
     df = load_candles_df(
         config.data_root, config.symbol, timeframe_folder, None, config.end_date,
         preferred=market_preferred_for_config(config),
@@ -718,6 +736,7 @@ def _record_load(config: "BacktestConfig", timeframe_folder: str, df: pl.DataFra
     times = df["datetime"] if df.height else None
     log.append({
         "market": pref,
+        "source_utc_offset_hours": getattr(config, "broker_utc_offset_hours", None),
         "timeframe": timeframe_folder,
         "files": find_csv_files(root, sym, timeframe_folder, preferred=pref),
         "candles_loaded": df.height,
@@ -2545,7 +2564,7 @@ def run_backtest_and_export(
     if getattr(config, "ist_time_filter_enabled", False):
         print(
             f"IST time filter: {config.ist_time_start}–{config.ist_time_end} IST "
-            f"(IC Markets → IST auto GMT+2/GMT+3 by bar date)"
+            f"(CSV/source offset when supplied; otherwise IC Markets GMT+2/GMT+3 by bar date)"
         )
     print("=" * 70)
 
@@ -2579,10 +2598,11 @@ def run_backtest_and_export(
         finally:
             _LOAD_LOG.reset(token)
         all_ignored.extend(ignored)
+        config.broker_utc_offset_hours = sub.broker_utc_offset_hours
         part = ledger_to_polars(
             ledger,
-            session_clock=getattr(config, "session_clock", "broker"),
-            broker_utc_offset_hours=getattr(config, "broker_utc_offset_hours", None),
+            session_clock=getattr(sub, "session_clock", "broker"),
+            broker_utc_offset_hours=getattr(sub, "broker_utc_offset_hours", None),
         )
         if part.height == 0:
             print(f"[WARN] No trades for market={label}.")

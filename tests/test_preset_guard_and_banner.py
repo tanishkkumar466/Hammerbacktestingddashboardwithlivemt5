@@ -97,7 +97,15 @@ def test_hidden_fields_and_data_folder_are_not_differences(window):
 def test_run_starts_without_asking_and_records_the_differences(window, monkeypatch):
     import dashboard
 
-    w, _ = window
+    w, tmp = window
+    # This UI-start test must not depend on a developer's local gold downloads.
+    w.data_account_combo.setCurrentIndex(w.data_account_combo.findData(""))
+    root = tmp / "test-data"
+    for tf in w._selected_timeframe_folders():
+        folder = root / "XAUUSD" / tf
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "bars.csv").write_text("datetime,open,high,low,close\n2026-01-01 00:00:00,100,104,98,102\n")
+    w.field_widgets["data_root"].setText(str(root))
     w.field_widgets["starting_capital"].setText("10000")
     assert w._write_preset_file("guard_e.json", "guard e")
     _select(w, "guard_e.json")

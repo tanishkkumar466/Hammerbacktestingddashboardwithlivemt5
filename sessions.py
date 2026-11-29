@@ -56,8 +56,8 @@ SESSION_WINDOWS: List[Tuple[str, str, str]] = [
 ]
 
 DATA_SOURCE_NOTE = (
-    "Session = entry bar Asian 00–07 · London 08–15 · US 16–23 on broker clock. "
-    "Indian-time filter converts IC Markets → IST automatically (GMT+2/GMT+3 by date)."
+    "Session = entry bar Asian 00–07 · London 08–15 · US 16–23 on the source/broker clock. "
+    "IST filtering uses the CSV/source UTC offset when supplied; otherwise IC Markets GMT+2/GMT+3 by date."
 )
 
 
@@ -258,7 +258,12 @@ def describe_sessions(
     clock_label = IST_TIME_LABEL if (clock or "").lower() == CLOCK_IST else BROKER_TIME_LABEL
     parts = [f"{name} ({start}–{end})" for name, start, end in SESSION_WINDOWS]
     extra = ""
-    if (clock or "").lower() == CLOCK_IST:
+    if broker_utc_offset_hours is not None:
+        if (clock or "").lower() != CLOCK_IST:
+            clock_label = f"source clock (UTC{float(broker_utc_offset_hours):+g})"
+        else:
+            extra = f" [source UTC{float(broker_utc_offset_hours):+g} → IST]"
+    elif (clock or "").lower() == CLOCK_IST:
         extra = " [IC Markets → IST auto GMT+2/GMT+3]"
     return f"Sessions (entry bar, {clock_label}{extra}): " + " · ".join(parts)
 
@@ -308,13 +313,13 @@ def apply_session_and_time_filters(
                 continue
 
         if filter_ist:
-            # Always auto IC Markets offset for IST window (None)
+            # Honor explicit CSV source offsets; None keeps auto IC Markets behavior.
             if not in_time_window(
                 ts, ist_time_start, ist_time_end,
                 clock=CLOCK_IST,
-                broker_utc_offset_hours=None,
+                broker_utc_offset_hours=broker_utc_offset_hours,
             ):
-                ist_local = broker_to_ist(ts, None)
+                ist_local = broker_to_ist(ts, broker_utc_offset_hours)
                 hm = ist_local.strftime("%H:%M") if ist_local else "?"
                 sig.ignored = True
                 sig.ignore_reason = (

@@ -27,6 +27,8 @@ from indicators.rolling_vwap import coerce_rolling_period, compute_rolling_vwap
 from indicators.rsi import coerce_rsi_level, coerce_rsi_period, compute_rsi
 from indicators.supertrend import compute_supertrend
 from indicators.vwap import compute_vwap
+from indicators.stochastic import compute_stochastic, stochastic_passes
+from indicators import EMA as ema_ind
 
 
 def _ts_lookup_keys(ts) -> List[object]:
@@ -109,6 +111,20 @@ def _compute_indicator_arrays(
     else:
         rsi = np.full(n, np.nan)
     return high, low, close, vol, timestamps, st_line, st_dir, vwap, rolling_vwap, rsi
+
+
+def _compute_ema_arrays(df, stack):
+    if not stack.ema.enabled:
+        return None
+    return ema_ind.compute_ema_arrays(df, stack.ema)
+
+
+def _compute_stochastic_arrays(df, stack):
+    cfg = stack.stochastic
+    if not cfg.enabled:
+        return None
+    return compute_stochastic(df["high"].to_numpy(), df["low"].to_numpy(),
+                              df["close"].to_numpy(), cfg.k_period, cfg.smooth_k, cfg.d_period)
 
 
 MacdArrays = Tuple[np.ndarray, np.ndarray]
@@ -372,6 +388,8 @@ def _indicator_checks_at_index(
     stack: IndicatorStackConfig,
     macd: Optional[MacdArrays] = None,
     adx: Optional[AdxArrays] = None,
+    stochastic=None,
+    ema=None,
 ) -> List[Tuple[bool, str]]:
     checks: List[Tuple[bool, str]] = []
     if idx < 0 or idx >= len(close):
@@ -417,6 +435,14 @@ def _indicator_checks_at_index(
                 direction, float(adx[0][idx]), float(adx[1][idx]), float(adx[2][idx]), adx_cfg,
             ))
 
+    cfg = stack.stochastic
+    if cfg.enabled and cfg.apply_trade_filter:
+        checks.append(stochastic_passes(direction, idx, *stochastic, cfg) if stochastic is not None else
+                      (False, "Stochastic filter: values were not computed."))
+    cfg = stack.ema
+    if cfg.enabled and cfg.apply_trade_filter:
+        checks.append(ema_ind.ema_passes(direction, idx, close, *ema, cfg) if ema is not None else
+                      (False, "EMA filter: values were not computed."))
     return checks
 
 
@@ -450,6 +476,7 @@ def verify_signal_passes_indicators_at_bar(
     checks = _indicator_checks_at_index(
         direction, bar_index, close, st_line, st_dir, vwap, rolling_vwap, rsi, stack,
         macd=_compute_macd_arrays(df, stack), adx=_compute_adx_arrays(df, stack),
+        stochastic=_compute_stochastic_arrays(df, stack), ema=_compute_ema_arrays(df, stack),
     )
     ok, reason = _combine_checks(stack, checks)
     return ok, reason
@@ -491,6 +518,8 @@ def apply_indicator_filters(
     ts_index = _build_timestamp_index(timestamps)
     macd = _compute_macd_arrays(df, stack)
     adx = _compute_adx_arrays(df, stack)
+    stochastic = _compute_stochastic_arrays(df, stack)
+    ema = _compute_ema_arrays(df, stack)
 
     out: List[logic.TradeSignal] = []
     for sig in signals:
@@ -509,7 +538,7 @@ def apply_indicator_filters(
 
         checks = _indicator_checks_at_index(
             sig.direction, idx, close, st_line, st_dir, vwap, rolling_vwap, rsi, stack,
-            macd=macd, adx=adx,
+            macd=macd, adx=adx, stochastic=stochastic, ema=ema,
         )
         if not checks:
             out.append(sig)

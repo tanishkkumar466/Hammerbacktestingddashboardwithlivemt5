@@ -25,11 +25,16 @@ def _hourly_rows(day: str, hours: int) -> str:
     return "".join(f"{day} {h:02d}:00:00,100,101,99,100.5,10\n" for h in range(hours))
 
 
-def test_symbol_key_strips_broker_suffixes():
-    for name in ("XAUUSD", "XAUUSD.r", "XAUUSDm", "xauusd#", "XAU/USD", "XAUUSD.pro", "XAUUSD_i"):
+def test_symbol_key_strips_only_recognized_broker_suffixes():
+    for name in ("XAUUSD", "XAUUSD.r", "XAUUSDm", "xauusd#", "XAU/USD", "XAUUSD.pro"):
         assert data_paths.symbol_key(name) == "XAUUSD", name
     assert data_paths.symbol_key("EURUSD.r") == "EURUSD"
     assert data_paths.symbol_key("GCZ5") == "GCZ5"
+    # Unrecognized identifiers stay separate: imported instruments must not be
+    # silently merged into another symbol's price history.
+    assert data_paths.symbol_key("XAUUSD_i") == "XAUUSD_I"
+    assert data_paths.symbol_key("NIFTY_I") == "NIFTY_I"
+    assert data_paths.symbol_key("WTI_CASH") == "WTI_CASH"
 
 
 def test_backtest_for_xauusd_finds_the_broker_folder_xauusd_r(tmp_path: Path):

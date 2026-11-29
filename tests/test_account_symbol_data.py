@@ -199,7 +199,7 @@ def test_custom_folder_lists_legacy_symbols_not_account_folders(dash):
     assert not any(t.startswith(("alpha", "beta")) for t in texts)
 
 
-def test_fetch_dialog_locks_the_account_folder_and_never_warns(dash):
+def test_fetch_dialog_locks_account_folder_and_warns_about_invalid_data(dash):
     import dashboard
 
     w, data, popups, alpha, _beta = dash
@@ -215,7 +215,7 @@ def test_fetch_dialog_locks_the_account_folder_and_never_warns(dash):
         "source": {"server": "Alpha-Live", "login": 1},
         "results": [("XAUUSD", "15min", {"verify": {"ok": False, "candles": 5, "first": "a", "last": "b"}})],
     })
-    assert [p[0] for p in popups] == ["information"]
-    assert popups[0][1] == "Fetch complete"
-    assert "15min: 5 candles a → b · needs Full re-fetch" in popups[0][2]
+    assert [p[0] for p in popups] == ["warning"]
+    assert popups[0][1] == "Fetch incomplete / needs review"
+    assert "15min: 5 candles a → b · invalid files — needs repair / re-fetch" in popups[0][2]
     dlg.deleteLater()

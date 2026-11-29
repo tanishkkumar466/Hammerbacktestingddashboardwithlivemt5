@@ -79,7 +79,7 @@ def test_compute_metrics_by_session_order():
     assert wc["group"].to_list() == sessions.SESSION_ORDER
 
 
-def test_backtest_session_filter_skips_disabled_session():
+def test_backtest_session_filter_skips_disabled_session(tmp_path):
     from backtest import BacktestConfig, simulate_timeframe_outcomes, PositionSizingMode
     import hammer_context_logic as hc
 
@@ -93,11 +93,18 @@ def test_backtest_session_filter_skips_disabled_session():
         lookback_candles=2,
         timeframe_settings=tfset,
     )
+    folder = tmp_path / "XAUUSD" / "1hour"
+    folder.mkdir(parents=True)
+    pl.DataFrame({
+        "datetime": [datetime(2026, 1, 1, h) for h in range(4)],
+        "open": [102., 101., 100., 100.5], "high": [104., 103., 102., 103.],
+        "low": [100., 99., 97., 99.], "close": [101., 100., 100.5, 102.],
+    }).write_csv(folder / "bars.csv", datetime_format="%Y-%m-%d %H:%M:%S")
     cfg = BacktestConfig(
         strategy_config=strat,
         pattern_type="hammer_with_candles",
         symbol="XAUUSD",
-        data_root="data",
+        data_root=str(tmp_path),
         start_date=datetime(2026, 1, 1),
         timeframes_to_test=["1hour"],
         sessions_enabled=[sessions.SESSION_LONDON],
