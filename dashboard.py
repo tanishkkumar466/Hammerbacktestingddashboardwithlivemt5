@@ -7552,6 +7552,7 @@ class BacktestDashboard(QMainWindow):
         # Flatten clock only needed once Live is in play; delay first ticks
         QTimer.singleShot(2500, self._flatten_timer.start)
         self._auto_fetch_scheduler = AutoFetchScheduler(self)
+        self._apply_access_policy()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -7657,6 +7658,10 @@ class BacktestDashboard(QMainWindow):
             dock.setGeometry(x, y, w, h)
 
     def _restore_saved_layout(self):
+        from auth.access import live_allowed
+        if not live_allowed():
+            self._apply_access_policy()
+            return
         """Reapply saved geometry/docks only when compatible — bad dockState can crash Qt."""
         try:
             if sys.platform == "darwin":
@@ -7932,6 +7937,96 @@ class BacktestDashboard(QMainWindow):
     # needs (not an arbitrary % of the window), so nothing opens either
     # mostly-empty or needing immediate scrolling.
     # ------------------------------------------------------------------
+    def _check_live_access(self):
+        from auth.access import live_allowed
+        if live_allowed():
+            return True
+        QMessageBox.information(self, "Backtest-only account", "Live trading is disabled for this user. You can backtest, save presets and export them to share.")
+        return False
+
+    def _apply_access_policy(self):
+        from auth.access import live_allowed, session_token
+        allowed = live_allowed()
+        # Synchronize worker authorization even when the role changed mid-session.
+        for handle in list(getattr(self, "_account_handles", {}).values()) + list(getattr(self, "_api_handles", {}).values()):
+            if handle.is_alive():
+                try:
+                    handle.send("set_license", license_token=session_token())
+                except Exception:
+                    pass
+        if allowed:
+            if getattr(self,"_access_was_restricted",False):
+                for dock in [self.live_dock,self.api_dock]+list(self._live_account_docks.values()):
+                    self.addDockWidget(Qt.RightDockWidgetArea,dock)
+                    self.tabifyDockWidget(self.results_dock,dock)
+                    dock.toggleViewAction().setVisible(True)
+                    dock.toggleViewAction().setEnabled(True)
+                    dock.show()
+                self._live_menu.menuAction().setVisible(True)
+                self._live_history_menu.menuAction().setVisible(True)
+                for action in self._live_history_menu.actions():
+                    action.setEnabled(True)
+                self._ensure_live_account_docks()
+            self._access_was_restricted=False
+            return
+        was_restricted=getattr(self,"_access_was_restricted",False)
+        self._access_was_restricted=True
+        for dialog in self.findChildren(QDialog):
+            if type(dialog).__name__.startswith(("Live", "Api")):
+                dialog.reject()
+        for worker in getattr(self, "_live_workers", {}).values():
+            engine = worker.get("engine")
+            if engine is not None:
+                engine.request_stop()
+        docks = [getattr(self,"live_dock",None), getattr(self,"api_dock",None)]
+        docks += list(getattr(self,"_live_account_docks",{}).values())
+        for dock in docks:
+            if dock is None:
+                continue
+            if not dock.property("accessGuardInstalled"):
+                dock.setProperty("accessGuardInstalled", True)
+                dock.visibilityChanged.connect(lambda visible, d=dock: self._guard_live_dock(d, visible))
+            dock.hide()
+            self.removeDockWidget(dock)
+            dock.toggleViewAction().setVisible(False)
+            dock.toggleViewAction().setEnabled(False)
+        menu = getattr(self,"_live_menu",None)
+        if menu is not None:
+            menu.menuAction().setVisible(False)
+        history = getattr(self,"_live_history_menu",None)
+        if history is not None:
+            history.menuAction().setVisible(False)
+            for action in history.actions():
+                action.setEnabled(False)
+        if not was_restricted:
+            self.results_dock.show()
+            self.results_dock.raise_()
+
+    def _guard_live_dock(self, dock, visible):
+        from auth.access import live_allowed
+        if visible and not live_allowed():
+            dock.hide()
+            self.removeDockWidget(dock)
+
+    def _export_share_preset(self):
+        path, _ = QFileDialog.getSaveFileName(self,"Export strategy preset", "strategy.json", "JSON preset (*.json)")
+        if not path:
+            return
+        try:
+            with open(path,"w",encoding="utf-8") as fh:
+                json.dump(self._collect_preset_snapshot(),fh,indent=2,ensure_ascii=False)
+            self._set_app_status("Strategy preset exported for sharing.")
+        except Exception as exc:
+            QMessageBox.warning(self,"Export preset",str(exc))
+
+    def _open_support(self):
+        from auth.support_ui import SupportDialog
+        dialog = SupportDialog(self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
     def _build_ui(self):
         if sys.platform == "darwin":
             # Tab/stack inside the main window OK; floating separate windows crashes on macOS 15.
@@ -8036,12 +8131,33 @@ class BacktestDashboard(QMainWindow):
     def _apply_default_dock_sizes(self):
         try:
             # Preview column ~400px; right stack (Live / Results / Params tabs) gets the rest.
-            self.resizeDocks([self.preview_dock, self.live_dock], [400, 960], Qt.Horizontal)
+            from auth.access import live_allowed
+            right = self.live_dock if live_allowed() else self.results_dock
+            if self.dockWidgetArea(right) != Qt.NoDockWidgetArea:
+                self.resizeDocks([self.preview_dock, right], [400, 960], Qt.Horizontal)
         except Exception:
             pass
 
     def _place_docks_default_layout(self):
-        """Re-attach panels: Preview left | Live right; Results & Params tabbed with Live."""
+        """Re-attach the panels permitted for the current signed role."""
+        from auth.access import live_allowed
+        if not live_allowed():
+            if getattr(self, "_dock_layout_busy", False):
+                return
+            self._dock_layout_busy = True
+            try:
+                self._apply_access_policy()
+                self.addDockWidget(Qt.LeftDockWidgetArea,self.preview_dock)
+                self.addDockWidget(Qt.RightDockWidgetArea,self.results_dock)
+                self.splitDockWidget(self.preview_dock,self.results_dock,Qt.Horizontal)
+                self.tabifyDockWidget(self.results_dock,self.params_dock)
+                for dock in (self.preview_dock,self.results_dock,self.params_dock):
+                    dock.show()
+                self.results_dock.raise_()
+                self._apply_default_dock_sizes()
+            finally:
+                self._dock_layout_busy = False
+            return
         if getattr(self, "_dock_layout_busy", False):
             return
         if sys.platform == "darwin" and not self.isVisible():
@@ -8139,6 +8255,9 @@ class BacktestDashboard(QMainWindow):
             pass
 
     def _all_main_docks(self) -> list:
+        from auth.access import live_allowed
+        if not live_allowed():
+            return [self.params_dock,self.preview_dock,self.results_dock]
         docks = [self.params_dock, self.preview_dock, self.results_dock, self.live_dock]
         if hasattr(self, "api_dock") and self.api_dock is not None:
             docks.append(self.api_dock)
@@ -8230,6 +8349,9 @@ class BacktestDashboard(QMainWindow):
             self._live_desk.active_account_id = acc_id
 
     def _ensure_live_account_docks(self) -> None:
+        from auth.access import live_allowed
+        if not live_allowed():
+            return
         desk = self._live_desk
         desk.ensure_defaults()
         if not getattr(self, "live_dock", None):
@@ -8289,7 +8411,7 @@ class BacktestDashboard(QMainWindow):
     def _build_live_menu(self):
         """Advanced live toggles — kept off the main Live tab for client simplicity."""
         menu_bar = self.menuBar()
-        live_menu = menu_bar.addMenu("Live")
+        live_menu = self._live_menu = menu_bar.addMenu("Live")
         mgr = QAction("Manager…", self)
         mgr.setToolTip("Toggle Live manager (Ctrl+M). Does not block Live or Backtest.")
         mgr.setShortcut(QKeySequence("Ctrl+M"))
@@ -8386,7 +8508,7 @@ class BacktestDashboard(QMainWindow):
     def _build_history_menu(self):
         """Top-level History menu — every Live trade with its entry / SL / TP breakdown."""
         menu_bar = self.menuBar()
-        history_menu = menu_bar.addMenu("History")
+        history_menu = self._live_history_menu = menu_bar.addMenu("History")
         open_hist = QAction("Live trade history…", self)
         open_hist.setShortcut(QKeySequence("Ctrl+Shift+H"))
         open_hist.setShortcutContext(Qt.ApplicationShortcut)
@@ -8406,6 +8528,8 @@ class BacktestDashboard(QMainWindow):
         history_menu.addAction(open_logs)
 
     def _open_live_history(self):
+        if not self._check_live_access():
+            return
         dlg = getattr(self, "_live_history_dialog", None)
         if dlg is None or not _qt_widget_valid(dlg):
             dlg = LiveHistoryDialog(
@@ -8424,6 +8548,8 @@ class BacktestDashboard(QMainWindow):
         dlg.activateWindow()
 
     def _export_live_history_from_menu(self):
+        if not self._check_live_access():
+            return
         self._open_live_history()
         self._live_history_dialog.export_to_excel()
 
@@ -8535,6 +8661,10 @@ class BacktestDashboard(QMainWindow):
         self._refresh_live_config_summary()
 
     def _reset_dock_layout(self):
+        from auth.access import live_allowed
+        if not live_allowed():
+            self._place_docks_default_layout()
+            return
         self._place_docks_default_layout()
         if sys.platform != "darwin" and getattr(self, "_default_dock_state", None) is not None:
             try:
@@ -8596,6 +8726,9 @@ class BacktestDashboard(QMainWindow):
         export_action.triggered.connect(self._export_run_history_to_excel)
         run_menu.addAction(export_action)
 
+        share_preset = QAction("Export strategy preset to share…", self)
+        share_preset.triggered.connect(self._export_share_preset)
+        run_menu.addAction(share_preset)
         save_preset_action = QAction("Save Preset", self)
         save_preset_action.setShortcut(QKeySequence("Ctrl+S"))
         save_preset_action.setShortcutContext(Qt.WindowShortcut)
@@ -8654,6 +8787,9 @@ class BacktestDashboard(QMainWindow):
         about_action.triggered.connect(self._show_about_dialog)
         help_menu.addAction(about_action)
 
+        support_action = QAction("Support / report a problem…", self)
+        support_action.triggered.connect(self._open_support)
+        help_menu.addAction(support_action)
         guide_action = QAction("Parameter Guide (what each tab does)", self)
         guide_action.triggered.connect(self._show_parameters_guide)
         help_menu.addAction(guide_action)
@@ -8662,7 +8798,7 @@ class BacktestDashboard(QMainWindow):
         if license_watch is not None:
             help_menu.addSeparator()
             logout_action = QAction("Log out…", self)
-            logout_action.setToolTip("End this login and show the login screen. Live trading keeps running.")
+            logout_action.setToolTip("End this login and stop strategy engines; existing positions are not automatically closed.")
             logout_action.triggered.connect(lambda: license_watch.logout(self))
             help_menu.addAction(logout_action)
 
@@ -12467,6 +12603,8 @@ class BacktestDashboard(QMainWindow):
         )
 
     def _on_start_api_fleet(self) -> None:
+        if not self._check_live_access():
+            return None
         """C++ isolated terminals (staggered) + parallel strategy workers with saved presets."""
         if not self._api_binding_store.enabled_bindings():
             QMessageBox.information(
@@ -12595,6 +12733,8 @@ class BacktestDashboard(QMainWindow):
         return status
 
     def _on_connect_api_account(self) -> None:
+        if not self._check_live_access():
+            return None
         scheduler = getattr(self, "_auto_fetch_scheduler", None)
         if scheduler is not None and scheduler.busy:
             QMessageBox.warning(self, "Data update running", "Wait for the automatic data update before connecting an account.")
@@ -13541,6 +13681,8 @@ class BacktestDashboard(QMainWindow):
         self._live_log(f"Strategy pushed to {applied} live slot(s) (preset per slot when set).")
 
     def _open_live_settings(self):
+        if not self._check_live_access():
+            return
         host = getattr(self, "_live_settings_host", None)
         if host is not None:
             for w in self._live_settings_field_widgets():
@@ -13558,6 +13700,8 @@ class BacktestDashboard(QMainWindow):
         dlg.exec()
 
     def _open_live_notifications(self):
+        if not self._check_live_access():
+            return
         dlg = LiveNotificationsDialog(self)
         dlg.exec()
 
@@ -14784,6 +14928,8 @@ class BacktestDashboard(QMainWindow):
                 getattr(self, "_live_stopping_slots", set()).discard(sid)
 
     def _on_live_connect_account(self, account_id: str):
+        if not self._check_live_access():
+            return None
         scheduler = getattr(self, "_auto_fetch_scheduler", None)
         if scheduler is not None and scheduler.busy:
             QMessageBox.warning(self, "Data update running", "Wait for the automatic data update before connecting an account.")
@@ -15542,6 +15688,8 @@ class BacktestDashboard(QMainWindow):
         self._delete_live_slot_by_id(slot.id, confirm=False)
 
     def _toggle_live_manager(self) -> None:
+        if not self._check_live_access():
+            return
         """Ctrl+M — show/hide Manager without blocking Live or Backtest."""
         dlg = getattr(self, "_live_manager_dlg", None)
         if dlg is not None and _qt_widget_valid(dlg):
@@ -15557,6 +15705,8 @@ class BacktestDashboard(QMainWindow):
         dlg.show()
 
     def _open_live_manager(self) -> None:
+        if not self._check_live_access():
+            return
         """Ensure Manager is visible (does not toggle closed)."""
         dlg = getattr(self, "_live_manager_dlg", None)
         if dlg is not None and _qt_widget_valid(dlg) and dlg.isVisible():
@@ -15907,6 +16057,8 @@ class BacktestDashboard(QMainWindow):
             )
 
     def _on_live_start(self, *, confirm: bool = True) -> bool:
+        if not self._check_live_access():
+            return False
         slot = self._sync_selected_slot_from_widgets()
         if slot is None:
             return False

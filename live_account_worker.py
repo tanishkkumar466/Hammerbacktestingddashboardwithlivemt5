@@ -104,6 +104,13 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
         log("Disconnected from MT5.")
 
     def _on_start_slot(msg: Dict[str, Any]) -> None:
+        from auth.access import set_session_token, require_live
+        set_session_token(msg.get("license_token"))
+        try:
+            require_live()
+        except PermissionError as exc:
+            emit("error", message=str(exc))
+            return
         slot_id = str(msg.get("slot_id") or "")
         if not slot_id:
             emit("error", message="start_slot missing slot_id")
@@ -279,6 +286,11 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
                 _on_connect(msg)
             elif cmd == "disconnect":
                 _on_disconnect()
+            elif cmd == "set_license":
+                from auth.access import set_session_token, live_allowed
+                set_session_token(msg.get("license_token", ""))
+                if not live_allowed():
+                    _stop_all_slots()
             elif cmd == "start_slot":
                 _on_start_slot(msg)
             elif cmd == "stop_slot":

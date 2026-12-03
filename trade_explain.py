@@ -386,14 +386,15 @@ def _pattern_sections(rows, signal_idx, config, pattern_type, trade):
         if getattr(config, f"{side.lower()}_require_close_beyond_c1_open", True):
             ok = c.close > c1.open if side == "BUY" else c.close < c1.open
             detail.append(("C2 close beyond C1 open", f"{_px(c.close)} {'>' if side=='BUY' else '<'} {_px(c1.open)} → {'PASS' if ok else 'FAIL'}"))
-        detail.append(("C2 body > C1 body", f"{_px(c.body)} > {_px(c1.body)} → {'PASS' if c.body>c1.body else 'FAIL'}"))
-        minimum = float(getattr(config, f"{side.lower()}_min_c2_body", 0) or 0)
         body = logic.clean_price(c.body)
+        first_body = logic.clean_price(c1.body)
+        detail.append(("C2 body > C1 body", f"{_px(body)} > {_px(first_body)} → {'PASS' if body>first_body else 'FAIL'}"))
+        minimum = float(getattr(config, f"{side.lower()}_min_c2_body", 0) or 0)
         detail.append(("C2 body minimum", "off (no minimum)" if not minimum else
                        f"{_px(body)} ≥ {_px(minimum)} → {'PASS' if body >= minimum else 'FAIL'}"))
         cap=float(getattr(config,f"{side.lower()}_max_c2_body") or 0)
         detail.append(("C2 body cap", "off (no maximum)" if not cap else
-                       f"{_px(c.body)} ≤ {_px(cap)} → {'PASS' if c.body<=cap else 'FAIL'}"))
+                       f"{_px(body)} ≤ {_px(cap)} → {'PASS' if body<=cap else 'FAIL'}"))
     elif pattern_type == "doji":
         detail.append(("Detection rules", doji_logic.describe_doji_detection(config)))
         detail.append(("Direction mode", str(getattr(config.doji_direction_mode,"value",config.doji_direction_mode))))

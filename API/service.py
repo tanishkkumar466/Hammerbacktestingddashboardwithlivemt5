@@ -205,6 +205,9 @@ class HeadlessEngineClient:
 
     def _http(self, method: str, path: str, payload: Optional[Dict[str, Any]] = None,
               timeout: Optional[float] = None) -> EngineStatus:
+        if path == "/orders/batch":
+            from auth.access import require_live
+            require_live()
         url = f"{self.base_url}{path}"
         data = None
         headers = {}

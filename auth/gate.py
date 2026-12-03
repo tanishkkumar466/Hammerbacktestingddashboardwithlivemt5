@@ -407,7 +407,7 @@ class LicenseWatch(QObject):
     """Checks in every HEARTBEAT_SECONDS (every OFFLINE_RETRY_SECONDS while the server is off);
     on refusal the dashboard turns into the login screen.
 
-    The dashboard window is hidden (not closed: live trading keeps running) and a login window
+    The dashboard window is hidden; trading authorization is revoked and slot engines stop and a login window
     takes its exact place; after a good login the dashboard comes back as it was.
     """
 
@@ -417,6 +417,7 @@ class LicenseWatch(QObject):
         self.license = lic
         self.lock_window: Optional[LoginWindow] = None
         self._busy = False
+        self._access_epoch = 0
         self._hidden: List[QWidget] = []
         self._window: Optional[QMainWindow] = None
         self.timer = QTimer(self)
@@ -425,11 +426,27 @@ class LicenseWatch(QObject):
         self.timer.timeout.connect(self._tick)
         self.timer.start()
 
+    def _publish_access(self, lic):
+        app = QApplication.instance()
+        if app is None or getattr(app, "_hammer_license_watch", None) is not self:
+            return
+        from auth.access import set_session_token
+        set_session_token(lic.token if lic is not None else "")
+        if app is not None:
+            for window in app.topLevelWidgets():
+                apply = getattr(window, "_apply_access_policy", None)
+                if callable(apply):
+                    apply()
+
     def _tick(self) -> None:
         if self._busy or self.lock_window is not None:
             return
         self._busy = True
-        _in_background(lambda: self.client.heartbeat(self.license), self._tick_done)
+        epoch, lic = self._access_epoch, self.license
+        def complete(fresh, err):
+            if epoch == self._access_epoch:
+                self._tick_done(fresh, err)
+        _in_background(lambda: self.client.heartbeat(lic), complete)
 
     def _next_interval(self) -> int:
         if self.license.offline:
@@ -440,18 +457,19 @@ class LicenseWatch(QObject):
         self._busy = False
         if err is None:
             self.license = lic
+            self._publish_access(lic)
             self.timer.setInterval(self._next_interval())
         elif isinstance(err, AuthError):
             self.lock(str(err))
 
     def logout(self, parent: Optional[QWidget] = None) -> bool:
-        """Help → Log out: end this login and show the login screen; live trading keeps running."""
+        """Help → Log out: end this login, revoke Live access and show the login screen."""
         if self.lock_window is not None:
             return False
         answer = QMessageBox.question(
             parent, "Log out",
-            f"Log out {self.license.username}?\n\nHammer shows the login screen. Live trading keeps "
-            "running; log in again to get back to the dashboard as it was.",
+            f"Log out {self.license.username}?\n\nHammer shows the login screen and stops strategy engines. Broker-held SL/TP orders stay in place; "
+            "positions are not automatically closed.",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         if answer != QMessageBox.Yes:
@@ -462,6 +480,9 @@ class LicenseWatch(QObject):
         return True
 
     def lock(self, reason: str) -> None:
+        self._access_epoch += 1
+        self._busy = False
+        self._publish_access(None)
         windows = [w for w in QApplication.topLevelWidgets()
                    if isinstance(w, QMainWindow) and not isinstance(w, LoginWindow) and w.isVisible()]
         if not windows:
@@ -504,7 +525,10 @@ class LicenseWatch(QObject):
         self._hidden.clear()
 
     def _unlock(self, lic: License) -> None:
+        self._access_epoch += 1
+        self._busy = False
         self.license = lic
+        self._publish_access(lic)
         lock, self.lock_window = self.lock_window, None
         self._restore_windows()
         if self._window is not None:
@@ -565,4 +589,5 @@ def run_login_gate(app: QApplication, stylesheet: str = "") -> Optional[LoginWin
         window.screen_widget.show_opening(lic.username)
         window.show()
     app._hammer_license_watch = LicenseWatch(client, lic)
+    app._hammer_license_watch._publish_access(lic)
     return window

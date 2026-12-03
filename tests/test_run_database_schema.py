@@ -4,6 +4,10 @@ import os
 import tempfile
 from datetime import datetime
 
+import pytest
+
+pytestmark = pytest.mark.usefixtures("deterministic_market")
+
 import polars as pl
 
 from backtest import BacktestConfig, PositionSizingMode, compute_metrics_grouped, ledger_to_polars, run_full_backtest

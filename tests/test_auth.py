@@ -830,3 +830,29 @@ def test_login_screen_asks_for_the_license_key_when_server_is_off(server, tmp_pa
     assert got[0].username == "bob" and got[0].offline
     screen.deleteLater()
     app.processEvents()
+
+
+def test_delayed_heartbeat_cannot_restore_access_after_logout(server,tmp_path,monkeypatch):
+    from PySide6.QtWidgets import QMainWindow, QPushButton
+    from auth import gate
+    from unittest.mock import Mock
+    app=_qt_app(monkeypatch)
+    headers=setup_admin(server)
+    client,lic,_=approved_user_client(server,tmp_path,headers)
+    window=QMainWindow();window.setCentralWidget(QPushButton('Backtest'));window.show()
+    watch=gate.LicenseWatch(client,lic)
+    callbacks=[]
+    monkeypatch.setattr(gate,'_in_background',lambda work,done:callbacks.append(done))
+    publish=Mock();monkeypatch.setattr(watch,'_publish_access',publish)
+    watch._tick()
+    watch.lock('Testing delayed heartbeat')
+    publish.assert_called_once_with(None)
+    callbacks[0](lic,None)
+    publish.assert_called_once_with(None)
+    assert watch.lock_window is not None and not watch._busy
+    watch.lock_window.license=lic  # Mimic the successful login screen before handover.
+    watch._unlock(lic)
+    publish.reset_mock()
+    callbacks[0](lic,None)
+    publish.assert_not_called()
+    watch.timer.stop();window.deleteLater();app.processEvents()

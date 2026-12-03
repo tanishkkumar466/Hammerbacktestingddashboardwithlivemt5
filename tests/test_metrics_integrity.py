@@ -2,6 +2,10 @@
 
 from datetime import datetime
 
+import pytest
+
+pytestmark = pytest.mark.usefixtures("deterministic_market")
+
 import polars as pl
 
 import hammer_context_logic as hc

@@ -877,3 +877,74 @@ def test_engulfing_context_reference_uses_c1_and_only_preceding_candles(side, re
 def test_engulfing_rejects_invalid_new_bounds(kwargs):
     with pytest.raises(ValueError):
         engulfing_logic.EngulfingConfig(**kwargs)
+
+
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+@pytest.mark.parametrize('quotes', [
+    ('100.00', '99.98', '99.99', '100.01'),
+    ('4379.14', '4376.55', '4376.56', '4379.15'),
+    ('4255.33', '4250.47', '4250.49', '4255.35'),
+    ('30.00', '29.98', '29.99', '30.01'),
+])
+def test_engulfing_equal_decimal_bodies_never_produce_a_signal(side, quotes):
+    from decimal import Decimal
+    values = [Decimal(v) for v in quotes]
+    assert abs(values[1]-values[0]) == abs(values[3]-values[2])
+    if side == 'sell':
+        values = [Decimal('10000')-v for v in values]
+    t = datetime(2026, 1, 5)
+    def candle(i, o, c):
+        return logic.Candle(t+timedelta(minutes=3*i), float(o), float(max(o,c)+Decimal('.2')),
+                            float(min(o,c)-Decimal('.2')), float(c))
+    c1, c2 = candle(0, *values[:2]), candle(1, *values[2:])
+    next_bar = candle(2, values[3], values[3]+Decimal('.01'))
+    cfg = engulfing_logic.EngulfingConfig(require_buy_context=False, require_sell_context=False,
+                                         enable_risk_limit=False)
+    assert engulfing_logic.engulfing_direction(c1, c2, cfg) is None
+    assert engulfing_logic.run_strategy([c1, c2, next_bar], '3m', cfg) == []
+    from trade_explain import _pattern_sections
+    rows = [dict(datetime=c.timestamp, open=c.open, high=c.high, low=c.low, close=c.close)
+            for c in [c1,c2,next_bar]]
+    sections, checks = _pattern_sections(rows, 1, cfg, 'engulfing',
+                                        dict(direction=side.upper(),timeframe='3min'))
+    details = dict(sections[0][1])
+    assert details['C2 body > C1 body'].endswith('FAIL')
+    assert details['Detection replay'].startswith('FAIL')
+
+
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+@pytest.mark.parametrize('step', ['-0.01', '0.00', '0.01', '-0.00000001', '0.00000001'])
+def test_engulfing_decimal_body_comparison_preserves_one_tick_differences(side, step):
+    from decimal import Decimal
+    o1, c1 = Decimal('4379.14'), Decimal('4376.55')
+    o2 = c1 + Decimal('.02')
+    c2 = o2 + (o1-c1) + Decimal(step)
+    if side == 'sell':
+        o1,c1,o2,c2 = [Decimal('10000')-x for x in (o1,c1,o2,c2)]
+    t = datetime(2026,1,5)
+    def candle(i,o,c):
+        return logic.Candle(t+timedelta(minutes=3*i),float(o),float(max(o,c)+Decimal('.2')),
+                            float(min(o,c)-Decimal('.2')),float(c))
+    a,b = candle(0,o1,c1),candle(1,o2,c2)
+    cfg = engulfing_logic.EngulfingConfig(require_buy_context=False,require_sell_context=False,
+                                         enable_risk_limit=False)
+    expected = (BUY if side=='buy' else SELL) if Decimal(step)>0 else None
+    if step == '0.01':
+        # Exact inclusive decimal bounds must still accept a truly larger C2.
+        setattr(cfg, f'{side}_min_c1_body', 2.59)
+        setattr(cfg, f'{side}_max_c1_body', 2.59)
+        setattr(cfg, f'{side}_min_c2_body', 2.60)
+        setattr(cfg, f'{side}_max_c2_body', 2.60)
+        from trade_explain import _pattern_sections
+        next_bar = candle(2,c2,c2+Decimal('.01'))
+        rows = [dict(datetime=c.timestamp,open=c.open,high=c.high,low=c.low,close=c.close)
+                for c in [a,b,next_bar]]
+        sections, _ = _pattern_sections(rows,1,cfg,'engulfing',
+                                       dict(direction=side.upper(),timeframe='3min'))
+        details = dict(sections[0][1])
+        assert details['C2 body cap'].endswith('PASS')
+        assert details['C2 body minimum'].endswith('PASS')
+        assert details['Detection replay']=='PASS'
+    assert engulfing_logic.engulfing_direction(a,b,cfg) == expected
+    signals = engulfing_logic.run_strategy([a,b,candle(2,c2,c2+Decimal('.01'))],'3m',cfg)
+    assert len(signals)==int(expected is not None)

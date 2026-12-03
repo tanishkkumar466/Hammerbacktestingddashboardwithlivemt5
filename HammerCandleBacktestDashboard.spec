@@ -112,6 +112,7 @@ hiddenimports = [
     "update", "update.updater", "update.workers", "update.window",
     "update.paths", "update.migrate", "update.stub",
     "auth", "auth.client", "auth.device", "auth.gate", "auth.license_config", "auth.tokens",
+    "auth.access", "auth.support", "auth.support_ui",
     "indicators", "indicators.config", "indicators.filter", "indicators.registry",
     "indicators.supertrend", "indicators.vwap", "indicators.rolling_vwap", "indicators.rsi",
     "indicators.macd", "indicators.adx", "indicators.stochastic", "indicators.EMA",

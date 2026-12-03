@@ -1339,3 +1339,83 @@ def test_auto_fetch_does_not_start_when_schedule_cannot_be_persisted(dash, tmp_p
     assert any('could not be saved' in message for message in scheduler.logs)
     assert scheduler._lock.tryLock(0)
     scheduler._lock.unlock()
+
+
+def _user_access(monkeypatch, role='user'):
+    import time
+    from auth import access,tokens,license_config
+    private,public=tokens.new_keypair()
+    monkeypatch.setattr(license_config,'PUBLIC_KEY_B64',public)
+    token=tokens.sign(dict(aud='app',role=role,exp=time.time()+300),private)
+    monkeypatch.setattr(access,'_session_token',token)
+    return access,private
+
+
+def test_backtest_user_has_no_live_docks_or_live_start_and_can_export_preset(dash,tmp_path,monkeypatch):
+    import json
+    from PySide6.QtCore import Qt
+    w,popups,app,d=dash
+    _user_access(monkeypatch)
+    w._apply_access_policy()
+    assert not w._live_menu.menuAction().isVisible()
+    for dock in [w.live_dock,w.api_dock]+list(w._live_account_docks.values()):
+        assert w.dockWidgetArea(dock)==Qt.NoDockWidgetArea
+        assert not dock.toggleViewAction().isEnabled()
+        dock.show();app.processEvents()
+        assert not dock.isVisible()
+    assert w._on_live_start() is False
+    w._reset_dock_layout();app.processEvents()
+    assert w.dockWidgetArea(w.live_dock)==Qt.NoDockWidgetArea
+    w._place_docks_default_layout();app.processEvents()
+    assert w.dockWidgetArea(w.live_dock)==Qt.NoDockWidgetArea
+    assert w.dockWidgetArea(w.api_dock)==Qt.NoDockWidgetArea
+    path=tmp_path/'client-strategy.json'
+    monkeypatch.setattr(d.QFileDialog,'getSaveFileName',staticmethod(lambda *a,**k:(str(path),'JSON')))
+    w._export_share_preset()
+    preset=json.loads(path.read_text())
+    assert preset['pattern']==w.pattern_combo.currentText()
+    assert 'fields' in preset
+
+
+def test_backtest_user_can_regain_admin_ui_on_verified_account_switch(dash,monkeypatch):
+    import time
+    from auth import tokens
+    from PySide6.QtCore import Qt
+    w,popups,app,d=dash
+    access,private=_user_access(monkeypatch)
+    w._apply_access_policy()
+    access.set_session_token(tokens.sign(dict(aud='app',role='admin',exp=time.time()+300),private))
+    w._apply_access_policy()
+    assert w._live_menu.menuAction().isVisible()
+    assert w.dockWidgetArea(w.live_dock)!=Qt.NoDockWidgetArea
+    assert w.live_dock.toggleViewAction().isEnabled()
+
+
+def test_support_help_ui_preserves_preview_and_preset_export_without_login(dash,monkeypatch):
+    from auth.support_ui import SupportDialog
+    w,popups,app,d=dash
+    _user_access(monkeypatch)
+    dialog=SupportDialog(w)
+    app.processEvents()
+    assert 'Log in' in dialog.status.text()
+    data=dialog._details()
+    assert data['preset']['pattern']==w.pattern_combo.currentText()
+    assert data['app_version']
+    dialog.title.setText('Missing trade');dialog.message.setPlainText('Gold 3min')
+    dialog._send()
+    assert dialog.message.toPlainText()=='Gold 3min'
+    assert dialog.worker is None
+    dialog.deleteLater();app.processEvents()
+
+
+def test_backtest_only_role_is_applied_before_window_is_shown(dash,monkeypatch):
+    from PySide6.QtCore import Qt
+    w,popups,app,d=dash
+    _user_access(monkeypatch)
+    fresh=d.BacktestDashboard()
+    app.processEvents()
+    assert fresh.dockWidgetArea(fresh.live_dock)==Qt.NoDockWidgetArea
+    assert fresh.dockWidgetArea(fresh.api_dock)==Qt.NoDockWidgetArea
+    assert not fresh._live_menu.menuAction().isVisible()
+    assert not fresh._live_history_menu.menuAction().isVisible()
+    fresh.deleteLater();app.processEvents()

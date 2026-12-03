@@ -55,6 +55,10 @@ class AccountWorkerHandle:
     def send(self, cmd: str, **payload: Any) -> None:
         if self.cmd_q is None:
             raise RuntimeError("Account worker not started")
+        if cmd == "start_slot":
+            from auth.access import require_live, session_token
+            require_live()
+            payload["license_token"] = session_token()
         msg = {"cmd": cmd, **payload}
         self.cmd_q.put(msg)
 

@@ -185,7 +185,10 @@ def _context_passes(candles: List[logic.Candle], c1_index: int,
 
 def engulfing_direction(c1: logic.Candle, c2: logic.Candle,
                         config: EngulfingConfig) -> Optional[logic.TradeDirection]:
-    if c1.body <= config.min_range or c2.body <= config.min_range or c2.body <= c1.body:
+    # Use the same price precision as the body bounds and calculated levels.
+    # Decimal-equal bodies can differ after float subtraction (e.g. 4.86).
+    c1_body, c2_body = logic.clean_price(c1.body), logic.clean_price(c2.body)
+    if c1.body <= config.min_range or c2.body <= config.min_range or c2_body <= c1_body:
         return None
     if c1.is_red and c2.is_green:
         direction = logic.TradeDirection.BUY
@@ -197,7 +200,7 @@ def engulfing_direction(c1: logic.Candle, c2: logic.Candle,
     if getattr(config, f"{side}_require_close_beyond_c1_open", True):
         if not (c2.close > c1.open if side == "buy" else c2.close < c1.open):
             return None
-    values = {"c1_body": logic.clean_price(c1.body),
+    values = {"c1_body": c1_body,
               "c1_body_pct": logic.clean_price(100 * c1.body / c1.range_) if c1.range_ > 0 else 0,
               "body_ratio": logic.clean_price(c2.body / c1.body)}
     for quantity, value in values.items():
@@ -206,8 +209,7 @@ def engulfing_direction(c1: logic.Candle, c2: logic.Candle,
             return None
     minimum, maximum = body_limits(config, side)
     # Boundaries are inclusive; clean arithmetic noise for decimal instruments.
-    body = logic.clean_price(c2.body)
-    return direction if body >= minimum and (not maximum or body <= maximum) else None
+    return direction if c2_body >= minimum and (not maximum or c2_body <= maximum) else None
 
 
 def _entry_price(c2: logic.Candle, next_candle: logic.Candle,

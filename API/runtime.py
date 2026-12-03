@@ -553,6 +553,8 @@ def build_api_trade_start(
     shared_live_settings: safety limits / notifications from the Live tab
     (keys in SHARED_LIVE_SETTING_KEYS); missing keys keep the defaults below.
     """
+    from auth.access import require_live
+    require_live()
     if not (acc.login or "").strip() or not (acc.server or "").strip():
         raise ValueError("API account needs login and server.")
     if not acc.login.strip().isdigit():

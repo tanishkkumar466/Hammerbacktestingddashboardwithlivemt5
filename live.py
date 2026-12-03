@@ -783,6 +783,8 @@ class LiveTradingEngine:
         indicator_stack,
         log: LogFn,
     ):
+        from auth.access import require_live
+        require_live()
         self.broker = broker
         self.live_config = live_config
         self.pattern_type = pattern_type
@@ -1950,6 +1952,11 @@ class LiveTradingEngine:
             self.log(f"[SAFETY] Daily counters reset ({today.isoformat()}).")
 
     def _safety_blocks_order(self, sig: logic.TradeSignal) -> Optional[str]:
+        from auth.access import require_live
+        try:
+            require_live()
+        except PermissionError as exc:
+            return str(exc)
         cfg = self.live_config
         self._reset_daily_counters_if_needed()
 
