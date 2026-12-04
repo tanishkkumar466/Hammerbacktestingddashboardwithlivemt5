@@ -19,7 +19,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import live
+from live import engine as live
 import logic
 from broker import MT5Broker
 

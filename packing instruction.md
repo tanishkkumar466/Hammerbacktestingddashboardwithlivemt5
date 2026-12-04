@@ -198,7 +198,7 @@ for you to set up.
    Root-level `logic.py` / `doji_logic.py` / `hammer_context_logic.py`
    (and HWC shims) are thin import compatibility shims — still required
    for the frozen exe. Also include `dashboard.py`, `backtest.py`,
-   `plotting.py`, `live.py`, `broker.py`, `live_journal.py`,
+   `plotting.py`, `live/engine.py`, `broker.py`, `live/journal.py`,
    `indicators/`, `notification/`, `update/`, and `main.py`.
 2. Copy the `.github/workflows/build-windows-exe.yml` file and
    `HammerCandleBacktestDashboard.spec` (included alongside this guide)

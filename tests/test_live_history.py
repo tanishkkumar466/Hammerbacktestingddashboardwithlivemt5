@@ -12,10 +12,10 @@ from unittest.mock import MagicMock
 
 import doji_logic
 import hammer_context_logic as hc
-import live_history
-import live_journal as lj
+from live import history as live_history
+from live import journal as lj
 import logic
-from live import LiveTradingEngine
+from live.engine import LiveTradingEngine
 from strategy import hammer_with_candles_35_logic as hwc35
 from strategy import hammer_with_candles_logic as hwc
 

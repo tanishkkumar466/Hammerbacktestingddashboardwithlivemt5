@@ -38,7 +38,7 @@ class AccountWorkerHandle:
         ctx = _ctx()
         self.cmd_q = ctx.Queue()
         self.evt_q = ctx.Queue()
-        from live_account_worker import account_worker_main
+        from live.account_worker import account_worker_main
 
         self.proc = ctx.Process(
             target=account_worker_main,

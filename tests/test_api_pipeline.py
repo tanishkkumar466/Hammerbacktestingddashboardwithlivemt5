@@ -17,7 +17,7 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import live_accounts as la
+from live import accounts as la
 from API import secret_store
 from API.accounts import (
     KIND_HEADLESS,

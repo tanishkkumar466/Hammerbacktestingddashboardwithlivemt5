@@ -8,8 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import logic
-from live import LiveTradingEngine
-from live_journal import trades_csv_path
+from live.engine import LiveTradingEngine
+from live.journal import trades_csv_path
 
 
 def _candle(ts: str, o: float, h: float, l: float, c: float) -> logic.Candle:
@@ -98,6 +98,6 @@ def test_worker_slot_log_includes_slot_id():
     """Regression: multi-account session logs must carry slot_id for routing."""
     from pathlib import Path as P
 
-    src = P("live_account_worker.py").read_text(encoding="utf-8")
+    src = P("live/account_worker.py").read_text(encoding="utf-8")
     assert "slot_id=_sid" in src
     assert "log=lambda msg" in src

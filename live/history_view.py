@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-import live_history
+from live import history as live_history
 
 MAX_ROWS = 5000
 REFRESH_MS = 3000

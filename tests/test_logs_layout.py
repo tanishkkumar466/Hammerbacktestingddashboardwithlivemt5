@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 
 import hammer_boot
-import live_journal as lj
+from live import journal as lj
 
 
 def test_logs_dir_created(tmp_path, monkeypatch):

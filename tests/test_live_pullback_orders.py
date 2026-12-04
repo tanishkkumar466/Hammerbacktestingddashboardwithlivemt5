@@ -13,7 +13,7 @@ from hammer_context_logic import (
     find_limit_fill_index,
     pullback_entry_price,
 )
-from live import (
+from live.engine import (
     LiveTradingEngine,
     classify_live_entry,
     drop_partial_first_day,
@@ -436,7 +436,7 @@ def test_fill_closer_than_min_sl_is_closed_like_the_backtest():
 
 
 def test_live_min_sl_follows_the_risk_limit_toggle_and_zero_is_off():
-    from live import live_min_sl
+    from live.engine import live_min_sl
 
     on = HammerContextConfig(timeframe_settings={"3m": TimeframeSetting(2.0, 12.0, 3.0)}, enable_risk_limit=True)
     assert live_min_sl(on, "3m") == 3.0
@@ -572,7 +572,7 @@ def _rule_sig(hammer: logic.Candle, entry: logic.Candle, rule: logic.EntryRule) 
 
 
 def test_next_candle_close_signal_acts_after_the_entry_bar_closes():
-    from live import signal_due_now
+    from live.engine import signal_due_now
 
     b0, b1, b2 = _bar(0, 4000, 4011, 3990, 4010), _bar(3, 4010, 4015, 4008, 4014), _bar(6, 4014, 4016, 4013, 4015)
     ncc = logic.EntryRule.NEXT_CANDLE_CLOSE
@@ -586,7 +586,7 @@ def test_next_candle_close_signal_acts_after_the_entry_bar_closes():
 
 
 def test_find_bar_signal_outcome_returns_next_close_signal_one_bar_later(monkeypatch):
-    import live
+    from live import engine as live
 
     b0, b1, b2 = _bar(0, 4000, 4011, 3990, 4010), _bar(3, 4010, 4015, 4008, 4014), _bar(6, 4014, 4016, 4013, 4015)
     sig = _rule_sig(b0, b1, logic.EntryRule.NEXT_CANDLE_CLOSE)
@@ -600,7 +600,7 @@ def test_find_bar_signal_outcome_returns_next_close_signal_one_bar_later(monkeyp
 
 
 def test_live_max_sl_follows_the_risk_limit_toggle():
-    from live import live_max_sl, uses_next_candle_close
+    from live.engine import live_max_sl, uses_next_candle_close
 
     cfg = HammerContextConfig(timeframe_settings={"3m": TimeframeSetting(2.0, 12.0)}, enable_risk_limit=True)
     assert live_max_sl(cfg, "3m") == 12.0

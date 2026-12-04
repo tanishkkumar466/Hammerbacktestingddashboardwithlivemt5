@@ -197,7 +197,7 @@ def test_api_accounts_read_adx_from_preset():
 
 
 def test_live_log_line_shows_adx_values():
-    import live
+    from live import engine as live
 
     rows = [logic.Candle(timestamp=datetime(2024, 1, 1) + timedelta(minutes=3 * i), open=c, high=c + 0.5,
                          low=c - 0.5, close=c, volume=1.0) for i, c in enumerate(np.linspace(2000, 2100, 150))]

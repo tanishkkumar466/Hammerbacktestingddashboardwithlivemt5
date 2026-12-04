@@ -698,7 +698,7 @@ def test_engulfing_new_c1_rules_preset_and_api_roundtrip(dash):
 
 
 def test_live_row_start_targets_clicked_slot_not_selected_row(dash, monkeypatch):
-    from live_accounts import LiveSlot
+    from live.accounts import LiveSlot
     from PySide6.QtWidgets import QPushButton
     from unittest.mock import Mock
     w, _, _, _ = dash
@@ -721,7 +721,7 @@ def test_live_row_start_targets_clicked_slot_not_selected_row(dash, monkeypatch)
 
 
 def test_live_individual_stop_isolated_and_global_stop_still_available(dash, monkeypatch):
-    from live_accounts import LiveSlot,LiveAccount
+    from live.accounts import LiveSlot,LiveAccount
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QPushButton
     from unittest.mock import Mock
@@ -761,7 +761,7 @@ def test_live_individual_stop_isolated_and_global_stop_still_available(dash, mon
 
 
 def test_live_local_stop_waits_for_finish_without_stopping_sibling(dash):
-    from live_accounts import LiveSlot
+    from live.accounts import LiveSlot
     from unittest.mock import Mock
     w, _, _, _ = dash
     aid=w._primary_live_account_id
@@ -1419,3 +1419,49 @@ def test_backtest_only_role_is_applied_before_window_is_shown(dash,monkeypatch):
     assert not fresh._live_menu.menuAction().isVisible()
     assert not fresh._live_history_menu.menuAction().isVisible()
     fresh.deleteLater();app.processEvents()
+
+
+def test_unreadable_live_desk_blocks_start_and_clock_actions(dash,monkeypatch):
+    from unittest.mock import Mock
+    w,_,_,_=dash
+    w._live_desk._save_blocked=True;w._live_desk.load_warning='Damaged configuration'
+    sync=Mock();monkeypatch.setattr(w,'_sync_selected_slot_from_widgets',sync)
+    clock=Mock();monkeypatch.setattr(w,'_schedule_fire_once',clock)
+    assert w._on_live_start(confirm=False) is False
+    w._check_live_schedule_timers()
+    sync.assert_not_called();clock.assert_not_called()
+
+
+def test_live_recovery_restores_file_without_starting_strategies(dash,monkeypatch,tmp_path):
+    from PySide6.QtWidgets import QFileDialog,QMessageBox
+    from unittest.mock import Mock
+    from live import accounts as live_accounts
+    w,popups,app,d=dash
+    saved=live_accounts.LiveDesk();saved.ensure_defaults()
+    account=live_accounts.LiveAccount.new('Recovered account',1200)
+    saved.accounts.append(account);saved.slots.append(live_accounts.LiveSlot.new(account.id,'Restored strategy',1200))
+    source=str(tmp_path/'older_desk.json');live_accounts.save_desk(source,saved)
+    monkeypatch.setattr(QFileDialog,'getOpenFileName',lambda *a,**k:(source,''))
+    monkeypatch.setattr(QMessageBox,'question',lambda *a,**k:QMessageBox.Yes)
+    monkeypatch.setattr(w,'_live_worker_running',lambda:False)
+    start=Mock();monkeypatch.setattr(w,'_on_live_start',start)
+    w._recover_live_desk()
+    recovered=live_accounts.load_desk(d.LIVE_DESK_PATH)
+    assert len(recovered.accounts)==2 and all(not slot.enabled for slot in recovered.slots)
+    assert w._live_desk._save_blocked and 'Restart' in w._live_desk.load_warning
+    start.assert_not_called()
+    assert any('restored' in title.lower() for _,title,_ in popups)
+
+
+def test_global_stop_notifies_all_local_engines_before_waiting(dash,monkeypatch):
+    from unittest.mock import Mock
+    w,_,_,_=dash
+    first,second=Mock(),Mock()
+    threads=[Mock(),Mock()]
+    for thread in threads:thread.isRunning.return_value=True
+    threads[0].wait.side_effect=lambda *args: second.request_stop.called or (_ for _ in ()).throw(AssertionError('Second engine was not stopped before waiting'))
+    w._live_workers={'one':{'engine':first,'thread':threads[0]},'two':{'engine':second,'thread':threads[1]}}
+    w._account_handles={};w._live_engine=None;w._live_thread=None
+    monkeypatch.setattr(w,'_finalize_live_worker_stopped',lambda:None)
+    w._stop_live_trading()
+    assert first.request_stop.called and second.request_stop.called

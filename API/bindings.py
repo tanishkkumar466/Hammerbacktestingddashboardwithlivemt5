@@ -1,7 +1,7 @@
 """
 API algo bindings — map each API account to its own preset strategy + timeframe.
 
-This is separate from Live desk slots (live_accounts.py). Live trading is unchanged.
+This is separate from Live desk slots (live/accounts.py). Live trading is unchanged.
 Stored under API/bindings.json.
 """
 

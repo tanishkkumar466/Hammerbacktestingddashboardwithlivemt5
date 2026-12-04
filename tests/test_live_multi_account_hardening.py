@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from live_account_ipc import AccountWorkerHandle, apply_worker_event
+from live.account_ipc import AccountWorkerHandle, apply_worker_event
 
 
 def test_slot_routes_only_via_own_account_handle():
@@ -42,7 +42,7 @@ def test_stopping_one_engine_does_not_shutdown_shared_ray(monkeypatch):
     import sys
     from types import SimpleNamespace
     from unittest.mock import Mock
-    from live import LiveTradingEngine
+    from live.engine import LiveTradingEngine
     ray=SimpleNamespace(is_initialized=lambda:True,shutdown=Mock())
     monkeypatch.setitem(sys.modules,'ray',ray)
     engines=[]

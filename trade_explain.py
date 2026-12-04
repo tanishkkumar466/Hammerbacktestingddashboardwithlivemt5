@@ -428,7 +428,7 @@ def _pattern_sections(rows, signal_idx, config, pattern_type, trade):
     else:
         detail.append(("Detection replay", "Unavailable: next completed candle or pattern engine missing"))
     try:
-        from live_history import side_params
+        from live.history import side_params
         probe=SimpleNamespace(direction=logic.TradeDirection.BUY if side=="BUY" else logic.TradeDirection.SELL,
                               pattern_variant=trade.get("pattern_variant") or "CLASSIC")
         params=side_params(config,pattern_type,probe)

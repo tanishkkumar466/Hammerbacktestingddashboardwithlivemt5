@@ -42,7 +42,7 @@ def test_user_blocked_before_api_validation_or_network(session):
     from API.service import HeadlessEngineClient
     with pytest.raises(PermissionError):build_api_trade_start(None,None,presets_dir='unused')
     with pytest.raises(PermissionError):HeadlessEngineClient().request_orders_batch({})
-    from live_account_ipc import AccountWorkerHandle
+    from live.account_ipc import AccountWorkerHandle
     handle=AccountWorkerHandle(account_id='test',account_name='test')
     class Queue:
         def put(self,msg):raise AssertionError('Must not queue a restricted start')
@@ -51,7 +51,7 @@ def test_user_blocked_before_api_validation_or_network(session):
 
 
 def test_order_safety_guard_blocks_existing_engine(session):
-    from live import LiveTradingEngine
+    from live.engine import LiveTradingEngine
     engine=LiveTradingEngine.__new__(LiveTradingEngine)
     access.set_session_token(signed(session))
     assert 'backtest-only' in engine._safety_blocks_order(None)

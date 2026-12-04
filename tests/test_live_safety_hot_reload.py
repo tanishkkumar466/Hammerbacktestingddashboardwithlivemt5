@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-import live as live_trading
+from live import engine as live_trading
 
 
 def test_update_runtime_safety_changes_spread_without_restart():

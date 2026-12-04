@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import doji_logic
-import live as live_trading
+from live import engine as live_trading
 from API import algo_desk
 from API.accounts import ApiAccount, ApiAccountStore, load_accounts, save_accounts
 from API.bindings import BindingStore, StrategyBinding, load_bindings, save_bindings
@@ -474,7 +474,7 @@ class _FakeEngineLoop:
 
 def _drive_worker(monkeypatch, connect_ok, commands):
     import broker
-    import live_account_worker
+    from live import account_worker as live_account_worker
 
     _FakeMT5Broker.connect_ok = connect_ok
     _FakeEngineLoop.instances = []
@@ -632,8 +632,8 @@ def test_worker_individual_stop_leaves_sibling_running_until_global_shutdown(mon
 
 def test_worker_does_not_allow_restart_before_slow_slot_really_finishes(monkeypatch):
     import broker
-    import live as live_trading
-    import live_account_worker
+    from live import engine as live_trading
+    from live import account_worker as live_account_worker
     release=threading.Event()
     class SlowEngine(_FakeEngineLoop):
         def run(self):

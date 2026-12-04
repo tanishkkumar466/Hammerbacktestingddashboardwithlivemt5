@@ -1,5 +1,5 @@
 """
-live.py — Live strategy loop: poll MT5, run hammer/doji rules, optional orders.
+live.engine — Live strategy loop: poll MT5, run hammer/doji rules, optional orders.
 
 Uses the same strategy / indicator config objects as the backtest dashboard.
 Risk limits are enforced only from LiveRunConfig (Live tab), not backtest settings.
@@ -31,8 +31,8 @@ import sessions
 from notification import telegram as telegram_notify
 from broker import MT5Broker, TIMEFRAME_MT5_MAP
 from indicators.filter import apply_indicator_filters, verify_signal_passes_indicators_at_bar
-from live_journal import append_session_header, append_trade_row, session_log_path, trades_csv_path
-import live_history
+from live.journal import append_session_header, append_trade_row, session_log_path, trades_csv_path
+from live import history as live_history
 
 
 LogFn = Callable[[str], None]
@@ -770,6 +770,13 @@ def find_actionable_signal(
     return actionable
 
 
+def execution_risk_breach(risk: float, minimum: Optional[float], maximum: Optional[float]) -> Optional[str]:
+    """A live fill needs positive finite risk even when optional size limits are off."""
+    if not math.isfinite(risk) or risk <= 0:
+        return 'has a non-positive or invalid SL distance'
+    return logic.sl_limit_breach(risk, minimum, maximum)
+
+
 class LiveTradingEngine:
     """Blocking poll loop — run on a dedicated QThread (never on the UI thread)."""
 
@@ -1247,9 +1254,14 @@ class LiveTradingEngine:
         *,
         volume: float,
         ticket: int,
+        position: Optional[Dict[str, Any]] = None,
     ) -> None:
         if not ticket:
             return
+        position = position or {}
+        fill = float(position.get('price_open') or sig.entry_price)
+        initial_sl = float(sig.stop_loss)
+        initial_risk = fill - initial_sl if sig.direction == logic.TradeDirection.BUY else initial_sl - fill
         self._tracked_positions[int(ticket)] = {
             "ticket": int(ticket),
             "symbol": self._active_symbol or self.live_config.symbol,
@@ -1258,10 +1270,11 @@ class LiveTradingEngine:
             "pattern_variant": str(getattr(sig, "pattern_variant", "") or ""),
             "direction": sig.direction.value,
             "volume": float(volume),
-            "entry_price": float(sig.entry_price),
-            "stop_loss": float(sig.stop_loss),
-            "target": float(sig.target),
-            "risk": float(getattr(sig, "risk", 0) or 0),
+            "entry_price": fill,
+            "stop_loss": float(position.get('sl') or initial_sl),
+            "target": float(position.get('tp') or sig.target),
+            "risk": max(0.0, initial_risk),
+            "break_even_initial_sl": initial_sl,
             "rr_multiple": float(getattr(sig, "rr_multiple", 0) or 0),
             "magic": int(self.live_config.magic),
             "signal_bar_time": str(getattr(getattr(sig, "hammer_candle", None), "timestamp", "") or ""),
@@ -1297,7 +1310,7 @@ class LiveTradingEngine:
             if ticket in self._tracked_positions:
                 continue
             if sig is not None:
-                self._track_open_position(sig, volume=volume or float(row.get("volume") or 0), ticket=ticket)
+                self._track_open_position(sig, volume=volume or float(row.get("volume") or 0), ticket=ticket, position=row)
             else:
                 self._tracked_positions[ticket] = {
                     "ticket": ticket,
@@ -1311,12 +1324,16 @@ class LiveTradingEngine:
                     "stop_loss": float(row.get("sl") or 0),
                     "target": float(row.get("tp") or 0),
                     "risk": 0.0,
+                    "initial_risk_unknown": True,
                     "rr_multiple": 0.0,
                     "magic": int(cfg.magic),
                     "signal_bar_time": "",
                     "entry_bar_time": "",
                     "dry_run": False,
                 }
+                if getattr(cfg, 'trailing_stop_enabled', False) or getattr(cfg, 'break_even_stop_enabled', False):
+                    self.log(f'[RECOVERY] Position #{ticket}: original entry risk is unavailable after restart. '
+                             'Existing broker SL/TP remain in place; automatic RR stop changes are paused for this recovered position.')
 
     def _sync_tracked_positions_from_broker(self) -> None:
         """Seed tracker with any already-open magic positions (restart-safe)."""
@@ -1425,7 +1442,7 @@ class LiveTradingEngine:
             is_buy = info["direction"] == logic.TradeDirection.BUY
             fill_px, sl = float(pos["price_open"]), float(info["sl"])
             risk = (fill_px - sl) if is_buy else (sl - fill_px)
-            breach = logic.sl_limit_breach(risk, info.get("min_sl"), info.get("max_sl"))
+            breach = execution_risk_breach(risk, info.get("min_sl"), info.get("max_sl"))
             why = None
             if i >= allowed:
                 why = "filled while another position was open (backtest skips an overlapping fill)"
@@ -1435,7 +1452,7 @@ class LiveTradingEngine:
                 self._announce_fill(ticket, pos, info)
                 sig = info.get("signal")
                 if sig is not None:
-                    self._track_open_position(sig, volume=float(pos["volume"]), ticket=int(pos["ticket"]))
+                    self._track_open_position(sig, volume=float(pos["volume"]), ticket=int(pos["ticket"]), position=pos)
                 continue
             self._auto_close(int(pos["ticket"]), float(pos["volume"]), fill_px, info, why)
             self._refund_daily_trade(info)
@@ -1562,14 +1579,14 @@ class LiveTradingEngine:
         if mode == "market":
             fill_px = ask if is_buy else bid
             risk = (fill_px - sl) if is_buy else (sl - fill_px)
-            breach = logic.sl_limit_breach(risk, info.get("min_sl"), info.get("max_sl"))
+            breach = execution_risk_breach(risk, info.get("min_sl"), info.get("max_sl"))
             if breach:
                 self._pending_limits.pop(ticket, None)
                 self._pending_dropped(ticket, info, f"price {fill_px:.2f} makes SL distance {risk:.2f} — {breach}")
                 return
         volume = float(info.get("volume") or cfg.volume)
         with self._broker_lock:
-            ok, msg, order_id = self.broker.send_trade_order(
+            ok, msg, order_id = self._send_authorized_order(
                 sym, info["direction"], volume, sl, tp, cfg.magic,
                 order_mode=mode, limit_price=entry, limit_offset_points=0.0,
                 comment=cfg.order_comment, deviation=cfg.price_deviation_points,
@@ -1663,6 +1680,8 @@ class LiveTradingEngine:
                 ticket = int(row.get("ticket") or 0)
                 snap = self._tracked_positions.get(ticket)
                 if not snap:
+                    continue
+                if snap.get('initial_risk_unknown'):
                     continue
                 is_buy = str(row.get("direction") or snap.get("direction")) == "BUY"
                 entry = float(row.get("price_open") or snap.get("entry_price") or 0)
@@ -1960,7 +1979,7 @@ class LiveTradingEngine:
         cfg = self.live_config
         self._reset_daily_counters_if_needed()
 
-        if sig.risk <= 0:
+        if not math.isfinite(sig.risk) or sig.risk <= 0:
             return "Signal risk is zero or negative — order blocked."
 
         if cfg.max_daily_trades > 0 and self._trades_today >= cfg.max_daily_trades:
@@ -1989,6 +2008,17 @@ class LiveTradingEngine:
                 )
 
         return None
+
+    def _send_authorized_order(self, *args, **kwargs):
+        """Final gate, called while holding the broker lock, including fallbacks."""
+        from auth.access import require_live
+        if getattr(self, '_stop', False):
+            return False, 'Strategy stop requested; new order blocked.', None
+        try:
+            require_live()
+        except PermissionError as exc:
+            return False, str(exc), None
+        return self.broker.send_trade_order(*args, **kwargs)
 
     def _compute_signal_outcome(
         self,
@@ -2651,7 +2681,7 @@ class LiveTradingEngine:
             max_sl = live_max_sl(self.strategy_config, config_timeframe_label)
             min_sl = live_min_sl(self.strategy_config, config_timeframe_label)
         exec_risk = (exec_entry - sl) if sig.direction == logic.TradeDirection.BUY else (sl - exec_entry)
-        breach = logic.sl_limit_breach(exec_risk, min_sl, max_sl)
+        breach = execution_risk_breach(exec_risk, min_sl, max_sl)
         if breach:
             why = (
                 f"Order price {exec_entry:.2f} makes SL distance {exec_risk:.2f} — "
@@ -2709,7 +2739,7 @@ class LiveTradingEngine:
             f"@ {exec_entry:.2f} SL={sl:.2f} TP={tp:.2f}"
         )
         with self._broker_lock:
-            ok, msg, order_id = self.broker.send_trade_order(
+            ok, msg, order_id = self._send_authorized_order(
                 sym,
                 sig.direction,
                 volume,
@@ -2740,6 +2770,7 @@ class LiveTradingEngine:
             order_mode != "market"
             and cfg.fallback_to_market_on_limit_fail
             and not getattr(sig, "await_limit_fill", False)
+            and not getattr(self, '_stop', False)
         ):
             self.log(f"[ORDER FAIL] {msg}")
             self.log("[ORDER] Limit failed — trying one market fallback…")
@@ -2754,8 +2785,16 @@ class LiveTradingEngine:
             bid, ask = ticks
             mkt = ask if sig.direction == logic.TradeDirection.BUY else bid
             sl_m, tp_m = reanchor_sl_tp_to_fill(sig, mkt)
+            fallback_risk = mkt - sl_m if sig.direction == logic.TradeDirection.BUY else sl_m - mkt
+            breach = execution_risk_breach(fallback_risk, min_sl, max_sl)
+            block = self._safety_blocks_order(sig)
+            if breach or block:
+                reason = 'Market fallback blocked: ' + (breach or block)
+                self.log('[SAFETY] ' + reason)
+                self._record_skip('SAFETY_BLOCK', reason, sig)
+                return
             with self._broker_lock:
-                ok, msg, order_id = self.broker.send_trade_order(
+                ok, msg, order_id = self._send_authorized_order(
                     sym,
                     sig.direction,
                     volume,

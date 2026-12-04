@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 
 import doji_logic
 import logic
-from live import LiveTradingEngine, reanchor_sl_tp_to_fill
+from live.engine import LiveTradingEngine, reanchor_sl_tp_to_fill
 from strategy import hammer_with_candles_35_logic as hwc35
 from strategy import hammer_with_candles_logic as hwc
 

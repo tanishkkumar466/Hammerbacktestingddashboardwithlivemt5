@@ -233,7 +233,7 @@ if __name__ == "__main__":
 
 
 def test_backtest_and_live_reject_bad_trailing_settings_before_simulation():
-    from live import LiveRunConfig, validate_risk_config
+    from live.engine import LiveRunConfig, validate_risk_config
     import backtest
     for name in ('trailing_break_even_rr','trailing_lock_rr','trailing_distance_rr'):
         for value in (float('nan'),float('inf'),-1):

@@ -12,8 +12,8 @@ import pytest
 
 import logic
 from API.runtime import strategy_from_preset
-from live import LiveTradingEngine
-from live_history import configured_entry_offsets, entry_offset_ignored_warning
+from live.engine import LiveTradingEngine
+from live.history import configured_entry_offsets, entry_offset_ignored_warning
 
 TEMPLATES = Path(__file__).resolve().parents[1] / "template"
 HAMMER = "preset_example_hammer_green_buy_red_sell.json"

@@ -203,7 +203,7 @@ def test_flat_decimal_prices_never_create_false_direction(price,period):
 
 
 def test_live_poll_requests_ema_warmup_and_refuses_incomplete_history():
-    import live
+    from live import engine as live
     engine=live.LiveTradingEngine.__new__(live.LiveTradingEngine)
     engine.live_config=SimpleNamespace(symbol='X',timeframe_label='3m',history_bars=400)
     engine.broker=SimpleNamespace(is_connected=True)
@@ -227,7 +227,7 @@ def test_live_poll_requests_ema_warmup_and_refuses_incomplete_history():
 
 
 def test_live_diagnostic_uses_last_closed_candle_not_forming_price():
-    import live
+    from live import engine as live
     df=_market()
     candles=[logic.Candle(row['datetime'],row['open'],row['high'],row['low'],row['close']) for row in df.iter_rows(named=True)]
     cfg=e.EMAConfig(enabled=True,mode=e.MODE_DOUBLE,rule=e.RULE_PAIR,fast_period=9,slow_period=21)

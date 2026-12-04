@@ -19,12 +19,12 @@ import pytest
 import backtest as bt
 import doji_logic
 import hammer_context_logic as hc
-import live as live_trading
+from live import engine as live_trading
 import logic
 from backtest import BacktestConfig, ExitModel, PositionSizingMode, TradeOutcome
 from indicators.config import IndicatorCombineMode, IndicatorStackConfig
 from indicators.filter import _combine_checks
-from live import LiveTradingEngine
+from live.engine import LiveTradingEngine
 
 BUY, SELL = logic.TradeDirection.BUY, logic.TradeDirection.SELL
 T0 = datetime(2024, 1, 2, 3, 0)

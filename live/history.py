@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import hammer_context_logic
 import logic
-from live_journal import TRADES_CSV_NAME, live_logs_dir
+from live.journal import TRADES_CSV_NAME, live_logs_dir
 
 
 TRADE_EVENTS = ("SIGNAL", "DRY_RUN", "ORDER", "EXIT")
@@ -824,7 +824,7 @@ def export_history_xlsx(path: str, rows: List[Dict[str, str]], *, filters_text: 
     import openpyxl
     from datetime import datetime
     from openpyxl.styles import Alignment, Font, PatternFill
-    from live_journal import TRADE_CSV_COLUMNS
+    from live.journal import TRADE_CSV_COLUMNS
 
     header_font = Font(bold=True, color="FFFFFF")
     header_fill = PatternFill("solid", fgColor="34A853")

@@ -21,7 +21,7 @@ import doji_logic
 import hammer_context_logic as hc
 from strategy import engulfing as engulfing_logic
 from strategy import marubozu_candle as marubozu_logic
-import live as live_trading
+from live import engine as live_trading
 import logic
 from broker import BrokerCredentials
 from indicators.config import (

@@ -6,8 +6,8 @@ import time
 from queue import Empty
 from multiprocessing import Queue
 
-from live_account_ipc import AccountWorkerHandle, apply_worker_event
-from live_account_worker import account_worker_main
+from live.account_ipc import AccountWorkerHandle, apply_worker_event
+from live.account_worker import account_worker_main
 
 
 def test_apply_worker_event_connected_and_slots():
@@ -28,7 +28,7 @@ def test_account_worker_process_ping_and_shutdown():
     """Spawn a real worker process — no MT5 required for ping/shutdown."""
     cmd_q: Queue = Queue()
     evt_q: Queue = Queue()
-    from live_account_ipc import _ctx
+    from live.account_ipc import _ctx
 
     ctx = _ctx()
     proc = ctx.Process(

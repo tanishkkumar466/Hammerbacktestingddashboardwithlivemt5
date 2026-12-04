@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 
 def test_worker_fetch_job_reuses_broker_without_own_connection():
     """fetch_job in the account worker must call run_fetch_job(own_connection=False)."""
-    import live_account_worker as law
+    from live import account_worker as law
 
     # Build a minimal fake of the inner handlers by exercising _on_fetch_job logic
     # through a harvested copy of the helper pattern.
@@ -81,7 +81,7 @@ def test_worker_fetch_job_reuses_broker_without_own_connection():
 def test_worker_source_defines_fetch_job_cmd():
     from pathlib import Path
 
-    src = Path("live_account_worker.py").read_text(encoding="utf-8")
+    src = Path("live/account_worker.py").read_text(encoding="utf-8")
     assert 'cmd == "fetch_job"' in src
     assert "own_connection=False" in src
     assert 'cmd == "fetch_stop"' in src
@@ -93,7 +93,7 @@ def test_real_account_worker_correlates_scheduled_and_manual_fetch_events(monkey
     import time
     import broker as broker_module
     import fetch
-    import live_account_worker as law
+    from live import account_worker as law
     monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
     class Broker:
         is_connected = True
@@ -139,7 +139,7 @@ def test_real_account_worker_reports_system_exit_from_fetch(monkeypatch, tmp_pat
     import time
     import broker as broker_module
     import fetch
-    import live_account_worker as law
+    from live import account_worker as law
     monkeypatch.setenv('QT_QPA_PLATFORM','offscreen')
     class Broker:
         is_connected=True

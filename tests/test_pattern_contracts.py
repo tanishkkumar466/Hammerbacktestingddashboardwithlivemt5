@@ -42,8 +42,8 @@ import doji_logic
 import hammer_context_logic as hc
 from strategy import engulfing as engulfing_logic
 from strategy import marubozu_candle as marubozu_logic
-import live
-import live_history
+from live import engine as live
+from live import history as live_history
 import logic
 from API.runtime import strategy_from_preset
 from backtest import BacktestConfig, ExitModel, PositionSizingMode, TradeOutcome
@@ -139,7 +139,7 @@ def _bearish_single_row(_sig, _o_buy, o_sell):
 @dataclass(frozen=True)
 class Contract:
     pattern_type: str
-    engine: str                     # module attribute in backtest.py / live.py that owns run_strategy
+    engine: str                     # module attribute in backtest.py / live/engine.py that owns run_strategy
     short_name: str                 # Telegram
     make_config: Callable           # (buy/classic row offset, sell/inverted row offset) -> config
     offset_for: Callable            # (signal, o_buy, o_sell) -> offset that built this signal

@@ -16,8 +16,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
-from live_account_ipc import AccountWorkerHandle
-from live_history import entry_offset_ignored_warning
+from live.account_ipc import AccountWorkerHandle
+from live.history import entry_offset_ignored_warning
 
 from .accounts import ApiAccount, ApiAccountStore
 from .bindings import BindingStore, StrategyBinding

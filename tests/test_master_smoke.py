@@ -10,14 +10,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import live_accounts as la
+from live import accounts as la
 from API.accounts import ApiAccount, ApiAccountStore
 from API.algo_desk import ensure_api_handle, stop_api_trading
 from API.bindings import BindingStore, StrategyBinding
 from API.runtime import api_slot_id, api_worker_key, build_api_trade_start, strategy_from_preset
 from API.paths import portable_terminal_candidates
 from API.preset_meta import stamp_preset_meta
-from live_account_ipc import AccountWorkerHandle
+from live.account_ipc import AccountWorkerHandle
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -27,7 +27,7 @@ def test_packages_import():
     import broker  # noqa: F401
     import doji_logic  # noqa: F401
     import hammer_context_logic  # noqa: F401
-    import live  # noqa: F401
+    from live import engine as live  # noqa: F401
     import logic  # noqa: F401
     import notification  # noqa: F401
     from notification import TelegramNotifier, NotificationManager  # noqa: F401

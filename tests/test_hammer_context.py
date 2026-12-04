@@ -191,7 +191,7 @@ def test_body_only_sell_red_ignores_lower_wick():
 def test_body_only_live_pipeline_matches_backtest():
     """Live find_bar_signal_outcome must use the same body-only rules as run_strategy."""
     from indicators.config import IndicatorStackConfig
-    from live import find_bar_signal_outcome
+    from live.engine import find_bar_signal_outcome
 
     ratios = HammerRatioConfig(body_pct=10.0, body_tol=25.0, body_tol_is_symmetric=True)
     cfg = hc.HammerContextConfig(

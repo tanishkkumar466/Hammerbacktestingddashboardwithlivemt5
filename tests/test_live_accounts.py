@@ -1,7 +1,7 @@
 import json
 import os
 
-import live_accounts as la
+from live import accounts as la
 
 
 def test_defaults_have_one_account_and_slot():
@@ -230,3 +230,188 @@ def test_dashboard_schedule_stop_closes_positions():
     chunk = src[idx : idx + 2500]
     assert "_emergency_flatten_account" in chunk
     assert "stop slots + close positions" in chunk
+
+
+def test_corrupt_configuration_without_backup_is_not_overwritten(tmp_path):
+    import pytest
+    path=tmp_path/'live_desk.json';original=b'{"accounts": [';path.write_bytes(original)
+    desk=la.load_desk(str(path))
+    assert desk._save_blocked and desk.load_warning
+    with pytest.raises(OSError):la.save_desk(str(path),desk)
+    assert path.read_bytes()==original
+
+
+def test_atomic_save_failure_preserves_original_file(tmp_path,monkeypatch):
+    import pytest
+    path=tmp_path/'live_desk.json';desk=la.LiveDesk();desk.ensure_defaults();la.save_desk(str(path),desk)
+    original=path.read_bytes();desk.accounts[0].name='Changed'
+    replace=la.os.replace
+    def fail_target(source,destination):
+        if str(destination)==str(path):raise OSError('Simulated interrupted save')
+        return replace(source,destination)
+    monkeypatch.setattr(la.os,'replace',fail_target)
+    with pytest.raises(OSError):la.save_desk(str(path),desk)
+    assert path.read_bytes()==original
+    assert not list(tmp_path.glob('.live_desk-*.tmp'))
+
+
+def test_backup_recovery_preserves_damaged_file_and_slot_settings(tmp_path):
+    path=tmp_path/'live_desk.json';desk=la.LiveDesk();desk.ensure_defaults()
+    desk.accounts[0].name='Client account';desk.slots[0].preset_file='saved_strategy.json'
+    desk.slots[0].dry_run=False;desk.slots[0].last_run_state='running'
+    la.save_desk(str(path),desk);path.write_bytes(b'crashed half-write')
+    recovered=la.load_desk(str(path))
+    assert recovered.load_warning and not recovered._save_blocked
+    assert recovered.accounts[0].name=='Client account'
+    assert recovered.slots[0].preset_file=='saved_strategy.json'
+    assert recovered.slots[0].last_run_state=='interrupted'
+    assert recovered.slots[0].dry_run is False
+    la.save_desk(str(path),recovered)
+    assert list(tmp_path.glob('live_desk.json.corrupt-*'))[0].read_bytes()==b'crashed half-write'
+    assert la.load_desk(str(path)).accounts[0].name=='Client account'
+
+
+def test_stale_instance_cannot_overwrite_newer_accounts(tmp_path):
+    import pytest
+    path=tmp_path/'live_desk.json';desk=la.LiveDesk();desk.ensure_defaults();la.save_desk(str(path),desk)
+    first=la.load_desk(str(path));second=la.load_desk(str(path))
+    first.accounts.append(la.LiveAccount.new('Added in first window',1200));la.save_desk(str(path),first)
+    second.accounts[0].name='Stale window'
+    with pytest.raises(OSError,match='changed on disk'):la.save_desk(str(path),second)
+    assert len(la.load_desk(str(path)).accounts)==2
+
+
+def test_missing_file_recovers_backup_and_empty_schema_stays_protected(tmp_path):
+    import pytest
+    path=tmp_path/'live_desk.json';desk=la.LiveDesk();desk.ensure_defaults();la.save_desk(str(path),desk)
+    path.unlink()
+    assert la.load_desk(str(path)).load_warning
+    path.write_text('{}');(tmp_path/'live_desk.json.bak').unlink()
+    broken=la.load_desk(str(path))
+    assert broken._save_blocked
+    with pytest.raises(OSError):la.save_desk(str(path),broken)
+    assert path.read_text()=='{}'
+
+
+def test_backup_rotation_can_recover_when_latest_backup_is_broken(tmp_path):
+    path=tmp_path/'live_desk.json';desk=la.LiveDesk();desk.ensure_defaults()
+    for i in range(5):desk.accounts[0].name=f'Save {i}';la.save_desk(str(path),desk)
+    path.write_text('broken');(tmp_path/'live_desk.json.bak').write_text('broken')
+    recovered=la.load_desk(str(path))
+    assert recovered.load_warning and recovered.accounts[0].name=='Save 2'
+
+
+def test_restore_keeps_evidence_and_disables_automatic_trading(tmp_path):
+    path=tmp_path/'live_desk.json';source=tmp_path/'older.json'
+    desk=la.LiveDesk();desk.ensure_defaults();desk.accounts[0].schedule_start_hhmm='09:15'
+    desk.accounts[0].flatten_hhmm='15:30';desk.slots[0].preset_file='client.json'
+    la.save_desk(str(source),desk);path.write_text('old damaged evidence')
+    restored=la.restore_desk(str(path),str(source))
+    assert not restored.slots[0].enabled and restored.slots[0].last_run_state=='interrupted'
+    assert restored.slots[0].preset_file=='client.json'
+    assert restored.accounts[0].schedule_start_hhmm==restored.accounts[0].flatten_hhmm==''
+    assert list(tmp_path.glob('live_desk.json.corrupt-*'))
+    assert not la.load_desk(str(path)).load_warning
+
+
+def test_existing_history_without_config_blocks_new_defaults(tmp_path):
+    path=tmp_path/'output'/'live'/'live_desk.json'
+    journal=tmp_path/'logs'/'live'/'accounts'/'client_123';journal.mkdir(parents=True)
+    (journal/'account.log').write_text('Existing history')
+    desk=la.load_desk(str(path))
+    assert desk._save_blocked and 'journals exist' in desk.load_warning
+    assert not path.exists()
+
+
+def test_corrupt_schema_and_encoding_preserve_original_bytes(tmp_path):
+    import pytest
+    path=tmp_path/'live_desk.json'
+    for payload in (b'[]',b'\xff\xfe',b'{"accounts":[null],"slots":[]}',b'{"accounts":[{"max_daily_loss_usd":"oops"}],"slots":[]}'):
+        path.write_bytes(payload);desk=la.load_desk(str(path))
+        assert desk._save_blocked
+        with pytest.raises(OSError):la.save_desk(str(path),desk)
+        assert path.read_bytes()==payload
+
+
+def test_locked_desk_cannot_be_saved_by_another_writer(tmp_path):
+    import pytest
+    path=tmp_path/'live_desk.json';desk=la.LiveDesk();desk.ensure_defaults();la.save_desk(str(path),desk)
+    original=path.read_bytes()
+    with la._desk_lock(str(path)):
+        with pytest.raises(OSError):la.save_desk(str(path),desk)
+    assert path.read_bytes()==original
+
+
+def test_new_default_object_cannot_replace_existing_accounts(tmp_path):
+    import pytest
+    path=str(tmp_path/'live_desk.json');desk=la.LiveDesk();desk.ensure_defaults()
+    desk.accounts[0].name='Keep this account';la.save_desk(path,desk)
+    original=open(path,'rb').read();fresh=la.LiveDesk();fresh.ensure_defaults()
+    with pytest.raises(OSError,match='must be loaded'):la.save_desk(path,fresh)
+    assert open(path,'rb').read()==original
+
+
+def test_missing_ids_do_not_generate_new_account_or_slot_identities(tmp_path):
+    path=tmp_path/'live_desk.json'
+    for raw in ({'accounts':[{}],'slots':[]},
+                {'accounts':[{'id':'account'}],'slots':[{'id':'slot'}]},
+                {'accounts':[{'id':'account'}],'slots':[{'account_id':'account'}]}):
+        path.write_text(json.dumps(raw));desk=la.load_desk(str(path))
+        assert desk._save_blocked
+        assert json.loads(path.read_text())==raw
+
+
+def test_full_length_legacy_ids_remain_linked_during_recovery(tmp_path):
+    path=tmp_path/'live_desk.json'
+    account='12345678-1234-1234-1234-123456789abc'
+    slot='87654321-4321-4321-4321-cba987654321'
+    path.write_text(json.dumps({'active_account_id':account,'accounts':[{'id':account,'name':'Old account'}],
+                               'slots':[{'id':slot,'account_id':account,'preset_file':'old.json'}]}))
+    desk=la.load_desk(str(path))
+    assert not desk._save_blocked and not desk.load_warning
+    assert desk.accounts[0].id==account and desk.slots[0].id==slot
+    assert desk.slots[0].account_id==account
+    la.save_desk(str(path),desk)
+    assert la.load_desk(str(path)).accounts[0].id==account
+
+
+def test_invalid_recovery_file_does_not_modify_current_configuration(tmp_path):
+    import pytest
+    path=str(tmp_path/'live_desk.json');desk=la.LiveDesk();desk.ensure_defaults();la.save_desk(path,desk)
+    original=open(path,'rb').read();source=tmp_path/'wrong.json';source.write_text('{bad')
+    with pytest.raises(ValueError):la.restore_desk(path,str(source))
+    assert open(path,'rb').read()==original
+
+
+def test_killed_writer_preserves_accounts_and_releases_os_lock(tmp_path):
+    import subprocess,sys,time
+    path=tmp_path/'live_desk.json';ready=tmp_path/'writer_ready'
+    desk=la.LiveDesk();desk.ensure_defaults();desk.accounts[0].name='Keep original'
+    la.save_desk(str(path),desk);original=path.read_bytes()
+    script='''
+import os,sys,time
+from pathlib import Path
+from live import accounts as la
+path,ready=sys.argv[1:]
+desk=la.load_desk(path);desk.accounts[0].name='Interrupted change'
+replace=os.replace
+def pause_before_commit(source,destination):
+    if str(destination)==path:
+        Path(ready).write_text('ready')
+        time.sleep(30)
+    return replace(source,destination)
+os.replace=pause_before_commit
+la.save_desk(path,desk)
+'''
+    process=subprocess.Popen([sys.executable,'-c',script,str(path),str(ready)])
+    try:
+        deadline=time.monotonic()+5
+        while not ready.exists() and time.monotonic()<deadline and process.poll() is None:time.sleep(.01)
+        assert ready.exists(),'Writer did not reach the atomic commit boundary'
+        process.kill();process.wait(timeout=5)
+        assert path.read_bytes()==original
+        recovered=la.load_desk(str(path));assert recovered.accounts[0].name=='Keep original'
+        recovered.accounts[0].name='After restart';la.save_desk(str(path),recovered)
+        assert la.load_desk(str(path)).accounts[0].name=='After restart'
+    finally:
+        if process.poll() is None:process.kill();process.wait(timeout=5)

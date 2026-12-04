@@ -18,7 +18,7 @@ import pytest
 import backtest
 import data_quality
 import fetch as fetcher
-import live_accounts
+from live import accounts as live_accounts
 import run_manifest
 
 START = datetime(2026, 9, 1)

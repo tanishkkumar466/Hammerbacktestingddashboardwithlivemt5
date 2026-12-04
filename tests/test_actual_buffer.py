@@ -10,10 +10,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import doji_logic
 import hammer_context_logic
-import live_history
+from live import history as live_history
 import logic
 from API.runtime import strategy_from_preset
-from live import reanchor_sl_tp_to_fill
+from live.engine import reanchor_sl_tp_to_fill
 from strategy import hammer_with_candles_35_logic as hwc35
 from strategy import hammer_with_candles_logic as hwc
 

@@ -107,7 +107,7 @@ def test_verify_accepts_enum_or_string_variant():
 
 def test_live_find_bar_uses_same_matrix_and_entry():
     from logic import EntryRule, run_strategy, TimeframeSetting
-    from live import find_bar_signal_outcome
+    from live.engine import find_bar_signal_outcome
     from indicators.config import IndicatorStackConfig
 
     cfg = StrategyConfig(

@@ -10,6 +10,9 @@ from __future__ import annotations
 import json
 import os
 import uuid
+import hashlib
+import tempfile
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -142,6 +145,11 @@ class LiveDesk:
     # Last global schedule values shown in Live manager (Apply copies onto accounts)
     global_start_hhmm: str = ""
     global_stop_hhmm: str = ""
+    # Runtime-only persistence state; desk_to_dict deliberately excludes these.
+    load_warning: str = field(default="", repr=False, compare=False)
+    _save_blocked: bool = field(default=False, repr=False, compare=False)
+    _storage_path: str = field(default="", repr=False, compare=False)
+    _storage_revision: Optional[str] = field(default=None, repr=False, compare=False)
 
     def ensure_defaults(self) -> None:
         if not self.accounts:
@@ -346,7 +354,7 @@ def desk_from_dict(raw: Optional[Dict[str, Any]]) -> LiveDesk:
         except (TypeError, ValueError):
             magic_base = MAGIC_BASE
         desk.accounts.append(LiveAccount(
-            id=str(row.get("id") or uuid.uuid4())[:8],
+            id=str(row.get("id") or uuid.uuid4().hex[:8]),
             name=str(row.get("name") or "Account"),
             login=str(row.get("login") or ""),
             server=str(row.get("server") or ""),
@@ -373,7 +381,7 @@ def desk_from_dict(raw: Optional[Dict[str, Any]]) -> LiveDesk:
         if previous_state == "running":
             previous_state = "interrupted"
         desk.slots.append(LiveSlot(
-            id=str(row.get("id") or uuid.uuid4())[:8],
+            id=str(row.get("id") or uuid.uuid4().hex[:8]),
             account_id=account_id,
             name=str(row.get("name") or "Slot"),
             symbol=str(row.get("symbol") or "XAUUSD"),
@@ -398,22 +406,190 @@ def desk_from_dict(raw: Optional[Dict[str, Any]]) -> LiveDesk:
     return desk
 
 
-def load_desk(path: str) -> LiveDesk:
-    if not path or not os.path.isfile(path):
-        desk = LiveDesk()
-        desk.ensure_defaults()
-        return desk
+def _revision(data: Optional[bytes]) -> Optional[str]:
+    return hashlib.sha256(data).hexdigest() if data is not None else None
+
+
+def _read_bytes(path: str) -> Optional[bytes]:
     try:
-        with open(path, encoding="utf-8") as f:
-            raw = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        desk = LiveDesk()
-        desk.ensure_defaults()
-        return desk
-    return desk_from_dict(raw if isinstance(raw, dict) else None)
+        with open(path, 'rb') as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return None
+
+
+def _decode_desk(data: bytes) -> LiveDesk:
+    raw = json.loads(data.decode('utf-8-sig'))
+    if (not isinstance(raw, dict) or not isinstance(raw.get('accounts'), list)
+            or not raw['accounts'] or not isinstance(raw.get('slots'), list)):
+        raise ValueError('Invalid Live accounts/slots structure')
+    if any(not isinstance(row, dict) for row in raw['accounts'] + raw['slots']):
+        raise ValueError('Invalid Live account or slot record')
+    if any(not isinstance(row.get('id'), str) or not row['id'].strip()
+           for row in raw['accounts'] + raw['slots']):
+        raise ValueError('Missing account or slot ID; refusing to generate a replacement identity')
+    if any(not isinstance(row.get('account_id'), str) or not row['account_id'].strip()
+           for row in raw['slots']):
+        raise ValueError('Missing slot account assignment')
+    json.dumps(raw, allow_nan=False)  # Reject NaN/Infinity instead of persisting invalid settings.
+    desk = desk_from_dict(raw)
+    ids = [a.id for a in desk.accounts]
+    slot_ids = [s.id for s in desk.slots]
+    if len(ids) != len(set(ids)) or len(slot_ids) != len(set(slot_ids)):
+        raise ValueError('Duplicate account or slot IDs')
+    if any(s.account_id not in ids for s in desk.slots):
+        raise ValueError('A slot references an unavailable account')
+    if desk.active_account_id not in ids:
+        desk.active_account_id = ids[0]
+    return desk
+
+
+def desk_backup_paths(path: str) -> List[str]:
+    return [path + '.bak', path + '.bak.1', path + '.bak.2']
+
+
+def load_desk(path: str) -> LiveDesk:
+    path = os.path.abspath(path) if path else ''
+    data, error = None, ''
+    try:
+        data = _read_bytes(path) if path else None
+        if data is not None:
+            desk = _decode_desk(data)
+            desk._storage_path, desk._storage_revision = path, _revision(data)
+            return desk
+    except (OSError, ValueError, TypeError, AttributeError, UnicodeError) as exc:
+        error = str(exc)
+    for backup in desk_backup_paths(path) if path else []:
+        try:
+            previous = _read_bytes(backup)
+            if previous is None:
+                continue
+            desk = _decode_desk(previous)
+            desk._storage_path, desk._storage_revision = path, _revision(data)
+            desk.load_warning = ('Live configuration could not be loaded. Recovered accounts and slots from '
+                                 + backup + '. Review them before starting. Automatic clock actions are disabled for this session.')
+            return desk
+        except (OSError, ValueError, TypeError, AttributeError, UnicodeError):
+            continue
+    desk = LiveDesk()
+    desk.ensure_defaults()
+    desk._storage_path, desk._storage_revision = path, _revision(data)
+    if error or data is not None:
+        desk._save_blocked = True
+        desk.load_warning = ('Live configuration could not be read: ' + path + '. ' + error
+                             + ' No valid backup was found. Saving and starting Live are blocked to preserve recovery evidence.')
+    elif path and os.path.basename(os.path.dirname(path)) == 'live' and os.path.basename(os.path.dirname(os.path.dirname(path))) == 'output':
+        root = os.path.dirname(os.path.dirname(os.path.dirname(path)))
+        journals = os.path.join(root, 'logs', 'live', 'accounts')
+        try:
+            has_history = os.path.isdir(journals) and bool(os.listdir(journals))
+        except OSError:
+            has_history = True  # Unreadable history must not justify resetting the desk.
+        if has_history:
+            desk._save_blocked = True
+            desk.load_warning = ('Live trade journals exist, but ' + path + ' is missing. '
+                                 'Saving and starting Live are blocked. Locate the old configuration or restore a backup; the journals have not been changed.')
+    return desk
+
+
+@contextmanager
+def _desk_lock(path: str):
+    # OS locks are released on process exit, unlike stale exclusive-create lock files.
+    with open(path + '.lock', 'a+b') as lock:
+        lock.seek(0, os.SEEK_END)
+        if lock.tell() == 0:
+            lock.write(b'0'); lock.flush()
+        lock.seek(0)
+        if os.name == 'nt':
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            yield
+        finally:
+            lock.seek(0)
+            if os.name == 'nt':
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic_desk_write(path: str, data: bytes) -> None:
+    fd, temporary = tempfile.mkstemp(prefix='.live_desk-', suffix='.tmp', dir=os.path.dirname(path) or '.')
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data); handle.flush(); os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        if os.name != 'nt':
+            # Persist the rename metadata too where directory fsync is supported.
+            try:
+                directory = os.open(os.path.dirname(path) or '.', os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            except OSError:
+                pass
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def save_desk(path: str, desk: LiveDesk) -> None:
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(desk_to_dict(desk), f, indent=2)
+    if desk._save_blocked:
+        raise OSError(desk.load_warning)
+    path = os.path.abspath(path)
+    data = json.dumps(desk_to_dict(desk), indent=2, allow_nan=False).encode('utf-8')
+    _decode_desk(data)  # Never replace a valid desk with an unusable structure.
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with _desk_lock(path):
+        current = _read_bytes(path)
+        if current is not None and desk._storage_path != path:
+            raise OSError('An existing Live desk must be loaded before saving. Use explicit recovery to replace it; the current file was preserved.')
+        if desk._storage_path == path and _revision(current) != desk._storage_revision:
+            raise OSError('Live configuration changed on disk. Another Hammer instance may be using it. Reload before saving; existing accounts were preserved.')
+        if current is not None:
+            try:
+                _decode_desk(current)
+            except (ValueError, TypeError, AttributeError, UnicodeError):
+                # A recovered backup may repair the file, but retain the damaged bytes.
+                if not desk.load_warning:
+                    raise OSError('Existing Live configuration is damaged. Load a recovery copy before saving.')
+                _atomic_desk_write(path + '.corrupt-' + uuid.uuid4().hex[:12], current)
+            else:
+                backups = desk_backup_paths(path)
+                for source, destination in reversed(list(zip(backups, backups[1:]))):
+                    previous = _read_bytes(source)
+                    if previous is not None:
+                        _atomic_desk_write(destination, previous)
+                _atomic_desk_write(backups[0], current)
+        elif not os.path.isfile(path + '.bak'):
+            _atomic_desk_write(path + '.bak', data)
+        _atomic_desk_write(path, data)
+        desk._storage_path, desk._storage_revision = path, _revision(data)
+
+
+def read_desk_snapshot(path: str) -> LiveDesk:
+    """Read one exact recovery file; do not silently select another backup."""
+    data = _read_bytes(path)
+    if data is None:
+        raise OSError('Recovery file not found')
+    return _decode_desk(data)
+
+
+def restore_desk(path: str, source: str) -> LiveDesk:
+    """Explicit offline restore. Keep evidence and require review before any trading."""
+    desk = read_desk_snapshot(source)
+    path = os.path.abspath(path)
+    desk._storage_path, desk._storage_revision = path, _revision(_read_bytes(path))
+    desk.load_warning = 'Manual recovery: review accounts and slots before enabling trading.'
+    desk.global_start_hhmm = desk.global_stop_hhmm = ''
+    for account in desk.accounts:
+        account.schedule_start_hhmm = account.schedule_stop_hhmm = account.flatten_hhmm = ''
+    for slot in desk.slots:
+        slot.enabled = False
+        slot.last_run_state = 'interrupted'
+    save_desk(path, desk)
+    return desk

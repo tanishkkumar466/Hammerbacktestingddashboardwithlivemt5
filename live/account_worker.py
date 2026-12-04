@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import traceback
+from contextlib import nullcontext
 from queue import Empty
 from typing import Any, Dict, Optional
 
@@ -34,7 +35,7 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
 
     try:
         from broker import BrokerCredentials, MT5Broker
-        import live as live_trading
+        from live import engine as live_trading
     except Exception as exc:
         emit("error", message=f"Worker import failed: {exc}")
         return
@@ -77,10 +78,22 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
             emit("slot_stopped", slot_id=slot_id)
 
     def _stop_all_slots() -> None:
+        # Notify every engine before waiting; a slow first slot must not leave
+        # the remaining strategies placing orders during the join timeout.
+        for worker in list(slots.values()):
+            engine = worker.get('engine')
+            if engine is not None:
+                try:
+                    engine.request_stop()
+                except Exception as exc:
+                    log(f'Stop request failed: {exc}')
         for sid in list(slots.keys()):
             _stop_slot(sid)
 
     def _on_connect(msg: Dict[str, Any]) -> None:
+        if slots or (fetch_thread is not None and fetch_thread.is_alive()):
+            emit('error', message='Stop strategies and finish/cancel fetching before reconnecting this account.')
+            return
         creds = BrokerCredentials(
             terminal_path=str(msg.get("terminal_path") or ""),
             login=int(msg.get("login") or 0),
@@ -89,7 +102,8 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
             portable=bool(msg.get("portable", False)),
         )
         log(f"Connecting MT5 for '{account_name}'…")
-        ok, text = broker.connect(creds, log=log)
+        with getattr(broker, 'api_lock', None) or nullcontext():
+            ok, text = broker.connect(creds, log=log)
         log(text)
         if ok:
             emit("connected", message=text, account_info=_account_info())
@@ -98,8 +112,15 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
             emit("disconnected", message=text)
 
     def _on_disconnect() -> None:
+        fetch_stop.set()
         _stop_all_slots()
-        broker.disconnect()
+        if fetch_thread is not None and fetch_thread.is_alive():
+            fetch_thread.join(timeout=2.0)
+        if slots or (fetch_thread is not None and fetch_thread.is_alive()):
+            emit('error', message='Account is still stopping strategies or fetching. Disconnect was deferred; retry after they finish.')
+            return
+        with getattr(broker, 'api_lock', None) or nullcontext():
+            broker.disconnect()
         emit("disconnected", message="Disconnected from MT5.")
         log("Disconnected from MT5.")
 
@@ -141,7 +162,9 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
             log=lambda msg, _sid=slot_id: emit("log", message=str(msg), slot_id=_sid),
         )
 
+        started = threading.Event()
         def _run():
+            started.wait()
             try:
                 engine.run()
             except Exception as exc:
@@ -165,8 +188,13 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
             daemon=True,
         )
         slots[slot_id] = {"engine": engine, "thread": th}
-        th.start()
+        try:
+            th.start()
+        except Exception:
+            slots.pop(slot_id, None)
+            raise
         emit("slot_started", slot_id=slot_id)
+        started.set()
         log(f"Slot {slot_id} started on '{account_name}'.")
 
     def _on_fetch_job(msg: Dict[str, Any]) -> None:
@@ -256,7 +284,8 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
         if not broker.is_connected:
             log("[emergency] Slots stopped. Not connected — cannot close positions.")
             return
-        closed, failed, detail = broker.close_positions_for_magics(magics)
+        with getattr(broker, 'api_lock', None) or nullcontext():
+            closed, failed, detail = broker.close_positions_for_magics(magics)
         log(f"[emergency] closed {closed}, failed {failed}. {detail}")
         emit("emergency_done", closed=closed, failed=failed, detail=detail)
 
@@ -304,7 +333,7 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
                 enabled = bool(msg.get("enabled", True))
                 token = str(msg.get("bot_token") or "")
                 chat_id = str(msg.get("chat_id") or "")
-                for entry in slots.values():
+                for entry in list(slots.values()):
                     eng = entry.get("engine")
                     if eng is None or not hasattr(eng, "update_telegram_settings"):
                         continue
@@ -404,9 +433,15 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
             log(f"[WORKER ERROR] {exc}\n{traceback.format_exc()}")
             emit("error", message=str(exc))
 
+    stop_all = True
+    fetch_stop.set()
     _stop_all_slots()
+    if fetch_thread is not None and fetch_thread.is_alive():
+        fetch_thread.join(timeout=2.0)
     try:
-        broker.disconnect()
+        if not slots and not (fetch_thread is not None and fetch_thread.is_alive()):
+            with getattr(broker, 'api_lock', None) or nullcontext():
+                broker.disconnect()
     except Exception:
         pass
     emit("disconnected", message="Worker shutdown")
@@ -414,6 +449,6 @@ def account_worker_main(account_id: str, account_name: str, cmd_q, evt_q) -> Non
 
 
 if __name__ == "__main__":
-    # Manual debug: python live_account_worker.py
-    print("live_account_worker is launched via multiprocessing, not as a script.", file=sys.stderr)
+    # Manual debug: python -m live.account_worker
+    print("live.account_worker is launched via multiprocessing, not as a script.", file=sys.stderr)
     sys.exit(1)

@@ -19,7 +19,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import data_paths  # noqa: E402
 import fetch as fetcher  # noqa: E402
-import live_accounts  # noqa: E402
+from live import accounts as live_accounts  # noqa: E402
 
 
 def _csv(root: Path, rel_symbol_dir: str, symbol: str, tf: str) -> None:

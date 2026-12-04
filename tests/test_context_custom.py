@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 import hammer_context_logic as hc
-import live
+from live import engine as live
 import trade_explain
 from indicators.config import IndicatorStackConfig
 from logic import Candle, TimeframeSetting, TradeDirection

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import logic
-from live import LiveTradingEngine, reanchor_sl_tp_to_fill
+from live.engine import LiveTradingEngine, reanchor_sl_tp_to_fill
 
 
 def _candle(ts: str, o: float, h: float, l: float, c: float) -> logic.Candle:
@@ -183,7 +183,7 @@ def test_record_trade_event_order_uses_exec_prices_not_strategy_entry(tmp_path):
     engine._telegram = MagicMock()
     engine._refresh_tracked_from_broker = MagicMock()
 
-    import live as live_mod
+    from live import engine as live_mod
 
     orig = live_mod.append_trade_row
 

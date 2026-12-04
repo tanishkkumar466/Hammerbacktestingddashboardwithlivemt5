@@ -18,7 +18,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import broker as broker_mod
-import live
+from live import engine as live
 from broker import BrokerCredentials, MT5Broker
 
 IPC_TIMEOUT = (-10005, "IPC timeout")

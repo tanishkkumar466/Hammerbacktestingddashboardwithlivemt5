@@ -59,7 +59,7 @@ jobs:
       - name: Indicator, CSV and fetch regression checks
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python -m pytest tests/test_ema.py tests/test_stochastic.py tests/test_data_paths.py tests/test_fetch.py tests/test_fetch_while_live.py tests/test_access.py -q --tb=short
+        run: python -m pytest tests/test_ema.py tests/test_stochastic.py tests/test_data_paths.py tests/test_fetch.py tests/test_fetch_while_live.py tests/test_access.py tests/test_live_accounts.py tests/test_live_pipeline_audit.py tests/test_live_package.py -q --tb=short
 
       - name: Scheduled-fetch UI regression checks
         env:

@@ -8,7 +8,7 @@ from pathlib import Path
 import logic
 import hammer_context_logic as hc
 from hammer_context_logic import build_context_signal, pullback_entry_price
-from live import reanchor_sl_tp_to_fill
+from live.engine import reanchor_sl_tp_to_fill
 from logic import Candle, TimeframeSetting, TradeDirection
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -97,7 +97,7 @@ def test_live_preset_explicit_zero_pct_is_market_entry():
 
 def test_live_break_even_uses_actual_fill_and_moves_only_once():
     from threading import RLock
-    from live import LiveRunConfig, LiveTradingEngine
+    from live.engine import LiveRunConfig, LiveTradingEngine
     class BrokerStub:
         def __init__(self, direction):
             self.sent=[]

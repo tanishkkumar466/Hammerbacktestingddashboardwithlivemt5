@@ -111,7 +111,7 @@ from indicators import macd as macd_ind
 from indicators import stochastic as stoch_ind
 from indicators import EMA as ema_ind
 from indicators.registry import INDICATOR_REGISTRY, INDICATOR_COMBINE_HELP, INDICATOR_FILTER_LOGIC_FILE
-import live as live_trading
+from live import engine as live_trading
 from notification import TelegramTestWorker
 from notification.manager import NotificationManager
 from notification.store import (
@@ -150,7 +150,7 @@ except ImportError:
 import fetch as data_fetcher
 import data_paths
 from broker import BrokerCredentials, MT5Broker
-from live_journal import (
+from live.journal import (
     append_log_file,
     append_session_log,
     app_live_log_path,
@@ -159,10 +159,10 @@ from live_journal import (
     session_log_path,
     slot_journal_dir,
 )
-import live_accounts
-from live_account_ipc import AccountWorkerHandle, apply_worker_event
-import live_history
-from live_history_view import LiveHistoryDialog
+from live import accounts as live_accounts
+from live.account_ipc import AccountWorkerHandle, apply_worker_event
+from live import history as live_history
+from live.history_view import LiveHistoryDialog
 import run_manifest
 import session_state
 import field_checks
@@ -7553,6 +7553,8 @@ class BacktestDashboard(QMainWindow):
         QTimer.singleShot(2500, self._flatten_timer.start)
         self._auto_fetch_scheduler = AutoFetchScheduler(self)
         self._apply_access_policy()
+        if self._live_desk.load_warning:
+            QTimer.singleShot(0, self._show_live_desk_warning)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -8027,6 +8029,36 @@ class BacktestDashboard(QMainWindow):
         finally:
             dialog.deleteLater()
 
+    def _show_live_desk_warning(self):
+        self._live_log('[CONFIG RECOVERY] ' + self._live_desk.load_warning)
+        QMessageBox.warning(self, 'Live accounts need attention', self._live_desk.load_warning
+                            + '\n\nConfiguration: ' + LIVE_DESK_PATH
+                            + '\nUse Live → Recover accounts / slots to select a saved JSON or backup file. Trade history has not been removed.')
+
+    def _recover_live_desk(self):
+        if not self._check_live_access():
+            return
+        if self._live_worker_running() or any(h.running_slots for h in self._account_handles.values()):
+            QMessageBox.warning(self, 'Recover Live accounts', 'Stop running strategies before restoring account configuration. Broker positions are not closed by recovery.')
+            return
+        source, _ = QFileDialog.getOpenFileName(self, 'Choose Live account configuration or backup', os.path.dirname(LIVE_DESK_PATH), 'Live configuration (*.json *.bak *.bak.1 *.bak.2);;All files (*)')
+        if not source:
+            return
+        try:
+            recovered = live_accounts.read_desk_snapshot(source)
+            answer = QMessageBox.question(self, 'Restore Live accounts?',
+                f'Restore {len(recovered.accounts)} account(s) and {len(recovered.slots)} slot(s) from:\n{source}\n\n'
+                'The current file will be preserved. Slots will be disabled and clock schedules cleared so nothing starts or closes positions automatically. Restart Hammer, review settings, then reconnect manually.',
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                return
+            live_accounts.restore_desk(LIVE_DESK_PATH, source)
+            self._live_desk._save_blocked = True
+            self._live_desk.load_warning = 'Live configuration was restored. Restart Hammer before changing accounts or starting strategies.'
+            QMessageBox.information(self, 'Live accounts restored', self._live_desk.load_warning)
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            QMessageBox.warning(self, 'Recovery failed', str(exc))
+
     def _build_ui(self):
         if sys.platform == "darwin":
             # Tab/stack inside the main window OK; floating separate windows crashes on macOS 15.
@@ -8428,6 +8460,9 @@ class BacktestDashboard(QMainWindow):
         )
         open_logs.triggered.connect(self._open_logs_folder)
         live_menu.addAction(open_logs)
+        recovery = QAction('Recover accounts / slots…', self)
+        recovery.triggered.connect(self._recover_live_desk)
+        live_menu.addAction(recovery)
         live_menu.addSeparator()
         add_acc = QAction("Add live account…", self)
         add_acc.setToolTip("MT5 login/server/terminal for another account. Then set it Active and Connect.")
@@ -14655,7 +14690,7 @@ class BacktestDashboard(QMainWindow):
         if acc_id and getattr(self, "_live_desk", None) is not None:
             acc = self._live_desk.account_by_id(str(acc_id))
             if acc is not None:
-                from live_journal import account_log_path
+                from live.journal import account_log_path
                 append_log_file(account_log_path(APP_DIR, acc.id, acc.name), file_line)
         # Slot session journal (optional; prefer explicit dir from the running slot)
         journal = (journal_dir or self._active_live_journal_dir or "").strip()
@@ -15256,11 +15291,14 @@ class BacktestDashboard(QMainWindow):
         )
         self._live_log(f"[TELEGRAM] Test failed: {detail}")
 
-    def _save_live_desk(self) -> None:
+    def _save_live_desk(self) -> bool:
         try:
             live_accounts.save_desk(LIVE_DESK_PATH, self._live_desk)
-        except OSError as e:
+            return True
+        except (OSError, ValueError) as e:
             self._live_log(f"[WARN] Could not save live accounts: {e}")
+            self._set_app_status('Live accounts NOT saved: ' + str(e))
+            return False
 
     def _set_slot_recovery_state(
         self,
@@ -16059,6 +16097,10 @@ class BacktestDashboard(QMainWindow):
     def _on_live_start(self, *, confirm: bool = True) -> bool:
         if not self._check_live_access():
             return False
+        if self._live_desk._save_blocked:
+            if confirm:
+                self._show_live_desk_warning()
+            return False
         slot = self._sync_selected_slot_from_widgets()
         if slot is None:
             return False
@@ -16769,6 +16811,8 @@ class BacktestDashboard(QMainWindow):
 
     def _check_live_schedule_timers(self) -> None:
         """Local-clock Start all / Stop live / Flatten per account."""
+        if self._live_desk.load_warning:
+            return
         now = datetime.now()
         today = now.strftime("%Y-%m-%d")
         hhmm = now.strftime("%H:%M")
@@ -16831,6 +16875,13 @@ class BacktestDashboard(QMainWindow):
                     handle.send("stop_all_slots")
                 except Exception:
                     pass
+        # Signal every local engine before waiting for any one thread to exit.
+        for worker in list(self._live_workers.values()):
+            engine = worker.get('engine')
+            if engine is not None:
+                engine.request_stop()
+        if self._live_engine is not None:
+            self._live_engine.request_stop()
         for worker in list(self._live_workers.values()):
             if worker.get("remote"):
                 continue
